@@ -13,7 +13,7 @@ services:
     buildCommand: npm ci --include=dev && npm run build --workspace=backend
     preDeployCommand: npm run migrate --workspace=backend
     startCommand: npm run start:prod --workspace=backend
-    healthCheckPath: /health/readiness
+    healthCheckPath: /api/health/readiness
     envVars:
       - key: NODE_ENV
         value: production
