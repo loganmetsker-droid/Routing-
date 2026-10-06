@@ -22,6 +22,9 @@ import {
 import { WorkosService } from '../../common/integrations/workos.service';
 import { ProofStorageService } from '../dispatch/services/proof-storage.service';
 
+const READINESS_PROBE_TIMEOUT_MS = 4_000;
+const HOSTED_PROVIDER_TIMEOUT_MS = 3_000;
+
 type HostedProviderProbe = {
   workos: 'up' | 'down' | 'missing' | 'optional';
   postmark: 'up' | 'down' | 'missing' | 'optional';
@@ -34,6 +37,29 @@ export class HealthController {
   private providerProbeCache:
     | { expiresAt: number; value: HostedProviderProbe }
     | null = null;
+
+  private providerProbeInFlight: Promise<HostedProviderProbe> | null = null;
+
+  // Bound response waits even if a dependency does not settle after cancellation.
+  private async withProbeTimeout<T>(
+    probe: () => Promise<T>,
+    fallback: T,
+    timeoutMs = READINESS_PROBE_TIMEOUT_MS,
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(probe),
+        new Promise<T>((resolve) => {
+          timer = setTimeout(() => resolve(fallback), timeoutMs);
+        }),
+      ]);
+    } catch {
+      return fallback;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   constructor(
     private health: HealthCheckService,
@@ -64,39 +90,52 @@ export class HealthController {
       return this.providerProbeCache.value;
     }
 
-    const workos = !runtime.integrations.workos.configured
-      ? 'missing'
-      : (await this.workosService?.checkAvailability())
-        ? 'up'
-        : 'down';
-    let postmark: HostedProviderProbe['postmark'] = 'missing';
-    if (runtime.integrations.postmark.configured) {
-      try {
-        const response = await fetch('https://api.postmarkapp.com/server', {
-          headers: {
-            Accept: 'application/json',
-            'X-Postmark-Server-Token': String(
-              this.configService.get('POSTMARK_SERVER_TOKEN', ''),
-            ),
-          },
-          signal: AbortSignal.timeout(3_000),
-        });
-        postmark = response.ok ? 'up' : 'down';
-      } catch {
-        postmark = 'down';
-      }
+    if (this.providerProbeInFlight) return this.providerProbeInFlight;
+
+    const probe = Promise.all([
+      !runtime.integrations.workos.configured
+        ? Promise.resolve<HostedProviderProbe['workos']>('missing')
+        : this.withProbeTimeout<HostedProviderProbe['workos']>(
+            async () => (await this.workosService?.checkAvailability()) ? 'up' : 'down',
+            'down',
+            HOSTED_PROVIDER_TIMEOUT_MS,
+          ),
+      !runtime.integrations.postmark.configured
+        ? Promise.resolve<HostedProviderProbe['postmark']>('missing')
+        : this.withProbeTimeout<HostedProviderProbe['postmark']>(
+            async () => {
+              const response = await fetch('https://api.postmarkapp.com/server', {
+                headers: {
+                  Accept: 'application/json',
+                  'X-Postmark-Server-Token': String(
+                    this.configService.get('POSTMARK_SERVER_TOKEN', ''),
+                  ),
+                },
+                signal: AbortSignal.timeout(HOSTED_PROVIDER_TIMEOUT_MS),
+              });
+              return response.ok ? 'up' : 'down';
+            },
+            'down',
+            HOSTED_PROVIDER_TIMEOUT_MS,
+          ),
+      !runtime.integrations.storage.configured
+        ? Promise.resolve<HostedProviderProbe['storage']>('missing')
+        : this.withProbeTimeout<HostedProviderProbe['storage']>(
+            async () => (await this.proofStorageService?.checkR2Availability()) ? 'up' : 'down',
+            'down',
+            HOSTED_PROVIDER_TIMEOUT_MS,
+          ),
+    ]).then(([workos, postmark, storage]) => {
+      const value = { workos, postmark, storage };
+      this.providerProbeCache = { expiresAt: Date.now() + 30_000, value };
+      return value;
+    });
+    this.providerProbeInFlight = probe;
+    try {
+      return await probe;
+    } finally {
+      this.providerProbeInFlight = null;
     }
-    const storage = !runtime.integrations.storage.configured
-      ? 'missing'
-      : (await this.proofStorageService?.checkR2Availability())
-        ? 'up'
-        : 'down';
-    const value: HostedProviderProbe = { workos, postmark, storage };
-    this.providerProbeCache = {
-      expiresAt: Date.now() + 30_000,
-      value,
-    };
-    return value;
   }
 
   private getDiskThresholdPercent() {
@@ -270,12 +309,15 @@ export class HealthController {
         this.configService.get('ROUTING_SERVICE_HOSTPORT'),
     );
 
-    const databaseProbe = this.db
-      .pingCheck('database')
-      .then(() => ({ configured: true, required: true, status: 'up' }))
-      .catch(() => ({ configured: true, required: true, status: 'down' }));
+    const databaseProbe = this.withProbeTimeout(
+      async () => {
+        await this.db.pingCheck('database');
+        return { configured: true, required: true, status: 'up' };
+      },
+      { configured: true, required: true, status: 'down' },
+    );
 
-    const routingProbe = (async () => {
+    const routingProbe = this.withProbeTimeout(async () => {
       if (!routingConfigured && !hostedEnvironment) {
         return {
           configured: false,
@@ -291,7 +333,7 @@ export class HealthController {
         };
       }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 4_000);
+      const timer = setTimeout(() => controller.abort(), READINESS_PROBE_TIMEOUT_MS);
       try {
         const routingUrl = resolveRoutingServiceUrl(this.configService);
         const routingResponse = await fetch(`${routingUrl}/health`, {
@@ -312,36 +354,27 @@ export class HealthController {
       } finally {
         clearTimeout(timer);
       }
-    })();
+    }, { configured: routingConfigured, required: hostedEnvironment, status: 'down' });
 
+    const queueConfigured = Boolean(
+      this.configService.get('REDIS_URL') || this.configService.get('REDIS_HOST'),
+    );
+    const queueRequired = String(this.configService.get('QUEUE_REQUIRED', 'false')) === 'true';
     const queueProbe = this.jobsService
-      ? this.jobsService
-          .getQueueStatus()
-          .then((queue) => ({
-            configured: queue.queueEnabled,
-            required:
-              String(this.configService.get('QUEUE_REQUIRED', 'false')) ===
-              'true',
-            status: queue.queueEnabled ? 'up' : 'disabled',
-          }))
-          .catch(() => ({
-            configured: Boolean(
-              this.configService.get('REDIS_URL') ||
-                this.configService.get('REDIS_HOST'),
-            ),
-            required:
-              String(this.configService.get('QUEUE_REQUIRED', 'false')) ===
-              'true',
-            status: 'down',
-          }))
+      ? this.withProbeTimeout(
+          async () => {
+            const queue = await this.jobsService.getQueueStatus();
+            return {
+              configured: queue.queueEnabled,
+              required: queueRequired,
+              status: queue.queueEnabled ? 'up' : 'disabled',
+            };
+          },
+          { configured: queueConfigured, required: queueRequired, status: 'down' },
+        )
       : Promise.resolve({
-          configured: Boolean(
-            this.configService.get('REDIS_URL') ||
-              this.configService.get('REDIS_HOST'),
-          ),
-          required:
-            String(this.configService.get('QUEUE_REQUIRED', 'false')) ===
-            'true',
+          configured: queueConfigured,
+          required: queueRequired,
           status: 'unknown',
         });
 
@@ -353,10 +386,13 @@ export class HealthController {
       routingService,
       providerProbe,
     ] = await Promise.all([
-      this.notificationsService?.getOverview().catch(() => null) || null,
-      this.platformService?.getOverview(
-        this.configService.get('DEFAULT_ORGANIZATION_ID', 'default'),
-      ).catch(() => null) || null,
+      this.withProbeTimeout(async () => this.notificationsService?.getOverview() ?? null, null),
+      this.withProbeTimeout(
+        async () => this.platformService?.getOverview(
+          this.configService.get('DEFAULT_ORGANIZATION_ID', 'default'),
+        ) ?? null,
+        null,
+      ),
       databaseProbe,
       queueProbe,
       routingProbe,
