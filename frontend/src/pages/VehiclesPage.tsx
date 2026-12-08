@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { isAccessDeniedError } from '../services/apiClient';
 import {
   Alert,
   Box,
@@ -165,6 +166,16 @@ export default function VehiclesPage() {
   const [editingVehicle, setEditingVehicle] = useState<VehicleRecord | null>(null);
   const [formData, setFormData] = useState(emptyForm);
   const [notice, setNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const saveInFlight = useRef(false);
+  const saveErrorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (saveError) saveErrorRef.current?.focus();
+  }, [saveError]);
+  const closeDialog = () => {
+    if (!saveInFlight.current) setDialogOpen(false);
+  };
 
   const activeRoutes = useMemo(
     () => routes.filter(
@@ -242,12 +253,16 @@ export default function VehiclesPage() {
   }, [driverById, exceptionCountByVehicleId, filter, fleetSearch, fleetSort, routeByVehicleId, statusFilter, vehicles]);
 
   const openCreate = () => {
+    setSaveError(null);
+    setNotice(null);
     setEditingVehicle(null);
     setFormData(emptyForm);
     setDialogOpen(true);
   };
 
   const openEdit = (vehicle: VehicleRecord) => {
+    setSaveError(null);
+    setNotice(null);
     const routingProfile = routingProfileFor(vehicle);
     const cargo = routingProfile.cargo || {};
     setEditingVehicle(vehicle);
@@ -289,6 +304,10 @@ export default function VehiclesPage() {
   };
 
   const handleSubmit = async () => {
+    if (saveInFlight.current) return;
+    saveInFlight.current = true;
+    setSaving(true);
+    setSaveError(null);
     const parsedVolumeCapacity =
       formData.volumeCapacity === '' ? undefined : cubicFeetToMeters(formData.volumeCapacity);
     const parsedWeightCapacity =
@@ -341,7 +360,10 @@ export default function VehiclesPage() {
       setDialogOpen(false);
       setNotice(editingVehicle ? 'Vehicle updated.' : 'Vehicle added.');
     } catch (error) {
-      console.error('Failed to save vehicle', error);
+      setSaveError(error instanceof Error ? error.message : 'Vehicle could not be saved.');
+    } finally {
+      saveInFlight.current = false;
+      setSaving(false);
     }
   };
 
@@ -349,16 +371,37 @@ export default function VehiclesPage() {
     return <LoadingState label="Loading vehicles..." minHeight="50vh" />;
   }
 
+  if (isAccessDeniedError(vehiclesQuery.error) || (vehiclesQuery.isError && !vehiclesQuery.data)) {
+    return (
+      <Stack spacing={2}>
+        <Typography variant="h5" component="h2">Vehicles unavailable</Typography>
+        <Alert severity="error">The fleet could not be loaded. This does not mean there are no vehicles.</Alert>
+        <Button onClick={() => void vehiclesQuery.refetch()} disabled={vehiclesQuery.isFetching}>Retry vehicles</Button>
+      </Stack>
+    );
+  }
+
   return (
     <Box>
-      <PageHeader eyebrow="Resources" title="Vehicles" subtitle="Fleet capacity, readiness, and route eligibility." actions={<Button variant="contained" onClick={openCreate}>Add Vehicle</Button>} />
+      <PageHeader title="Vehicles" subtitle="Manage fleet capacity, availability, and route eligibility." actions={<Button variant="contained" onClick={openCreate}>Add Vehicle</Button>} />
+      {driversQuery.isError ? (
+        <Alert severity="warning" sx={{ mb: 1.2 }} action={<Button disabled={driversQuery.isFetching} onClick={() => void driversQuery.refetch()}>Retry drivers</Button>}>
+          Driver roster unavailable. Driver names and eligibility options may be incomplete; saved driver restrictions are retained.
+        </Alert>
+      ) : null}
+      {vehiclesQuery.isError ? (
+        <Alert severity="warning" sx={{ mb: 1.2 }} action={<Button disabled={vehiclesQuery.isFetching} onClick={() => void vehiclesQuery.refetch()}>Retry vehicles</Button>}>
+          Fleet refresh failed. Showing the last loaded vehicles; changes may not be current.
+          {vehiclesQuery.dataUpdatedAt ? ` Last successful load: ${new Date(vehiclesQuery.dataUpdatedAt).toLocaleString()}.` : ''}
+        </Alert>
+      ) : null}
       {notice ? (
         <Alert severity="success" onClose={() => setNotice(null)} sx={{ mb: 1.2 }}>
           {notice}
         </Alert>
       ) : null}
 
-      <Stack direction={{ xs: 'column', lg: 'row' }} spacing={1} sx={{ mb: 1.5 }}>
+      <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ mb: 1.5 }}>
         <TextField
           size="small"
           label="Search fleet"
@@ -485,7 +528,7 @@ export default function VehiclesPage() {
                   <TableRow key={vehicle.id} hover>
                     <TableCell>
                       <Stack spacing={0.25}>
-                        <Typography variant="body2" sx={{ fontWeight: 700 }}>{vehicle.make} {vehicle.model}</Typography>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>{vehicle.make} {vehicle.model}</Typography>
                         <Typography variant="caption" color="text.secondary">{vehicle.licensePlate || 'Plate pending'} • {vehicle.year || 'Year pending'}</Typography>
                       </Stack>
                     </TableCell>
@@ -509,13 +552,13 @@ export default function VehiclesPage() {
                     <TableCell>
                       {route ? (
                         <Stack spacing={0.25}>
-                          <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                          <Typography variant="body2" sx={{ fontWeight: 600 }}>
                             {String(route.workflowStatus || route.status).replace(/_/g, ' ')}
                           </Typography>
                           <Typography variant="caption" color="text.secondary">
                             {driver
                               ? `${driver.firstName} ${driver.lastName}`
-                              : 'Driver unassigned'}
+                              : route.driverId ? 'Driver details unavailable' : 'Driver unassigned'}
                             {' • '}
                             {route.jobIds?.length || route.jobCount || 0} stops
                           </Typography>
@@ -547,9 +590,10 @@ export default function VehiclesPage() {
         </TableContainer>
       </SurfacePanel>
 
-      <Dialog open={dialogOpen} onClose={() => setDialogOpen(false)} fullWidth maxWidth="md">
-        <DialogTitle>{editingVehicle ? 'Edit Vehicle' : 'Add Vehicle'}</DialogTitle>
-        <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }}>
+      <Dialog open={dialogOpen} onClose={closeDialog} fullWidth maxWidth="md" aria-labelledby="vehicle-editor-title">
+        <DialogTitle id="vehicle-editor-title">{editingVehicle ? 'Edit Vehicle' : 'Add Vehicle'}</DialogTitle>
+        <DialogContent sx={{ display: 'grid', gap: 2, '&.MuiDialogContent-root': { pt: 2 } }}>
+          {saveError ? <Alert severity="error" ref={saveErrorRef} tabIndex={-1}>{saveError} Your entered details have been kept.</Alert> : null}
           <Grid container spacing={2}>
             <Grid item xs={12} md={6}><TextField label="Make" value={formData.make} onChange={(event) => setFormData((current) => ({ ...current, make: event.target.value }))} fullWidth /></Grid>
             <Grid item xs={12} md={6}><TextField label="Model" value={formData.model} onChange={(event) => setFormData((current) => ({ ...current, model: event.target.value }))} fullWidth /></Grid>
@@ -565,7 +609,14 @@ export default function VehiclesPage() {
             <Grid item xs={12} md={6}><TextField label="Max route minutes" value={formData.maxRouteMinutes} onChange={(event) => setFormData((current) => ({ ...current, maxRouteMinutes: event.target.value }))} fullWidth /></Grid>
           </Grid>
 
-          <Divider />
+          <Box component="details" sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1.5, p: 1.5 }}>
+            <Box component="summary" sx={{ cursor: 'pointer', fontWeight: 600, '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: 4 } }}>
+              Advanced routing constraints
+            </Box>
+            <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+              Cargo measurements, driver eligibility and operating instructions. Collapsing this section keeps your values.
+            </Typography>
+            <Stack spacing={2} sx={{ mt: 2 }}>
           <Box>
             <Typography variant="h6">Cargo envelope and pallet fit</Typography>
             <Typography variant="body2" color="text.secondary">
@@ -591,12 +642,14 @@ export default function VehiclesPage() {
             <Typography variant="body2" color="text.secondary">
               Use an allow list for dedicated equipment or a block list for specific driver–vehicle exceptions.
             </Typography>
+            {driversQuery.isError ? <Alert severity="warning" action={<Button disabled={driversQuery.isFetching} onClick={() => void driversQuery.refetch()}>Retry drivers</Button>}>Driver choices are unavailable. Saved restrictions have not been cleared.</Alert> : null}
           </Box>
           <Grid container spacing={2}>
             <Grid item xs={12} md={6}>
               <TextField
                 select
                 label="Only allow these drivers"
+                disabled={driversQuery.isError || driversQuery.isLoading}
                 value={formData.allowedDriverIds}
                 onChange={(event) => setFormData((current) => ({ ...current, allowedDriverIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))}
                 SelectProps={{ multiple: true }}
@@ -609,6 +662,7 @@ export default function VehiclesPage() {
               <TextField
                 select
                 label="Never assign these drivers"
+                disabled={driversQuery.isError || driversQuery.isLoading}
                 value={formData.blockedDriverIds}
                 onChange={(event) => setFormData((current) => ({ ...current, blockedDriverIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))}
                 SelectProps={{ multiple: true }}
@@ -659,10 +713,12 @@ export default function VehiclesPage() {
               </Grid>
             ))}
           </Stack>
+            </Stack>
+          </Box>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setDialogOpen(false)}>Cancel</Button>
-          <Button variant="contained" onClick={() => void handleSubmit()}>Save Vehicle</Button>
+          <Button onClick={closeDialog} disabled={saving}>Cancel</Button>
+          <Button variant="contained" disabled={saving} onClick={() => void handleSubmit()}>{saving ? 'Saving vehicle…' : 'Save Vehicle'}</Button>
         </DialogActions>
       </Dialog>
     </Box>

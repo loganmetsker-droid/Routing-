@@ -29,9 +29,12 @@ migrations_dir = "workers/migrations"
 
 [env.staging]
 name = "trytrovan-staging"
-workers_dev = true
+workers_dev = false
 preview_urls = false
-routes = []
+
+[[env.staging.routes]]
+pattern = "customer-stage.trytrovan.com"
+custom_domain = true
 
 [env.staging.assets]
 directory = "./frontend/dist"
@@ -39,8 +42,10 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 
 [env.staging.vars]
+TROVAN_LEAD_INTAKE_ENV = "staging"
 LEAD_INTAKE_FROM_EMAIL = "sales@trytrovan.com"
-LEAD_INTAKE_EMAIL = "sales@trytrovan.com"
+# LEAD_INTAKE_EMAIL and STAGING_LEAD_VERIFIED_INBOX must be supplied as
+# staging-only Worker secrets after the dedicated inbox has been verified.
 
 [[env.staging.d1_databases]]
 binding = "LEADS_DB"

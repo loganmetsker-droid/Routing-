@@ -17,11 +17,19 @@
 
 ```sh
 export STAGING_BACKEND_URL="https://<backend-host>"
-curl -fsS "$STAGING_BACKEND_URL/health/readiness"
+curl -fsS "$STAGING_BACKEND_URL/api/health/readiness"
 npm run smoke:staging
 ```
 
 ## Restore Drill
+
+Optional local rehearsal: `npm run test:integration:p0 -- --restore-rehearsal`. After populating a
+disposable PostGIS container with synthetic route, job and session data, this
+uses `pg_dump` and `pg_restore` into a separate database and compares migration,
+route/job ownership, and session revocation evidence. The archive and both
+databases are discarded with that local container. This checks restoration
+mechanics only; it is not a provider backup, retention/RTO measurement or
+post-restore application/WorkOS acceptance.
 
 1. Restore the selected Postgres backup into an isolated staging database, never over production first.
 2. Point a temporary backend service or Render preview environment at the restored database.
@@ -30,8 +38,8 @@ npm run smoke:staging
 
    ```sh
    curl -fsS "$STAGING_BACKEND_URL/health"
-   curl -fsS "$STAGING_BACKEND_URL/health/runtime"
-   curl -fsS "$STAGING_BACKEND_URL/health/readiness"
+   curl -fsS "$STAGING_BACKEND_URL/api/health/runtime"
+   curl -fsS "$STAGING_BACKEND_URL/api/health/readiness"
    npm run smoke:staging
    PLAYWRIGHT_SKIP_WEBSERVER=true npm run launch:audit
    ```

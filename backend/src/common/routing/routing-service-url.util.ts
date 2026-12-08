@@ -83,7 +83,11 @@ export function resolveRoutingServiceUrl(configService: ConfigReader): string {
 
 export function routingServiceAuthHeaders(
   configService: ConfigReader,
+  organizationId?: string | null,
 ): Record<string, string> {
   const token = configService.get<string>('ROUTING_SERVICE_INTERNAL_TOKEN')?.trim();
-  return token ? { 'x-routing-service-token': token } : {};
+  return {
+    ...(token ? { 'x-routing-service-token': token } : {}),
+    ...(organizationId ? { 'x-trovan-organization-id': organizationId } : {}),
+  };
 }

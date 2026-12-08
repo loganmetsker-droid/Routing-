@@ -100,6 +100,7 @@ export const sanitizeJob = (job: unknown): JobRecord => {
       typeof value.stopSequence === 'number' ? value.stopSequence : undefined,
     createdAt: typeof value.createdAt === 'string' ? value.createdAt : undefined,
     updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : undefined,
+    revision: typeof value.revision === 'number' ? value.revision : undefined,
   };
 };
 
@@ -133,15 +134,13 @@ export const getJobs = async (): Promise<JobRecord[]> => {
     return clonePreview(previewState.jobs).map(sanitizeJob);
   }
 
-  try {
-    const response = await apiFetch('/api/jobs');
-    const data = await response.json();
-    const rawJobs = unwrapListItems<unknown>(data, ['jobs', 'items']);
-    return rawJobs.map(sanitizeJob);
-  } catch (error) {
-    console.error('Error fetching jobs:', error);
-    return [];
+  const response = await apiFetch('/api/jobs', { cache: 'no-store' });
+  const data: unknown = await response.json();
+  if (isRecord(data) && data.error != null) {
+    throw new Error('The server did not return a successful Jobs list.');
   }
+  const rawJobs = unwrapListItems<unknown>(data, ['jobs', 'items']);
+  return rawJobs.map(sanitizeJob);
 };
 
 export const updateJobStatus = async (

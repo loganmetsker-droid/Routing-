@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
 import { DispatchEvent } from '../entities/dispatch-event.entity';
 import { deriveDispatchEventIndexFields } from '../dispatch-event-indexing';
 import { normalizeTimelineFilters } from '../timeline-query';
@@ -33,8 +33,9 @@ export class DispatchEventsService {
       .execute();
   }
 
-  async log(event: DispatchEventInput) {
+  async log(event: DispatchEventInput, manager?: EntityManager) {
     try {
+      const repository = manager?.getRepository(DispatchEvent) || this.dispatchEventRepository;
       const indexed = deriveDispatchEventIndexFields({
         reasonCode: event.reasonCode,
         action: event.action,
@@ -42,7 +43,7 @@ export class DispatchEventsService {
         packId: event.packId,
         payload: event.payload || null,
       });
-      const entity = this.dispatchEventRepository.create({
+      const entity = repository.create({
         organizationId: event.organizationId || null,
         routeId: event.routeId || null,
         aggregateType: event.aggregateType || 'ROUTE',
@@ -59,9 +60,10 @@ export class DispatchEventsService {
         actor: indexed.actor || event.actor || event.actorUserId || 'system',
         packId: indexed.packId,
       });
-      await this.dispatchEventRepository.save(entity);
-      await this.pruneDispatchEventsIfNeeded();
+      await repository.save(entity);
+      if (!manager) await this.pruneDispatchEventsIfNeeded();
     } catch (error) {
+      if (manager) throw error;
       const message =
         error instanceof Error ? error.message : String(error || 'unknown error');
       this.logger.warn(

@@ -2,22 +2,26 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Logger,
   Optional,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
 import { InjectQueue } from '@nestjs/bull';
 import { Queue } from 'bull';
 import { ConfigService } from '@nestjs/config';
 import { Job, JobStatus, JobPriority, BillingStatus } from './entities/job.entity';
 import { Customer } from '../customers/entities/customer.entity';
+import { Route } from '../dispatch/entities/route.entity';
 import { CreateJobDto } from './dto/create-job.dto';
+import { MAX_JOBS_PER_IMPORT } from './dto/import-jobs.dto';
 import { UpdateJobDto } from './dto/update-job.dto';
 import { UpdateBillingDto } from './dto/update-billing.dto';
 import { UpdateLifecycleDto } from './dto/update-lifecycle.dto';
-import { Between, IsNull } from 'typeorm';
+import { Between, In, IsNull } from 'typeorm';
 import {
   JOB_ALLOWED_TRANSITIONS,
   normalizeLifecycleJobStatus,
@@ -31,9 +35,13 @@ import { buildDefaultJobRoutingRequirements } from './job-routing-defaults';
 import {
   buildGeocodingRequest,
   coordinateFromGeocodingResponse,
+  getMapboxMonthlyRequestLimit,
 } from '../../common/routing/geocoding-config.util';
+import { reserveMapboxGeocode } from '../../common/routing/mapbox-geocoding-budget.util';
 import { AuditService } from '../../common/audit/audit.service';
-import { AccessCodeCryptoService } from '../../common/security/access-code-crypto.service';
+import { AccessCodeCryptoService, maskJobAccessCode } from '../../common/security/access-code-crypto.service';
+import { Organization } from '../organizations/entities/organization.entity';
+import { assertOrganizationServiceActive } from '../organizations/service-access';
 
 type Actor = {
   userId?: string;
@@ -50,10 +58,47 @@ type StructuredAddress = {
 
 type JobCoordinate = { lat: number; lng: number };
 
+const GEOCODE_CACHE_MAX_ENTRIES = 256;
+const GEOCODE_CACHE_MAX_KEY_LENGTH = 512;
+
+const ROUTING_CRITICAL_JOB_FIELDS = new Set<keyof UpdateJobDto>([
+  'customerId',
+  'customerName',
+  'customerPhone',
+  'customerEmail',
+  'pickupAddress',
+  'deliveryAddress',
+  'pickupAddressStructured',
+  'deliveryAddressStructured',
+  'pickupLocation',
+  'deliveryLocation',
+  'timeWindowStart',
+  'timeWindowEnd',
+  'weight',
+  'volume',
+  'quantity',
+  'priority',
+  'estimatedDuration',
+  'specialInstructions',
+  'routingRequirements',
+]);
+
 @Injectable()
 export class JobsService {
   private readonly logger = new Logger(JobsService.name);
   private readonly geocodeCache = new Map<string, JobCoordinate | null>();
+
+  private cacheGeocode(cacheKey: string, coordinate: JobCoordinate | null): void {
+    // A long-running API process must not retain every distinct address ever
+    // imported. Oversized keys are never cached, including failed lookups.
+    if (cacheKey.length > GEOCODE_CACHE_MAX_KEY_LENGTH) return;
+    this.geocodeCache.delete(cacheKey);
+    this.geocodeCache.set(cacheKey, coordinate);
+    if (this.geocodeCache.size > GEOCODE_CACHE_MAX_ENTRIES) {
+      const oldest = this.geocodeCache.keys().next().value;
+      if (oldest !== undefined) this.geocodeCache.delete(oldest);
+    }
+  }
 
   // Capacity constraints (configurable)
   private readonly MAX_WEIGHT_KG = 10000; // 10 tons
@@ -111,6 +156,10 @@ export class JobsService {
         configured('GEOCODING_PROVIDER') || process.env.GEOCODING_PROVIDER,
       GEOCODING_API_KEY:
         configured('GEOCODING_API_KEY') || process.env.GEOCODING_API_KEY,
+      GEOCODING_PERMANENT_ENABLED:
+        configured('GEOCODING_PERMANENT_ENABLED') ?? process.env.GEOCODING_PERMANENT_ENABLED,
+      GEOCODING_MONTHLY_REQUEST_LIMIT:
+        configured('GEOCODING_MONTHLY_REQUEST_LIMIT') ?? process.env.GEOCODING_MONTHLY_REQUEST_LIMIT,
       GEOCODING_BASE_URL:
         configured('GEOCODING_BASE_URL') || process.env.GEOCODING_BASE_URL,
       GEOCODING_COUNTRY:
@@ -126,29 +175,47 @@ export class JobsService {
       return undefined;
     }
 
-    const request = buildGeocodingRequest(normalizedAddress, this.geocodingEnv());
+    const env = this.geocodingEnv();
+    const request = buildGeocodingRequest(normalizedAddress, env);
     if (!request) return undefined;
 
-    const cacheKey = `${request.provider}:${normalizedAddress.toLowerCase()}`;
+    const cacheKey = `${request.provider}:${env.GEOCODING_COUNTRY || 'us'}:${normalizedAddress.toLowerCase()}`;
     if (this.geocodeCache.has(cacheKey)) {
       return this.geocodeCache.get(cacheKey) || undefined;
     }
 
+    if (request.provider === 'mapbox') {
+      try {
+        const queue = this.jobQueue;
+        if (!queue || !(await reserveMapboxGeocode(
+          queue.client,
+          queue.toKey('mapbox-permanent-geocoding'),
+          getMapboxMonthlyRequestLimit(env),
+        ))) return undefined;
+      } catch {
+        // A missing/unavailable counter is not permission to make a paid lookup.
+        return undefined;
+      }
+    }
+
     const timeoutMs = Number(this.configService?.get('GEOCODING_TIMEOUT_MS', 5000));
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), Number.isFinite(timeoutMs) ? timeoutMs : 5000);
+    const timeout = setTimeout(
+      () => controller.abort(),
+      Number.isFinite(timeoutMs) ? Math.min(15_000, Math.max(1, timeoutMs)) : 5000,
+    );
 
     try {
       const response = await fetch(request.url, {
         headers: request.headers,
         signal: controller.signal,
+        redirect: request.provider === 'mapbox' ? 'error' : 'follow',
       });
 
       if (!response.ok) {
         this.logger.warn(
           `${request.provider} geocoding failed with HTTP ${response.status}`,
         );
-        this.geocodeCache.set(cacheKey, null);
         return undefined;
       }
 
@@ -156,18 +223,13 @@ export class JobsService {
       const coordinate = this.normalizeCoordinate(
         coordinateFromGeocodingResponse(request.provider, payload),
       );
-      this.geocodeCache.set(cacheKey, coordinate || null);
+      this.cacheGeocode(cacheKey, coordinate || null);
       if (!coordinate) {
         this.logger.warn(`${request.provider} returned no usable geocode result`);
       }
       return coordinate;
-    } catch (error) {
-      this.geocodeCache.set(cacheKey, null);
-      this.logger.warn(
-        `${request.provider} geocoding failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+    } catch {
+      this.logger.warn(`${request.provider} geocoding request failed`);
       return undefined;
     } finally {
       clearTimeout(timeout);
@@ -240,6 +302,53 @@ export class JobsService {
     return { organizationId: actor.organizationId } as const;
   }
 
+  private async withActiveJobWrite<T>(
+    organizationId: string,
+    work: (manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    return this.jobRepository.manager.transaction(async (manager) => {
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId },
+        lock: { mode: 'pessimistic_read' },
+      });
+      if (!organization) throw new UnauthorizedException('Customer service is unavailable');
+      await assertOrganizationServiceActive(manager, organizationId);
+      return work(manager);
+    });
+  }
+
+  private async stageJobWebhook(manager: EntityManager, job: Job, eventType: 'job.created' | 'job.updated') {
+    if (!job.organizationId) return;
+    await this.platformService?.dispatchWebhookEvent({
+      organizationId: job.organizationId,
+      eventType,
+      payload: { job: maskJobAccessCode(job) },
+    }, manager);
+  }
+
+  private async findJobForWrite(manager: EntityManager, id: string, organizationId: string) {
+    const job = await manager.getRepository(Job).findOne({
+      where: { id, organizationId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!job) throw new NotFoundException(`Job with ID ${id} not found`);
+    return job;
+  }
+
+  private assertGenericJobRouteIntegrity(
+    current: Job,
+    update: Pick<UpdateJobDto, 'assignedRouteId' | 'status' | 'completedAt'>,
+  ) {
+    if (update.assignedRouteId !== undefined &&
+        update.assignedRouteId !== current.assignedRouteId) {
+      throw new ConflictException('Route assignment changes require planning or dispatch');
+    }
+    if (current.assignedRouteId &&
+        (update.status === JobStatus.COMPLETED || update.completedAt !== undefined)) {
+      throw new ConflictException('Routed job completion requires the route stop/proof workflow');
+    }
+  }
+
   private requireCustomerScope(customer: Customer, actor?: Actor) {
     if (
       actor?.organizationId &&
@@ -269,6 +378,7 @@ export class JobsService {
   }
 
   async create(createJobDto: CreateJobDto, actor?: Actor): Promise<Job> {
+    const scope = this.organizationWhere(actor);
     const now = new Date();
     const oneHourLater = new Date(now.getTime() + 60 * 60 * 1000);
 
@@ -319,7 +429,7 @@ export class JobsService {
 
     const linkedCustomer = createJobDto.customerId
       ? await this.customerRepository.findOne({
-          where: { id: createJobDto.customerId, ...this.organizationWhere(actor) },
+          where: { id: createJobDto.customerId, ...scope },
         })
       : null;
 
@@ -367,7 +477,7 @@ export class JobsService {
     // Create job with automatic "pending" status
     const job = this.jobRepository.create({
       ...createJobDto,
-      ...this.organizationWhere(actor),
+      ...scope,
       pickupAddressStructured: this.normalizeStructuredAddress(
         createJobDto.pickupAddressStructured,
       ),
@@ -388,24 +498,23 @@ export class JobsService {
       priority: createJobDto.priority || JobPriority.NORMAL,
     });
 
-    const savedJob = await this.jobRepository.save(job);
+    const savedJob = await this.withActiveJobWrite(scope.organizationId, async (manager) => {
+      const saved = await manager.getRepository(Job).save(job);
+      await this.stageJobWebhook(manager, saved, 'job.created');
+      return saved;
+    });
 
     // Add to BullMQ queue for processing
     await this.addToQueue(savedJob);
-    if (savedJob.organizationId) {
-      await this.platformService?.dispatchWebhookEvent({
-        organizationId: savedJob.organizationId,
-        eventType: 'job.created',
-        payload: { job: savedJob },
-      });
-    }
-
     this.logger.log(`Created job ${savedJob.id} and added to queue`);
 
     return this.withRoutingReadiness(savedJob);
   }
 
   async importJobs(items: CreateJobDto[], actor?: Actor): Promise<Job[]> {
+    if (!Array.isArray(items) || items.length > MAX_JOBS_PER_IMPORT) {
+      throw new BadRequestException(`Import accepts at most ${MAX_JOBS_PER_IMPORT} jobs`);
+    }
     const created: Job[] = [];
     for (const item of items) {
       created.push(await this.create(item, actor));
@@ -516,7 +625,44 @@ export class JobsService {
 
   async update(id: string, updateJobDto: UpdateJobDto, actor?: Actor): Promise<Job> {
     const job = await this.findOne(id, actor);
-    const safeUpdateDto: UpdateJobDto = { ...updateJobDto };
+    const routingCriticalEdit = Object.keys(updateJobDto).some((key) =>
+      ROUTING_CRITICAL_JOB_FIELDS.has(key as keyof UpdateJobDto),
+    );
+    const expectedRevision = updateJobDto.expectedRevision;
+    if (routingCriticalEdit && !expectedRevision) {
+      throw new BadRequestException(
+        'expectedRevision is required for routing-critical job edits',
+      );
+    }
+    if (
+      routingCriticalEdit &&
+      (this.normalizeLifecycleStatus(job.status) !== JobStatus.PENDING || job.assignedRouteId)
+    ) {
+      throw new ConflictException(
+        'Routing-critical job edits require a pending, unassigned job; use planning or dispatch for assigned work',
+      );
+    }
+    const { expectedRevision: _expectedRevision, ...updateFields } = updateJobDto;
+    const safeUpdateDto: UpdateJobDto = { ...updateFields };
+    // A scoped job lookup does not authorize caller-supplied related IDs.
+    // Validate references before queue, geocoding, persistence or webhook effects.
+    const scope = this.organizationWhere(actor);
+    if (safeUpdateDto.customerId != null) {
+      const customer = await this.customerRepository.findOne({
+        where: { id: safeUpdateDto.customerId, ...scope },
+      });
+      if (!customer) {
+        throw new BadRequestException('Customer is unavailable to this organization');
+      }
+    }
+    if (safeUpdateDto.assignedRouteId != null) {
+      const route = await this.jobRepository.manager.getRepository(Route).findOne({
+        where: { id: safeUpdateDto.assignedRouteId, ...scope },
+      });
+      if (!route) {
+        throw new BadRequestException('Route is unavailable to this organization');
+      }
+    }
     if (safeUpdateDto.routingRequirements) {
       const incomingSite = safeUpdateDto.routingRequirements.site as
         | (Record<string, unknown> & { accessCode?: string | null })
@@ -664,45 +810,73 @@ export class JobsService {
       );
     }
 
-    // If status changes from pending to something else, remove from queue
+    const { savedJob, previousStatus } = await this.withActiveJobWrite(scope.organizationId, async (manager) => {
+      const current = await this.findJobForWrite(manager, id, scope.organizationId);
+      const previousStatus = current.status;
+      this.assertGenericJobRouteIntegrity(current, safeUpdateDto);
+      if (safeUpdateDto.status) {
+        safeUpdateDto.status = this.ensureValidStatusTransition(current.status, safeUpdateDto.status);
+      }
+      if (routingCriticalEdit) {
+        if (this.normalizeLifecycleStatus(current.status) !== JobStatus.PENDING || current.assignedRouteId) {
+          throw new ConflictException(
+            'Routing-critical job edits require a pending, unassigned job; use planning or dispatch for assigned work',
+          );
+        }
+        const result = await manager.getRepository(Job)
+          .createQueryBuilder()
+          .update(Job)
+          .set(safeUpdateDto as any)
+          .where('id = :id', { id })
+          .andWhere('organization_id = :organizationId', scope)
+          .andWhere('status IN (:...editableStatuses)', {
+            editableStatuses: [JobStatus.PENDING, JobStatus.UNSCHEDULED],
+          })
+          .andWhere('assigned_route_id IS NULL')
+          .andWhere('revision = :expectedRevision', { expectedRevision })
+          .execute();
+        if (result.affected !== 1) {
+          throw new ConflictException(
+            'Job changed after this draft was opened or is no longer pending and unassigned; refresh and review before saving',
+          );
+        }
+        const savedJob = await this.findJobForWrite(manager, id, scope.organizationId);
+        await this.stageJobWebhook(manager, savedJob, 'job.updated');
+        return { savedJob, previousStatus };
+      }
+      Object.assign(current, safeUpdateDto);
+      const savedJob = await manager.getRepository(Job).save(current);
+      await this.stageJobWebhook(manager, savedJob, 'job.updated');
+      return { savedJob, previousStatus };
+    });
+
+    // Queue effects happen only after the database write has succeeded.
     if (
       safeUpdateDto.status &&
       safeUpdateDto.status !== JobStatus.PENDING &&
-      this.normalizeLifecycleStatus(job.status) === JobStatus.PENDING
+      this.normalizeLifecycleStatus(previousStatus) === JobStatus.PENDING
     ) {
       await this.removeFromQueue(job.id);
     }
-
-    // If status changes to pending, add to queue
     if (
       safeUpdateDto.status === JobStatus.PENDING &&
-      this.normalizeLifecycleStatus(job.status) !== JobStatus.PENDING
+      this.normalizeLifecycleStatus(previousStatus) !== JobStatus.PENDING
     ) {
-      await this.addToQueue(job);
+      await this.addToQueue(savedJob);
     }
-
-    Object.assign(job, safeUpdateDto);
-    const savedJob = await this.jobRepository.save(job);
-    if (savedJob.organizationId) {
-      await this.platformService?.dispatchWebhookEvent({
-        organizationId: savedJob.organizationId,
-        eventType: 'job.updated',
-        payload: { job: savedJob },
-      });
-    }
-
     return this.withRoutingReadiness(savedJob);
   }
 
   async remove(id: string, actor?: Actor): Promise<void> {
-    const job = await this.findOne(id, actor);
-
-    // Remove from queue if pending
-    if (job.status === JobStatus.PENDING) {
-      await this.removeFromQueue(id);
-    }
-
-    await this.jobRepository.softRemove(job);
+    const scope = this.organizationWhere(actor);
+    const wasPending = await this.withActiveJobWrite(scope.organizationId, async (manager) => {
+      const job = await this.findJobForWrite(manager, id, scope.organizationId);
+      await manager.getRepository(Job).softRemove(job);
+      return job.status === JobStatus.PENDING;
+    });
+    // The queue consumer rechecks database state; cleanup follows the durable
+    // soft-delete so a queue error cannot leave an undeleted job behind.
+    if (wasPending) await this.removeFromQueue(id);
   }
 
   async getStatistics(actor?: Actor) {
@@ -780,7 +954,8 @@ export class JobsService {
     }
   }
 
-  async getQueueStatus() {
+  async getQueueStatus(actor?: Actor) {
+    const scope = actor ? this.organizationWhere(actor) : null;
     if (!this.jobQueue) {
       return {
         waiting: [],
@@ -799,13 +974,30 @@ export class JobsService {
       };
     }
 
-    const [waiting, active, completed, failed, delayed] = await Promise.all([
-      this.jobQueue.getWaiting(),
-      this.jobQueue.getActive(),
-      this.jobQueue.getCompleted(),
-      this.jobQueue.getFailed(),
-      this.jobQueue.getDelayed(),
+    // Health probes need counts only, never operational queue payloads.
+    if (!scope) {
+      return {
+        waiting: [], active: [], completed: [], failed: [], delayed: [],
+        counts: await this.jobQueue.getJobCounts(),
+        queueEnabled: true,
+      };
+    }
+    const batches = await Promise.all([
+      this.jobQueue.getWaiting(0, 99),
+      this.jobQueue.getActive(0, 99),
+      this.jobQueue.getCompleted(0, 99),
+      this.jobQueue.getFailed(0, 99),
+      this.jobQueue.getDelayed(0, 99),
     ]);
+    const ids = [...new Set(batches.flat().map((entry) => entry.data?.jobId)
+      .filter((id): id is string => typeof id === 'string'))];
+    const owned = ids.length ? await this.jobRepository.find({
+      where: { ...scope, id: In(ids) }, select: ['id'],
+    }) : [];
+    const ownedIds = new Set(owned.map((job) => job.id));
+    const [waiting, active, completed, failed, delayed] = batches.map(
+      (batch) => batch.filter((entry) => ownedIds.has(entry.data?.jobId)),
+    );
 
     return {
       waiting: waiting.map(this.formatBullJob),
@@ -821,6 +1013,8 @@ export class JobsService {
         delayed: delayed.length,
       },
       queueEnabled: true,
+      sampled: true,
+      sampleLimitPerState: 100,
     };
   }
 
@@ -863,74 +1057,71 @@ export class JobsService {
   // New workflow methods
 
   async updateBilling(id: string, updateBillingDto: UpdateBillingDto, actor?: Actor): Promise<Job> {
-    const job = await this.findOne(id, actor);
-
-    Object.assign(job, {
-      billingStatus: updateBillingDto.billingStatus,
-      billingAmount: updateBillingDto.billingAmount,
-      billingNotes: updateBillingDto.billingNotes,
-      invoiceRef: updateBillingDto.invoiceRef,
+    const scope = this.organizationWhere(actor);
+    return this.withActiveJobWrite(scope.organizationId, async (manager) => {
+      const job = await this.findJobForWrite(manager, id, scope.organizationId);
+      Object.assign(job, {
+        billingStatus: updateBillingDto.billingStatus,
+        billingAmount: updateBillingDto.billingAmount,
+        billingNotes: updateBillingDto.billingNotes,
+        invoiceRef: updateBillingDto.invoiceRef,
+      });
+      return manager.getRepository(Job).save(job);
     });
-
-    return this.jobRepository.save(job);
   }
 
   async updateLifecycle(id: string, updateLifecycleDto: UpdateLifecycleDto, actor?: Actor): Promise<Job> {
-    const job = await this.findOne(id, actor);
-    const nextStatus = this.ensureValidStatusTransition(job.status, updateLifecycleDto.status);
-
-    Object.assign(job, {
-      status: nextStatus,
-      startDate: updateLifecycleDto.startDate ? new Date(updateLifecycleDto.startDate) : job.startDate,
-      endDate: updateLifecycleDto.endDate ? new Date(updateLifecycleDto.endDate) : job.endDate,
+    const scope = this.organizationWhere(actor);
+    return this.withActiveJobWrite(scope.organizationId, async (manager) => {
+      const job = await this.findJobForWrite(manager, id, scope.organizationId);
+      const nextStatus = this.ensureValidStatusTransition(job.status, updateLifecycleDto.status);
+      this.assertGenericJobRouteIntegrity(job, { status: nextStatus });
+      Object.assign(job, {
+        status: nextStatus,
+        startDate: updateLifecycleDto.startDate ? new Date(updateLifecycleDto.startDate) : job.startDate,
+        endDate: updateLifecycleDto.endDate ? new Date(updateLifecycleDto.endDate) : job.endDate,
+      });
+      if (nextStatus === JobStatus.ARCHIVED) job.archivedAt = new Date();
+      if (nextStatus === JobStatus.COMPLETED && !job.completedAt) job.completedAt = new Date();
+      return manager.getRepository(Job).save(job);
     });
-
-    // If archiving, set archivedAt timestamp
-    if (nextStatus === JobStatus.ARCHIVED) {
-      job.archivedAt = new Date();
-    }
-    if (nextStatus === JobStatus.COMPLETED && !job.completedAt) {
-      job.completedAt = new Date();
-    }
-
-    return this.jobRepository.save(job);
   }
 
   async cloneJob(id: string, actor?: Actor): Promise<Job> {
-    const sourceJob = await this.findOne(id, actor);
-
-    // Create new job with same properties but reset status and dates
-    const clonedJob = this.jobRepository.create({
-      customerName: sourceJob.customerName,
-      customerPhone: sourceJob.customerPhone,
-      customerEmail: sourceJob.customerEmail,
-      pickupAddress: sourceJob.pickupAddress,
-      deliveryAddress: sourceJob.deliveryAddress,
-      pickupAddressStructured: sourceJob.pickupAddressStructured,
-      deliveryAddressStructured: sourceJob.deliveryAddressStructured,
-      pickupLocation: sourceJob.pickupLocation,
-      deliveryLocation: sourceJob.deliveryLocation,
-      priority: sourceJob.priority,
-      weight: sourceJob.weight,
-      volume: sourceJob.volume,
-      quantity: sourceJob.quantity,
-      notes: sourceJob.notes,
-      specialInstructions: sourceJob.specialInstructions,
-      customerId: sourceJob.customerId,
-      organizationId: sourceJob.organizationId,
-      timeWindowStart: sourceJob.timeWindowStart,
-      timeWindowEnd: sourceJob.timeWindowEnd,
-      // Reset workflow fields
-      status: JobStatus.UNSCHEDULED,
-      startDate: undefined,
-      endDate: undefined,
-      billingStatus: BillingStatus.UNPAID,
-      billingAmount: sourceJob.billingAmount,
-      billingNotes: undefined,
-      invoiceRef: undefined,
+    const scope = this.organizationWhere(actor);
+    return this.withActiveJobWrite(scope.organizationId, async (manager) => {
+      const sourceJob = await this.findJobForWrite(manager, id, scope.organizationId);
+      const clonedJob = manager.getRepository(Job).create({
+        customerName: sourceJob.customerName,
+        customerPhone: sourceJob.customerPhone,
+        customerEmail: sourceJob.customerEmail,
+        pickupAddress: sourceJob.pickupAddress,
+        deliveryAddress: sourceJob.deliveryAddress,
+        pickupAddressStructured: sourceJob.pickupAddressStructured,
+        deliveryAddressStructured: sourceJob.deliveryAddressStructured,
+        pickupLocation: sourceJob.pickupLocation,
+        deliveryLocation: sourceJob.deliveryLocation,
+        priority: sourceJob.priority,
+        weight: sourceJob.weight,
+        volume: sourceJob.volume,
+        quantity: sourceJob.quantity,
+        notes: sourceJob.notes,
+        specialInstructions: sourceJob.specialInstructions,
+        customerId: sourceJob.customerId,
+        organizationId: sourceJob.organizationId,
+        timeWindowStart: sourceJob.timeWindowStart,
+        timeWindowEnd: sourceJob.timeWindowEnd,
+        // Reset workflow fields
+        status: JobStatus.UNSCHEDULED,
+        startDate: undefined,
+        endDate: undefined,
+        billingStatus: BillingStatus.UNPAID,
+        billingAmount: sourceJob.billingAmount,
+        billingNotes: undefined,
+        invoiceRef: undefined,
+      });
+      return manager.getRepository(Job).save(clonedJob);
     });
-
-    return this.jobRepository.save(clonedJob);
   }
 
   async findHistory(start: Date, end: Date, actor?: Actor): Promise<Job[]> {

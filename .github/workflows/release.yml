@@ -1,4 +1,4 @@
-name: Promote Trovan Website
+name: Promote Trovan Release
 
 on:
   workflow_dispatch:
@@ -14,110 +14,547 @@ on:
         description: Full commit SHA that passed the release gate
         type: string
         required: true
+      staging_mode:
+        description: Staging only; production must use deploy-and-verify
+        type: choice
+        required: true
+        default: deploy-and-verify
+        options:
+          - deploy-and-verify
+          - activate
+          - verify-running
 
 permissions:
   contents: read
+  actions: read
+  deployments: write
 
 env:
-  NODE_VERSION: "24"
-  RELEASE_SHA: ${{ inputs.release_sha }}
-  DEPLOY_TARGET: ${{ inputs.target }}
+  NODE_VERSION: '24'
 
 jobs:
   promote:
-    name: Promote Immutable Website SHA
+    name: Promote Immutable SHA
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     environment: ${{ inputs.target }}
+    concurrency:
+      group: trovan-release-${{ inputs.target }}
+      cancel-in-progress: false
 
     steps:
-      - name: Validate full SHA input
+      - name: Validate release SHA and mode
+        id: release_plan
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TARGET: ${{ inputs.target }}
+          STAGING_MODE: ${{ inputs.staging_mode }}
+          INITIAL_ACTIVATION_SHA: ${{ inputs.target == 'staging' && vars.TROVAN_STAGING_INITIAL_ACTIVATION_SHA || '' }}
         run: |
           if ! printf '%s' "$RELEASE_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
             echo "release_sha must be a full 40-character commit SHA"
             exit 1
           fi
+          deploy=false
+          verify_staging=false
+          case "$RELEASE_TARGET:$STAGING_MODE" in
+            production:deploy-and-verify) deploy=true ;;
+            staging:deploy-and-verify) deploy=true; verify_staging=true ;;
+            staging:verify-running) verify_staging=true ;;
+            staging:activate)
+              if [ "$INITIAL_ACTIVATION_SHA" != "$RELEASE_SHA" ]; then
+                echo "Initial staging activation requires a protected approval pin for this exact SHA"
+                exit 1
+              fi
+              deploy=true
+              ;;
+            *) echo "Invalid release target or staging mode"; exit 1 ;;
+          esac
+          printf 'deploy=%s\nverify_staging=%s\n' "$deploy" "$verify_staging" >> "$GITHUB_OUTPUT"
 
-      - name: Require successful release gate
+      - name: Checkout protected main for provenance
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Require reviewed SHA and successful release CI
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/verify-release-sha-provenance.mjs
+
+      - name: Verify protected environment approval
+        env:
+          RELEASE_TARGET: ${{ inputs.target }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/verify-release-approval.mjs
+
+      - name: Require successful staging deployment for production
+        id: verified_staging
+        if: inputs.target == 'production'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
         run: |
-          conclusion="$(
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${RELEASE_SHA}&event=push" \
-              --jq '[.workflow_runs[] | select(.name == "Trovan Release Gate")][0].conclusion // empty'
-          )"
-          if [ "$conclusion" != "success" ]; then
-            echo "Trovan Release Gate has not succeeded for $RELEASE_SHA"
-            exit 1
-          fi
+          run_url="$(node scripts/verify-staging-attestation.mjs)"
+          printf 'run_url=%s\n' "$run_url" >> "$GITHUB_OUTPUT"
 
       - name: Checkout exact release SHA
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_SHA }}
+          ref: ${{ inputs.release_sha }}
 
       - name: Confirm checked-out SHA
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
 
+      - name: Require current operations and approval evidence
+        if: inputs.target == 'production'
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          LAUNCH_GATE_EVIDENCE_JSON: ${{ secrets.LAUNCH_GATE_EVIDENCE_JSON }}
+          VERIFIED_STAGING_RUN_URL: ${{ steps.verified_staging.outputs.run_url }}
+        run: |
+          if [ -z "$LAUNCH_GATE_EVIDENCE_JSON" ]; then
+            echo "LAUNCH_GATE_EVIDENCE_JSON is required for production promotion"
+            exit 1
+          fi
+          if [ -z "$VERIFIED_STAGING_RUN_URL" ] || ! printf '%s' "$LAUNCH_GATE_EVIDENCE_JSON" |
+            jq -es --arg url "$VERIFIED_STAGING_RUN_URL" 'length == 1 and .[0].stagingEvidenceUrl == $url' >/dev/null 2>&1; then
+            echo "Launch evidence must be valid JSON and reference the verified staging workflow attempt" >&2
+            exit 1
+          fi
+          receipt="$(printf '%s' "$LAUNCH_GATE_EVIDENCE_JSON" | node scripts/validate-launch-gate-evidence.mjs --stdin "$RELEASE_SHA")" || exit 1
+          mkdir -p release-evidence
+          printf '%s\n' "$receipt" > release-evidence/launch-gate-validation.json
+
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
+      - name: Require protected staging service probe inputs
+        if: inputs.target == 'staging'
+        env:
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ inputs.target == 'staging' && vars.TROVAN_STAGING_ACCESS_ORIGINS || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_ID: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_ID || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_SECRET: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_SECRET || '' }}
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
+          ROUTING_SERVICE_URL: ${{ vars.ROUTING_SERVICE_URL }}
+          TROVAN_STAGING_CALLBACK_ORIGIN: ${{ vars.TROVAN_STAGING_CALLBACK_ORIGIN }}
+          POSTMARK_BOUNCE_WEBHOOK_URL: ${{ secrets.POSTMARK_BOUNCE_WEBHOOK_URL }}
+        run: |
+          node --input-type=module -e '
+            import { makeReleaseFetch } from "./scripts/protected-staging-fetch.mjs";
+            makeReleaseFetch(["BACKEND_URL", "FRONTEND_URL", "STAFF_FRONTEND_URL", "ROUTING_SERVICE_URL"].map((key) => process.env[key]));
+            console.log("Protected staging origins and service probe credentials are configured.");
+          '
+          node scripts/staging-callback-boundary.mjs --config
+          node scripts/staging-frontend-ingress.mjs
+
+      - name: Require hosted WorkOS browser inputs
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ vars.FRONTEND_URL }}
+          PLAYWRIGHT_SKIP_WEBSERVER: 'true'
+          LAUNCH_AUDIT_API_URL: ${{ vars.BACKEND_URL }}
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
+          WORKOS_TEST_AUTH_ORIGIN: ${{ vars.WORKOS_TEST_AUTH_ORIGIN }}
+          STAFF_WORKOS_TEST_AUTH_ORIGIN: ${{ vars.STAFF_WORKOS_TEST_AUTH_ORIGIN }}
+          WORKOS_TEST_EMAIL: ${{ secrets.WORKOS_TEST_EMAIL }}
+          WORKOS_TEST_PASSWORD: ${{ secrets.WORKOS_TEST_PASSWORD }}
+          STAFF_WORKOS_TEST_EMAIL: ${{ secrets.STAFF_WORKOS_TEST_EMAIL }}
+          STAFF_WORKOS_TEST_PASSWORD: ${{ secrets.STAFF_WORKOS_TEST_PASSWORD }}
+          STAGING_EXPIRED_AUTH_TOKEN: ${{ secrets.STAGING_EXPIRED_AUTH_TOKEN }}
+          LAUNCH_AUDIT_AUTH_TOKEN: ${{ secrets.STAGING_AUTH_TOKEN }}
+          STAGING_DRIVER_AUTH_TOKEN: ${{ secrets.STAGING_DRIVER_AUTH_TOKEN }}
+          TROVAN_STAGING_CUSTOMER_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_CUSTOMER_ACCESS_SESSION }}
+          TROVAN_STAGING_STAFF_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_STAFF_ACCESS_SESSION }}
+          TROVAN_STAGING_API_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_API_ACCESS_SESSION }}
+        run: node scripts/verify-hosted-workos-config.mjs
+
+      - name: Require strict staging smoke inputs before deployment
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        env: &strict_staging_smoke_env
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ inputs.target == 'staging' && vars.TROVAN_STAGING_ACCESS_ORIGINS || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_ID: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_ID || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_SECRET: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_SECRET || '' }}
+          STAGING_FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          STAGING_BACKEND_URL: ${{ vars.BACKEND_URL }}
+          STAGING_ROUTING_SERVICE_URL: ${{ vars.ROUTING_SERVICE_URL }}
+          STAGING_FIXTURE_PRIMARY_ORG_ID: ${{ vars.STAGING_FIXTURE_PRIMARY_ORG_ID }}
+          STAGING_FIXTURE_SECOND_ORG_ID: ${{ vars.STAGING_FIXTURE_SECOND_ORG_ID }}
+          STAGING_FIXTURE_STAFF_ORG_ID: ${{ vars.STAGING_FIXTURE_STAFF_ORG_ID }}
+          STAGING_AUTH_TOKEN: ${{ secrets.STAGING_AUTH_TOKEN }}
+          STAGING_OPERATOR_AUTH_TOKEN: ${{ secrets.STAGING_OPERATOR_AUTH_TOKEN }}
+          STAGING_SECOND_ORG_AUTH_TOKEN: ${{ secrets.STAGING_SECOND_ORG_AUTH_TOKEN }}
+          STAGING_DRIVER_AUTH_TOKEN: ${{ secrets.STAGING_DRIVER_AUTH_TOKEN }}
+          STAGING_EXPIRED_AUTH_TOKEN: ${{ secrets.STAGING_EXPIRED_AUTH_TOKEN }}
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
+          ROUTING_SERVICE_INTERNAL_TOKEN: ${{ secrets.ROUTING_SERVICE_INTERNAL_TOKEN }}
+          WORKOS_TEST_EMAIL: ${{ secrets.WORKOS_TEST_EMAIL }}
+          WORKOS_TEST_PASSWORD: ${{ secrets.WORKOS_TEST_PASSWORD }}
+          WORKOS_CLIENT_ID: ${{ secrets.WORKOS_CLIENT_ID }}
+          WORKOS_API_KEY: ${{ secrets.WORKOS_API_KEY }}
+          WORKOS_REDIRECT_URI: ${{ vars.WORKOS_REDIRECT_URI }}
+          WORKOS_LOGOUT_REDIRECT_URI: ${{ vars.WORKOS_LOGOUT_REDIRECT_URI }}
+          ROUTING_MATRIX_PROVIDER: osrm
+          ROUTING_MATRIX_BASE_URL: ${{ secrets.ROUTING_MATRIX_BASE_URL }}
+          ROUTING_MATRIX_PROVIDER_LABEL: ${{ vars.ROUTING_MATRIX_PROVIDER_LABEL }}
+          ROUTING_MATRIX_TOKEN: ${{ secrets.ROUTING_MATRIX_TOKEN }}
+          ROUTING_MATRIX_ALLOW_FALLBACK: 'false'
+          TROVAN_SOLVER_VERSION: ${{ vars.TROVAN_SOLVER_VERSION }}
+          GEOCODING_PROVIDER: mapbox
+          GEOCODING_API_KEY: ${{ secrets.GEOCODING_API_KEY }}
+          GEOCODING_PERMANENT_ENABLED: ${{ vars.GEOCODING_PERMANENT_ENABLED }}
+          GEOCODING_MONTHLY_REQUEST_LIMIT: ${{ vars.GEOCODING_MONTHLY_REQUEST_LIMIT }}
+          ERROR_MONITORING_WEBHOOK_URL: ${{ secrets.ERROR_MONITORING_WEBHOOK_URL }}
+          ERROR_MONITORING_WEBHOOK_TOKEN: ${{ secrets.ERROR_MONITORING_WEBHOOK_TOKEN }}
+          ERROR_MONITORING_TEST_READBACK_URL: ${{ secrets.ERROR_MONITORING_TEST_READBACK_URL }}
+          ERROR_MONITORING_TEST_ACK_URL: ${{ secrets.ERROR_MONITORING_TEST_ACK_URL }}
+          ACCESS_CODE_ENCRYPTION_KEY: ${{ secrets.ACCESS_CODE_ENCRYPTION_KEY }}
+          ACCESS_CODE_KEY_VERSION: ${{ vars.ACCESS_CODE_KEY_VERSION }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+          STRIPE_PRICE_LAUNCH: ${{ secrets.STRIPE_PRICE_LAUNCH }}
+          STRIPE_PRICE_SCALE: ${{ secrets.STRIPE_PRICE_SCALE }}
+          STRIPE_ALLOW_TEST_EXERCISE: 'true'
+          STAGING_WEBHOOK_RECEIVER_URL: ${{ secrets.STAGING_WEBHOOK_RECEIVER_URL }}
+          POSTMARK_SERVER_TOKEN: ${{ secrets.POSTMARK_SERVER_TOKEN }}
+          POSTMARK_FROM_EMAIL: ${{ vars.POSTMARK_FROM_EMAIL }}
+          LEAD_INTAKE_EMAIL: ${{ vars.LEAD_INTAKE_EMAIL }}
+          STAGING_LEAD_VERIFIED_INBOX: ${{ secrets.STAGING_LEAD_VERIFIED_INBOX }}
+          LEAD_INTAKE_FROM_EMAIL: ${{ vars.LEAD_INTAKE_FROM_EMAIL }}
+          STAGING_WEBSITE_LEAD_EXERCISE: ${{ vars.STAGING_WEBSITE_LEAD_EXERCISE }}
+          STAGING_LEAD_THROTTLE_EXERCISE: ${{ vars.STAGING_LEAD_THROTTLE_EXERCISE }}
+          POSTMARK_BOUNCE_WEBHOOK_URL: ${{ secrets.POSTMARK_BOUNCE_WEBHOOK_URL }}
+          POSTMARK_WEBHOOK_USERNAME: ${{ secrets.POSTMARK_WEBHOOK_USERNAME }}
+          POSTMARK_WEBHOOK_PASSWORD: ${{ secrets.POSTMARK_WEBHOOK_PASSWORD }}
+          POSTMARK_BOUNCE_HASH_KEY: ${{ secrets.POSTMARK_BOUNCE_HASH_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+        run: node scripts/staging-smoke-preflight.mjs
+
       - name: Install dependencies
         run: npm ci
 
-      - name: Require zero high or critical advisories
+      - name: Reject unreviewed staff support entry points
+        run: npm run release:verify-staff-support-surfaces
+
+      - name: Recheck production dependency gate
         run: npm audit --audit-level=high
 
-      - name: Build exact website
+      - name: Build exact frontend
         env:
-          VITE_RELEASE_SHA: ${{ env.RELEASE_SHA }}
-        run: npm run build --workspace=frontend
+          TROVAN_FRONTEND_BUILD_MODE: ${{ inputs.target == 'staging' && 'staging' || 'release-production' }}
+          VITE_REST_API_URL: ${{ vars.BACKEND_URL }}
+          VITE_API_URL: ${{ vars.BACKEND_URL }}
+          VITE_WS_URL: ${{ inputs.target == 'staging' && vars.BACKEND_URL || vars.WEBSOCKET_URL || vars.BACKEND_URL }}
+          VITE_WS_WITH_CREDENTIALS: ${{ inputs.target == 'staging' }}
+          VITE_ENABLE_SOCKETS: 'true'
+          VITE_API_TIMEOUT_MS: '8000'
+          VITE_RELEASE_SHA: ${{ inputs.release_sha }}
+        run: npm run build --workspace=frontend -- --mode "$TROVAN_FRONTEND_BUILD_MODE"
 
-      - name: Verify website build and launch media
+      - name: Verify exact customer and website HTML metadata
+        run: npm run verify:site-build
+
+      - name: Require reviewed staff origin
+        env:
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
         run: |
-          npm run verify:site-build
-          npm run verify:launch-media
-
-      - name: Deploy exact SHA to Cloudflare staging
-        if: env.DEPLOY_TARGET == 'staging'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler@4.128.0 deploy --env staging
-
-      - name: Deploy exact SHA to Cloudflare production
-        if: env.DEPLOY_TARGET == 'production'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler@4.128.0 deploy --env=""
-
-      - name: Verify deployed website
-        env:
-          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
-        run: |
-          site_url="$FRONTEND_URL"
-          if [ -z "$site_url" ]; then
-            if [ "$DEPLOY_TARGET" = "production" ]; then
-              site_url="https://trytrovan.com"
-            else
-              site_url="https://trytrovan-staging.loganmetsker.workers.dev"
-            fi
+          if ! printf '%s' "$STAFF_FRONTEND_URL" | grep -Eq '^https://[^/]+/?$'; then
+            echo "STAFF_FRONTEND_URL must be a reviewed HTTPS origin in the protected environment"
+            exit 1
           fi
 
-          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "$site_url" > /dev/null
-          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors \
-            "$site_url/api/marketing-leads/health" |
-            jq -e '.status == "ready"' > /dev/null
-          curl -fsSI "$site_url/sitemap.xml" |
-            tr -d '\r' |
-            grep -Eiq '^content-type: (application|text)/xml'
-          curl -fsS "$site_url/sitemap.xml" | grep -q '<urlset'
-          curl -fsSI "$site_url/.well-known/security.txt" |
-            tr -d '\r' |
-            grep -Eiq '^content-type: text/plain'
-          curl -fsS "$site_url/.well-known/security.txt" |
-            grep -q 'Canonical: https://trytrovan.com/.well-known/security.txt'
+      - name: Build exact staff staging frontend
+        if: inputs.target == 'staging'
+        env:
+          VITE_REST_API_URL: ${{ vars.BACKEND_URL }}
+          VITE_RELEASE_SHA: ${{ inputs.release_sha }}
+          VITE_AUTH_BYPASS: 'false'
+          VITE_MOCK_PREVIEW: 'false'
+          VITE_STAFF_SUPPORT_UI_ENABLED: 'true'
+          VITE_STAFF_SUPPORT_WRITES_UI_ENABLED: 'false'
+        run: npm run build:staff --workspace=frontend -- --mode staff-staging
+
+      - name: Build exact staff production frontend
+        if: inputs.target == 'production'
+        env:
+          VITE_REST_API_URL: ${{ vars.BACKEND_URL }}
+          VITE_RELEASE_SHA: ${{ inputs.release_sha }}
+          VITE_AUTH_BYPASS: 'false'
+          VITE_MOCK_PREVIEW: 'false'
+          VITE_STAFF_SUPPORT_UI_ENABLED: 'false'
+          VITE_STAFF_SUPPORT_WRITES_UI_ENABLED: 'false'
+        run: npm run build:staff --workspace=frontend -- --mode staff-release-production
+
+      - name: Prove frontend artifact separation
+        run: |
+          npm run release:verify-staff-boundary
+          node --test scripts/staff-build-headers.test.mjs
+
+      - name: Verify Cloudflare static asset limits
+        run: node scripts/verify-cloudflare-asset-sizes.mjs frontend/dist frontend/dist-staff
+
+      - name: Capture current provider versions
+        if: steps.release_plan.outputs.deploy == 'true'
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TARGET: ${{ inputs.target }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_BACKEND_SERVICE_ID: ${{ secrets.RENDER_BACKEND_SERVICE_ID }}
+          RENDER_ROUTING_SERVICE_ID: ${{ secrets.RENDER_ROUTING_SERVICE_ID }}
+        run: bash scripts/capture-release-versions.sh "$RELEASE_TARGET" before
+
+      - name: Upload rollback targets before deploying
+        if: steps.release_plan.outputs.deploy == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.target }}-rollback-before-${{ inputs.release_sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            rollback-targets/rollback-receipt.json
+            rollback-targets/release-sha.txt
+            rollback-targets/cloudflare-before.json
+            rollback-targets/cloudflare-staff-before.json
+            rollback-targets/render-backend-before.json
+            rollback-targets/render-routing-before.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Deploy Render services at exact SHA
+        if: steps.release_plan.outputs.deploy == 'true'
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_STAGING_INITIAL_ACTIVATION: ${{ inputs.target == 'staging' && inputs.staging_mode == 'activate' }}
+          RENDER_STAGING_WORKSPACE_ID: ${{ inputs.target == 'staging' && vars.RENDER_STAGING_WORKSPACE_ID || '' }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_BACKEND_SERVICE_ID: ${{ secrets.RENDER_BACKEND_SERVICE_ID }}
+          RENDER_ROUTING_SERVICE_ID: ${{ secrets.RENDER_ROUTING_SERVICE_ID }}
+        run: node scripts/render-release-gates.mjs --deploy
+
+      - name: Verify Render readiness before deploying frontends
+        if: steps.release_plan.outputs.deploy == 'true'
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ inputs.target == 'staging' && vars.TROVAN_STAGING_ACCESS_ORIGINS || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_ID: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_ID || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_SECRET: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_SECRET || '' }}
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+          ROUTING_SERVICE_URL: ${{ vars.ROUTING_SERVICE_URL }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+        run: node scripts/render-release-gates.mjs --verify-runtime
+
+      - name: Deploy customer Cloudflare assets
+        if: steps.release_plan.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ "${{ inputs.target }}" = "staging" ]; then
+            npx wrangler@4.114.0 deploy --env staging
+          else
+            npx wrangler@4.114.0 deploy
+          fi
+
+      - name: Deploy staff Cloudflare assets
+        if: steps.release_plan.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ "${{ inputs.target }}" = "staging" ]; then
+            npx wrangler@4.114.0 deploy --config wrangler.staff.toml --env staging
+          else
+            npx wrangler@4.114.0 deploy --config wrangler.staff.toml
+          fi
+
+      - name: Wait for immutable release health
+        env:
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ inputs.target == 'staging' && vars.TROVAN_STAGING_ACCESS_ORIGINS || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_ID: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_ID || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_SECRET: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_SECRET || '' }}
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
+          ROUTING_SERVICE_URL: ${{ vars.ROUTING_SERVICE_URL }}
+        run: node scripts/verify-release-health.mjs
+
+      - name: Prove exact SHA on every deployed surface
+        env: &release_identity_env
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ inputs.target == 'staging' && vars.TROVAN_STAGING_ACCESS_ORIGINS || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_ID: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_ID || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_SECRET: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_SECRET || '' }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
+          ROUTING_SERVICE_URL: ${{ vars.ROUTING_SERVICE_URL }}
+        run: npm run release:verify-identity
+
+      - name: Prove deployed HTML and frontend assets match the exact build
+        env:
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ inputs.target == 'staging' && vars.TROVAN_STAGING_ACCESS_ORIGINS || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_ID: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_ID || '' }}
+          TROVAN_STAGING_ACCESS_CLIENT_SECRET: ${{ inputs.target == 'staging' && secrets.TROVAN_STAGING_ACCESS_CLIENT_SECRET || '' }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
+          RELEASE_ASSET_EVIDENCE_PATH: release-evidence/static-assets.json
+        run: |
+          mkdir -p release-evidence
+          npm run release:verify-static-assets
+          printf '%s\n' "$RELEASE_SHA" > release-evidence/release-sha.txt
+
+      - name: Verify the isolated callback boundary before provider smoke
+        if: inputs.target == 'staging'
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
+          ROUTING_SERVICE_URL: ${{ vars.ROUTING_SERVICE_URL }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ vars.TROVAN_STAGING_ACCESS_ORIGINS }}
+          TROVAN_STAGING_CALLBACK_ORIGIN: ${{ vars.TROVAN_STAGING_CALLBACK_ORIGIN }}
+          POSTMARK_BOUNCE_WEBHOOK_URL: ${{ secrets.POSTMARK_BOUNCE_WEBHOOK_URL }}
+        run: node scripts/staging-callback-boundary.mjs --probe
+
+      - name: Run strict staging smoke
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        env: *strict_staging_smoke_env
+        run: |
+          umask 077
+          export STAGING_SMOKE_DIR="$RUNNER_TEMP/trovan-strict-staging-smoke"
+          mkdir -- "$STAGING_SMOKE_DIR"
+          smoke_status=0
+          npm run staging:smoke > "$STAGING_SMOKE_DIR/process.log" 2>&1 || smoke_status=$?
+          node scripts/staging-smoke-receipt.mjs --console-summary "$STAGING_SMOKE_DIR/staging-smoke-results.json" "$smoke_status"
+
+      - name: Create redacted staging smoke receipt
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TARGET: ${{ inputs.target }}
+          STAGING_MODE: ${{ inputs.staging_mode }}
+        run: |
+          receipt="$(node scripts/staging-smoke-receipt.mjs "$RUNNER_TEMP/trovan-strict-staging-smoke/staging-smoke-results.json")" || exit 1
+          mkdir -p release-evidence
+          printf '%s\n' "$receipt" > release-evidence/staging-smoke-receipt.json
+
+      - name: Install hosted browser
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        run: npx playwright install --with-deps chromium
+
+      - name: Run authenticated hosted Playwright gate
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ vars.FRONTEND_URL }}
+          PLAYWRIGHT_SKIP_WEBSERVER: 'true'
+          LAUNCH_AUDIT_API_URL: ${{ vars.BACKEND_URL }}
+          LAUNCH_AUDIT_AUTH_TOKEN: ${{ secrets.STAGING_AUTH_TOKEN }}
+          STAGING_DRIVER_AUTH_TOKEN: ${{ secrets.STAGING_DRIVER_AUTH_TOKEN }}
+          STAGING_EXPIRED_AUTH_TOKEN: ${{ secrets.STAGING_EXPIRED_AUTH_TOKEN }}
+          WORKOS_TEST_AUTH_ORIGIN: ${{ vars.WORKOS_TEST_AUTH_ORIGIN }}
+          WORKOS_TEST_EMAIL: ${{ secrets.WORKOS_TEST_EMAIL }}
+          WORKOS_TEST_PASSWORD: ${{ secrets.WORKOS_TEST_PASSWORD }}
+          TROVAN_REQUIRE_HOSTED_CUSTOMER_WORKOS: 'true'
+          TROVAN_STAGING_CUSTOMER_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_CUSTOMER_ACCESS_SESSION }}
+          TROVAN_STAGING_API_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_API_ACCESS_SESSION }}
+          PLAYWRIGHT_OUTPUT_DIR: .tmp/launch-audit/hosted-results
+        run: npm run test:e2e -- e2e/workos-hosted.spec.ts --project=chromium
+
+      - name: Run hosted staff WorkOS gate
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ vars.FRONTEND_URL }}
+          PLAYWRIGHT_SKIP_WEBSERVER: 'true'
+          LAUNCH_AUDIT_API_URL: ${{ vars.BACKEND_URL }}
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
+          STAFF_WORKOS_TEST_AUTH_ORIGIN: ${{ vars.STAFF_WORKOS_TEST_AUTH_ORIGIN }}
+          STAFF_WORKOS_TEST_EMAIL: ${{ secrets.STAFF_WORKOS_TEST_EMAIL }}
+          STAFF_WORKOS_TEST_PASSWORD: ${{ secrets.STAFF_WORKOS_TEST_PASSWORD }}
+          LAUNCH_AUDIT_AUTH_TOKEN: ${{ secrets.STAGING_AUTH_TOKEN }}
+          STAGING_DRIVER_AUTH_TOKEN: ${{ secrets.STAGING_DRIVER_AUTH_TOKEN }}
+          TROVAN_REQUIRE_HOSTED_STAFF_WORKOS: 'true'
+          TROVAN_STAGING_STAFF_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_STAFF_ACCESS_SESSION }}
+          TROVAN_STAGING_API_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_API_ACCESS_SESSION }}
+          PLAYWRIGHT_OUTPUT_DIR: .tmp/launch-audit/hosted-staff-results
+        run: npm run test:e2e -- e2e/workos-staff-hosted.spec.ts --project=chromium
+
+      - name: Save deployed evidence
+        if: steps.release_plan.outputs.deploy == 'true'
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TARGET: ${{ inputs.target }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_BACKEND_SERVICE_ID: ${{ secrets.RENDER_BACKEND_SERVICE_ID }}
+          RENDER_ROUTING_SERVICE_ID: ${{ secrets.RENDER_ROUTING_SERVICE_ID }}
+        run: bash scripts/capture-release-versions.sh "$RELEASE_TARGET" after
+
+      - name: Upload release evidence
+        id: release_evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.target }}-release-${{ inputs.staging_mode }}-${{ inputs.release_sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            release-evidence/release-sha.txt
+            release-evidence/static-assets.json
+            release-evidence/cloudflare-after.json
+            release-evidence/cloudflare-staff-after.json
+            release-evidence/render-backend-after.json
+            release-evidence/render-routing-after.json
+            release-evidence/launch-gate-validation.json
+            release-evidence/staging-smoke-receipt.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Reconfirm staging identity after hosted tests
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        env: *release_identity_env
+        run: npm run release:verify-identity -- --once
+
+      - name: Record verified staging SHA
+        if: steps.release_plan.outputs.verify_staging == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          EVIDENCE_ARTIFACT_ID: ${{ steps.release_evidence.outputs.artifact-id }}
+          STAGING_MODE: ${{ inputs.staging_mode }}
+        run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 || ! "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ||
+                ! "$EVIDENCE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ||
+                ! "$STAGING_MODE" =~ ^(deploy-and-verify|verify-running)$ ]]; then
+            echo "A fresh verified staging attempt with a retained evidence artifact is required"
+            exit 1
+          fi
+          run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+          deployment_id="$(
+            jq -nc --arg ref "$RELEASE_SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+              --argjson artifact "$EVIDENCE_ARTIFACT_ID" --arg mode "$STAGING_MODE" \
+              '{ref: $ref, task: "trovan:verified-release", environment: "trovan-staging-verified", auto_merge: false, required_contexts: [], description: "Verified Trovan staging release", transient_environment: false, production_environment: false, payload: {version: 1, runId: $run, runAttempt: $attempt, artifactId: $artifact, mode: $mode}}' |
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/deployments" --input - --jq '.id'
+          )"
+          if [[ ! "$deployment_id" =~ ^[1-9][0-9]*$ ]]; then
+            echo "GitHub did not record the verified staging SHA"
+            exit 1
+          fi
+          jq -nc --arg url "$run_url" '{state: "success", environment: "trovan-staging-verified", log_url: $url, description: "Trovan staging release gates passed"}' |
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/deployments/${deployment_id}/statuses" --input - --silent

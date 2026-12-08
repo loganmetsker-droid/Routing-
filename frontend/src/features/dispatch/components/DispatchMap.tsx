@@ -44,9 +44,9 @@ export default function DispatchMap({ route }: DispatchMapProps) {
 
   return (
     <PageSection title="Map" subtitle="Only real route geometry is rendered">
-      <Box sx={{ height: 320, overflow: 'hidden', borderRadius: 2, position: 'relative' }} className="trovan-map">
+      <Box sx={{ height: 320, overflow: 'hidden', borderRadius: 2, position: 'relative', '& .leaflet-tile-pane': { filter: trovanMapLayer.tileFilter } }} className="trovan-map">
         <MapContainer
-          attributionControl={false}
+          attributionControl
           center={polyline[0]}
           zoom={11}
           style={{ height: '100%', width: '100%' }}

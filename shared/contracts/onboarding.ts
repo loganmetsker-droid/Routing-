@@ -42,6 +42,9 @@ export type TrainingVideoChapter = {
   procedureIds: string[];
 };
 
+export const currentTrainingChapter = (chapters: readonly TrainingVideoChapter[], seconds: number) =>
+  chapters.reduce<number | null>((start, chapter) => chapter.startSeconds <= seconds ? chapter.startSeconds : start, null);
+
 export type TrainingModule = {
   key: string;
   track: TrainingTrack;
@@ -118,11 +121,11 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
     posterSrc: commonPoster,
     videoChapters: [
       { title: 'How customer-led implementation works', startSeconds: 0, procedureIds: ['assign-champion'] },
-      { title: 'Champion ownership and team roles', startSeconds: 28, procedureIds: ['assign-champion', 'first-login-tour'] },
-      { title: 'Seven-day rollout sequence', startSeconds: 58, procedureIds: ['assign-champion'] },
-      { title: 'Keep the pilot intentionally small', startSeconds: 91, procedureIds: ['first-login-tour'] },
-      { title: 'Included support and service boundaries', startSeconds: 121, procedureIds: ['support-escalation'] },
-      { title: 'First workspace action', startSeconds: 151, procedureIds: ['configure-team'] },
+      { title: 'Champion ownership and team roles', startSeconds: 22, procedureIds: ['assign-champion', 'first-login-tour'] },
+      { title: 'Seven-day rollout sequence', startSeconds: 47, procedureIds: ['assign-champion'] },
+      { title: 'Keep the pilot intentionally small', startSeconds: 74, procedureIds: ['first-login-tour'] },
+      { title: 'Included support and service boundaries', startSeconds: 98, procedureIds: ['support-escalation'] },
+      { title: 'First workspace action', startSeconds: 124, procedureIds: ['configure-team'] },
     ],
     task: {
       label: 'Review team access',
@@ -188,11 +191,11 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
     posterSrc: commonPoster,
     videoChapters: [
       { title: 'Minimum operating workspace', startSeconds: 0, procedureIds: ['configure-depot'] },
-      { title: 'Organization, timezone, and depot', startSeconds: 27, procedureIds: ['configure-depot'] },
-      { title: 'Invite users and assign roles', startSeconds: 55, procedureIds: ['configure-team'] },
-      { title: 'Create the pilot Driver and vehicle', startSeconds: 83, procedureIds: ['prepare-fleet', 'create-vehicle'] },
-      { title: 'Prepare pilot customers', startSeconds: 116, procedureIds: ['add-customers'] },
-      { title: 'Verify saved readiness evidence', startSeconds: 146, procedureIds: ['configure-depot', 'prepare-fleet', 'create-vehicle'] },
+      { title: 'Organization, timezone, and depot', startSeconds: 21, procedureIds: ['configure-depot'] },
+      { title: 'Invite users and assign roles', startSeconds: 40, procedureIds: ['configure-team'] },
+      { title: 'Create the pilot Driver and vehicle', startSeconds: 66, procedureIds: ['prepare-fleet', 'create-vehicle'] },
+      { title: 'Prepare pilot customers', startSeconds: 93, procedureIds: ['add-customers'] },
+      { title: 'Verify saved readiness evidence', startSeconds: 119, procedureIds: ['configure-depot', 'prepare-fleet', 'create-vehicle'] },
     ],
     task: {
       label: 'Configure workspace',
@@ -253,10 +256,10 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
     videoChapters: [
       { title: 'Prepare the route-day file', startSeconds: 0, procedureIds: ['import-jobs'] },
       { title: 'Preview, import, and validate jobs', startSeconds: 29, procedureIds: ['import-jobs', 'review-import'] },
-      { title: 'Create the route draft', startSeconds: 60, procedureIds: ['plan-route'] },
-      { title: 'Confirm provider-backed provenance', startSeconds: 91, procedureIds: ['plan-route'] },
-      { title: 'Publish, assign, and dispatch', startSeconds: 122, procedureIds: ['review-adjust-route', 'dispatch-route'] },
-      { title: 'Monitor execution, exceptions, and proof', startSeconds: 155, procedureIds: ['manage-exceptions', 'monitor-route', 'verify-proof'] },
+      { title: 'Create the route draft', startSeconds: 57, procedureIds: ['plan-route'] },
+      { title: 'Confirm provider-backed provenance', startSeconds: 86, procedureIds: ['plan-route'] },
+      { title: 'Publish, assign, and dispatch', startSeconds: 115, procedureIds: ['review-adjust-route', 'dispatch-route'] },
+      { title: 'Monitor execution, exceptions, and proof', startSeconds: 128, procedureIds: ['manage-exceptions', 'monitor-route', 'verify-proof'] },
     ],
     task: {
       label: 'Import the pilot route day',
@@ -319,11 +322,11 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
     posterSrc: commonPoster,
     videoChapters: [
       { title: 'Confirm the assigned route and vehicle', startSeconds: 0, procedureIds: ['driver-start-route'] },
-      { title: 'Start and record physical arrival', startSeconds: 29, procedureIds: ['driver-start-route', 'driver-stop'] },
-      { title: 'Capture complete proof', startSeconds: 57, procedureIds: ['driver-stop'] },
-      { title: 'Report exceptions and message Dispatch', startSeconds: 88, procedureIds: ['manage-exceptions'] },
-      { title: 'Depart and complete the route', startSeconds: 118, procedureIds: ['driver-stop'] },
-      { title: 'Protect customer and delivery data', startSeconds: 148, procedureIds: ['support-escalation'] },
+      { title: 'Start and record physical arrival', startSeconds: 25, procedureIds: ['driver-start-route', 'driver-stop'] },
+      { title: 'Capture complete proof', startSeconds: 47, procedureIds: ['driver-stop'] },
+      { title: 'Report exceptions and message Dispatch', startSeconds: 71, procedureIds: ['manage-exceptions'] },
+      { title: 'Depart and complete the route', startSeconds: 96, procedureIds: ['driver-stop'] },
+      { title: 'Protect customer and delivery data', startSeconds: 121, procedureIds: ['support-escalation'] },
     ],
     task: {
       label: 'Open driver workspace',
@@ -384,11 +387,11 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
     posterSrc: commonPoster,
     videoChapters: [
       { title: 'How readiness is calculated', startSeconds: 0, procedureIds: ['signoff-readiness'] },
-      { title: 'Confirm training evidence', startSeconds: 28, procedureIds: ['signoff-readiness'] },
-      { title: 'Confirm operating evidence', startSeconds: 57, procedureIds: ['signoff-readiness'] },
-      { title: 'Rehearse support and exception ownership', startSeconds: 88, procedureIds: ['support-escalation'] },
-      { title: 'Prepare week-one and day-30 measures', startSeconds: 118, procedureIds: ['review-kpis'] },
-      { title: 'Submit signoff and request review', startSeconds: 150, procedureIds: ['signoff-readiness'] },
+      { title: 'Confirm training evidence', startSeconds: 25, procedureIds: ['signoff-readiness'] },
+      { title: 'Confirm operating evidence', startSeconds: 51, procedureIds: ['signoff-readiness'] },
+      { title: 'Rehearse support and exception ownership', startSeconds: 79, procedureIds: ['support-escalation'] },
+      { title: 'Prepare week-one and day-30 measures', startSeconds: 110, procedureIds: ['review-kpis'] },
+      { title: 'Submit signoff and request review', startSeconds: 135, procedureIds: ['signoff-readiness'] },
     ],
     task: {
       label: 'Review launch readiness',
@@ -445,11 +448,11 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
     posterSrc: commonPoster,
     videoChapters: [
       { title: 'Viewer role boundaries', startSeconds: 0, procedureIds: ['viewer-review'] },
-      { title: 'Review route and tracking status', startSeconds: 27, procedureIds: ['viewer-review', 'monitor-route'] },
-      { title: 'Inspect proof of delivery', startSeconds: 55, procedureIds: ['verify-proof'] },
-      { title: 'Use reports with operating context', startSeconds: 84, procedureIds: ['review-kpis'] },
-      { title: 'Ask for help safely', startSeconds: 116, procedureIds: ['support-escalation'] },
-      { title: 'Complete Viewer knowledge check', startSeconds: 147, procedureIds: ['viewer-review'] },
+      { title: 'Review route and tracking status', startSeconds: 25, procedureIds: ['viewer-review', 'monitor-route'] },
+      { title: 'Inspect proof of delivery', startSeconds: 48, procedureIds: ['verify-proof'] },
+      { title: 'Use reports with operating context', startSeconds: 72, procedureIds: ['review-kpis'] },
+      { title: 'Ask for help safely', startSeconds: 97, procedureIds: ['support-escalation'] },
+      { title: 'Complete Viewer knowledge check', startSeconds: 124, procedureIds: ['viewer-review'] },
     ],
     task: {
       label: 'Open dashboard',

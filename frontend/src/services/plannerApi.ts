@@ -373,6 +373,7 @@ const normalizePlannerView = (value: unknown): PlannerViewResponse => {
     plan: rawPlan
       ? {
           ...rawPlan,
+          status: String(rawPlan.status).toLowerCase(),
           objective: normalizeOptimizationObjective(rawPlan.objective),
         }
       : null,
@@ -1173,12 +1174,16 @@ export const publishRoutePlan = async (routePlanId: string) => {
   return apiFetch(`/api/route-plans/${routePlanId}/publish`, {
     method: 'POST',
   }).then(async (response) => {
-    const data = await response.json();
+    const data = unwrapApiData<unknown>(await response.json());
     return isRecord(data)
       ? {
           ok: typeof data.ok === 'boolean' ? data.ok : undefined,
           routePlan: (data.routePlan as PlannerRoutePlan | null | undefined) ?? null,
-          routeRuns: Array.isArray(data.routeRuns) ? data.routeRuns : [],
+          routeRuns: Array.isArray(data.routeRuns)
+            ? data.routeRuns
+            : Array.isArray(data.items)
+              ? data.items
+              : [],
         }
       : ({ routePlan: null, routeRuns: [] } satisfies PublishRoutePlanResult);
   });

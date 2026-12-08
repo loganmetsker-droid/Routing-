@@ -14,10 +14,7 @@ jobs:
   release-gate:
     name: Build, Test, Security, And E2E
     runs-on: ubuntu-latest
-    # The exhaustive Playwright control audit intentionally walks every primary
-    # route and can take more than 30 minutes on a contended hosted runner.
-    # Leave enough headroom for dependency installation and the complete suite;
-    # individual test timeouts still fail stalled browser interactions.
+    # Keep enough time for the full browser suite after builds and tests.
     timeout-minutes: 90
     services:
       postgres:
@@ -60,12 +57,12 @@ jobs:
 
     steps:
       - name: Checkout exact commit
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -91,16 +88,40 @@ jobs:
         run: npm audit --audit-level=high
 
       - name: Check patch whitespace
-        run: git diff --check
+        shell: bash
+        env:
+          RELEASE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="${RELEASE_BASE_SHA:-}"
+          if [[ -z "$base" || "$base" == 0000000000000000000000000000000000000000 ]]; then
+            base='HEAD^'
+          elif [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Release patch base must be a full Git commit SHA.' >&2
+            exit 1
+          fi
+          git diff --check "$base...HEAD" --
 
       - name: Build workspace
         run: npm run build
 
-      - name: Verify route-specific public metadata
+      - name: Verify raw website and login metadata
         run: npm run verify:site-build
 
-      - name: Verify release marketing media
-        run: npm run verify:launch-media
+      - name: Build the Render backend image from monorepo root
+        run: docker build -f backend/Dockerfile.render -t trovan-render-backend:ci .
+
+      - name: Check the packaged backend runtime
+        run: bash scripts/smoke-render-backend-image.sh trovan-render-backend:ci
+
+      - name: Build separate staff portal and verify artifact isolation
+        env:
+          VITE_REST_API_URL: https://api.example.invalid
+        run: |
+          npm run build:staff --workspace=frontend
+          npm run release:verify-staff-boundary
+
+      - name: Verify Cloudflare static asset limits
+        run: node scripts/verify-cloudflare-asset-sizes.mjs frontend/dist frontend/dist-staff
 
       - name: Lint frontend
         run: npm run lint --workspace=frontend
@@ -117,6 +138,9 @@ jobs:
       - name: Verify migrations from an empty database
         run: npm run migration:run --workspace=backend
 
+      - name: Verify isolated real persistence and tenant boundary
+        run: npm run test:integration:p0
+
       - name: Install routing-service test dependencies
         run: pip install -r routing-service/requirements-dev.txt
 
@@ -126,8 +150,97 @@ jobs:
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
 
+      - name: Verify workflows in the separate staff build
+        shell: bash
+        env:
+          VITE_REST_API_URL: https://api.example.invalid
+        run: |
+          set -euo pipefail
+          staff_origin=http://127.0.0.1:5188
+          (cd frontend && exec node ../node_modules/vite/bin/vite.js preview --config vite.staff.config.ts --host 127.0.0.1 --port 5188 --strictPort) &
+          preview_pid=$!
+          trap 'kill "$preview_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            if curl --fail --silent --max-time 2 "$staff_origin" >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent --max-time 2 "$staff_origin" >/dev/null
+          PLAYWRIGHT_SKIP_WEBSERVER=true PLAYWRIGHT_BASE_URL="$staff_origin" \
+            PLAYWRIGHT_STAFF_BASE_URL="$staff_origin" \
+            PLAYWRIGHT_OUTPUT_DIR=.tmp/playwright/staff-build \
+            npm run test:e2e -- e2e/staff-navigation.spec.ts e2e/staff-service-access.spec.ts \
+              e2e/staff-evaluation-controls.spec.ts e2e/staff-marketing.spec.ts \
+              e2e/staff-pilot-terms.spec.ts e2e/staff-revenue-overview.spec.ts \
+              --project=chromium --workers=1 --retries=0
+
+      - name: Verify scoped staff support against a loopback fixture
+        shell: bash
+        env:
+          VITE_REST_API_URL: https://api.example.invalid
+          VITE_AUTH_BYPASS: 'false'
+          VITE_MOCK_PREVIEW: 'false'
+          VITE_STAFF_SUPPORT_UI_ENABLED: 'true'
+          VITE_STAFF_SUPPORT_WRITES_UI_ENABLED: 'true'
+        run: |
+          set -euo pipefail
+          staff_origin=http://127.0.0.1:5189
+          # Exercise opt-in controls on a loopback-only dev server, leaving deployable bundles untouched.
+          (cd frontend && exec node ../node_modules/vite/bin/vite.js dev --config vite.staff.config.ts --host 127.0.0.1 --port 5189 --strictPort) &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            if curl --fail --silent --max-time 2 "$staff_origin" >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent --max-time 2 "$staff_origin" >/dev/null
+          PLAYWRIGHT_SKIP_WEBSERVER=true PLAYWRIGHT_BASE_URL="$staff_origin" \
+            PLAYWRIGHT_STAFF_BASE_URL="$staff_origin" \
+            PLAYWRIGHT_OUTPUT_DIR=.tmp/playwright/staff-support-fixture \
+            npm run test:e2e -- e2e/staff-support-read.spec.ts e2e/staff-support-acknowledge.spec.ts \
+              e2e/staff-support-driver-assignment.spec.ts --project=chromium --workers=1 --retries=0
+
+      - name: Verify public lead intake in the production build
+        shell: bash
+        run: |
+          set -euo pipefail
+          lead_origin=http://127.0.0.1:5187
+          (cd frontend && exec node ../node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 5187 --strictPort) &
+          preview_pid=$!
+          trap 'kill "$preview_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            if curl --fail --silent --max-time 2 "$lead_origin" >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent --max-time 2 "$lead_origin" >/dev/null
+          PLAYWRIGHT_SKIP_WEBSERVER=true PLAYWRIGHT_BASE_URL="$lead_origin" \
+            PLAYWRIGHT_EXPECT_PUBLIC_LEAD_ORIGIN="$lead_origin" \
+            PLAYWRIGHT_OUTPUT_DIR=.tmp/playwright/public-lead-production \
+            npm run test:e2e -- e2e/public-lead-receipt.spec.ts e2e/public-live-site-parity.spec.ts \
+              --project=chromium --workers=1 --retries=0
+
+      - name: Run isolated driver browser gate
+        shell: bash
+        env:
+          PLAYWRIGHT_HOST: 127.0.0.1
+          PLAYWRIGHT_SKIP_WEBSERVER: 'false'
+        run: |
+          for run in 1 2 3; do
+            frontend_port=$((5210 + run))
+            mock_api_port=$((3010 + run))
+            PLAYWRIGHT_BASE_URL="http://127.0.0.1:$frontend_port" \
+              PLAYWRIGHT_FRONTEND_PORT="$frontend_port" \
+              PLAYWRIGHT_MOCK_API_PORT="$mock_api_port" \
+              PLAYWRIGHT_OUTPUT_DIR=".tmp/playwright/driver-gate-$run" \
+              npm run test:e2e -- e2e/driver-mobile-detail.spec.ts e2e/driver-mobile-execution.spec.ts --project=chromium --workers=1 --retries=0
+          done
+
       - name: Run full Playwright suite
-        run: npm run test:e2e -- --project=chromium
+        env:
+          AXE_SCRIPT_PATH: node_modules/axe-core/axe.min.js
+          PLAYWRIGHT_GITHUB_ANNOTATIONS: 'true'
+        run: |
+          test -s "$AXE_SCRIPT_PATH"
+          npm run test:e2e -- --project=chromium --retries=0
 
       - name: Upload failure evidence
         if: failure()

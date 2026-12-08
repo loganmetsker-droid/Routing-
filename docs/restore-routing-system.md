@@ -53,7 +53,7 @@ Optional provider setup for parity with staging/prod:
 - Verifies:
   - frontend reachable
   - backend reachable
-  - backend `/health/readiness` reachable
+  - backend `/api/health/readiness` reachable
   - Postgres reachability
   - Redis reachability when queueing is required
   - provider readiness summary from the backend

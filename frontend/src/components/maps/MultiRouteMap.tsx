@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { MapContainer, Marker, Polygon, Polyline, Popup, TileLayer, useMap, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Box, Button, Chip, Paper, Stack, Typography } from '@mui/material';
+import { Box, Button, Chip, MenuItem, Paper, Stack, TextField, Typography } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import { trovanColors } from '../../theme/designTokens';
 import { isPointInsidePolygon, type MapPoint } from './mapAreaSelection';
@@ -11,7 +11,9 @@ import {
   MapFilmOverlay,
   mapFloatingPanelSx,
   trovanMapLayers,
+  trovanOverviewMapLayer,
   usePersistedTrovanMapStyle,
+  type TrovanMapStyle,
 } from './mapPresentation';
 
 import icon from 'leaflet/dist/images/marker-icon.png';
@@ -112,6 +114,14 @@ const createClusterIcon = ({
     iconAnchor: [29, 18],
   });
 
+const createNearbyStopIcon = (count: number, color: string) =>
+  L.divIcon({
+    className: 'custom-nearby-stop-marker',
+    html: `<div data-testid="routing-nearby-stop-marker" aria-hidden="true" style="width:36px;height:36px;border-radius:50%;border:2px solid #FFF8F1;background:${color};color:#FFF8F1;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:700;box-shadow:0 3px 8px rgba(36,23,18,.18)">${count}</div>`,
+    iconSize: [36, 36],
+    iconAnchor: [18, 18],
+  });
+
 const createStopIcon = ({
   index,
   color,
@@ -181,7 +191,7 @@ const createStopIcon = ({
 interface RouteData {
   id: string;
   color: string;
-  polyline?: { coordinates?: [number, number][] } | null;
+  polyline?: { coordinates?: [number, number][]; kind?: 'road' | 'sequence' } | null;
   hasException?: boolean;
   vehicle?: {
     id: string;
@@ -216,6 +226,9 @@ interface RouteData {
 export type MapDisplayMode = 'selected' | 'all' | 'density' | 'exceptions';
 
 interface MultiRouteMapProps {
+  showStopSelector?: boolean;
+  overviewMode?: boolean;
+  defaultMapStyle?: TrovanMapStyle;
   routes: RouteData[];
   height?: string;
   showLegend?: boolean;
@@ -338,15 +351,27 @@ export default function MultiRouteMap({
   selectableJobs = [],
   selectedJobIds = [],
   onAreaSelectionChange,
+  defaultMapStyle,
+  overviewMode = false,
+  showStopSelector = false,
 }: MultiRouteMapProps) {
+  const mapRef = useRef<L.Map | null>(null);
+  const stopMarkers = useRef(new Map<string, L.Marker>());
+  const [selectedStopKey, setSelectedStopKey] = useState('');
   const [internalSelectedRoute, setInternalSelectedRoute] = useState<string | null>(null);
   const [zoom, setZoom] = useState(12);
-  const [mapStyle, setMapStyle] = usePersistedTrovanMapStyle();
+  const [mapStyle, setMapStyle] = usePersistedTrovanMapStyle(defaultMapStyle);
   const [isDrawingArea, setIsDrawingArea] = useState(false);
   const [selectionPolygon, setSelectionPolygon] = useState<MapPoint[]>([]);
   const selectedJobIdSet = useMemo(() => new Set(selectedJobIds), [selectedJobIds]);
-  const activeMapLayer = trovanMapLayers[mapStyle];
+  const activeMapLayer = overviewMode ? trovanOverviewMapLayer : trovanMapLayers[mapStyle];
   const selectedRoute = selectedRouteId ?? internalSelectedRoute;
+  const boundsRoutes = useMemo(() => {
+    const focused = displayMode === 'selected' && selectedRoute
+      ? routes.filter((route) => route.id === selectedRoute)
+      : [];
+    return focused.length ? focused : routes;
+  }, [displayMode, routes, selectedRoute]);
   const defaultCenter: [number, number] = [37.7749, -122.4194];
   const totalStops = useMemo(
     () => routes.reduce((count, route) => count + (route.stops?.length || route.jobCount || 0), 0),
@@ -367,6 +392,7 @@ export default function MultiRouteMap({
   }, [displayMode, isDenseRouteDay, isVeryDenseRouteDay, zoom]);
 
   const selectRoute = (routeId: string) => {
+    setSelectedStopKey('');
     const nextRouteId = selectedRoute === routeId ? null : routeId;
     setInternalSelectedRoute(nextRouteId);
     onRouteSelect?.(nextRouteId);
@@ -426,7 +452,50 @@ export default function MultiRouteMap({
     return 'normal';
   };
 
+  const stopOptions = routes.flatMap(route => (route.stops || []).map((stop, index) => ({
+    key: JSON.stringify([route.id, index]), routeId: route.id, stop,
+    label: `${routeLabel(route)} stop ${index + 1} — ${stop.address}`,
+  })));
+  const selectedStop = stopOptions.find(option => option.key === selectedStopKey && option.routeId === selectedRoute);
+  useEffect(() => {
+    if (showStopSelector && selectedStopKey) {
+      stopMarkers.current.get(selectedStopKey)?.openPopup();
+    }
+  }, [showStopSelector, selectedStopKey, renderLevel]);
+
   return (
+    <>
+    {showStopSelector ? (
+      <Box sx={{ p: 1.5, borderBottom: '1px solid', borderColor: 'divider' }}>
+        <TextField
+          select
+          fullWidth
+          size="small"
+          label="Find a map stop"
+          SelectProps={{ displayEmpty: true }}
+          InputLabelProps={{ shrink: true }}
+          value={selectedStop?.key || ''}
+          disabled={stopOptions.length === 0}
+          onChange={event => {
+            const option = stopOptions.find(item => item.key === event.target.value);
+            mapRef.current?.closePopup();
+            setSelectedStopKey(option?.key || '');
+            if (!option) {
+              return;
+            }
+            setInternalSelectedRoute(option.routeId);
+            onRouteSelect?.(option.routeId);
+            mapRef.current?.setView([option.stop.lat, option.stop.lng], 16, { animate: false });
+          }}
+        >
+          <MenuItem value="">{stopOptions.length ? 'Select a stop to view on the map' : 'No mapped stops available'}</MenuItem>
+          {stopOptions.map(option => <MenuItem key={option.key} value={option.key} sx={{ whiteSpace: 'normal', minHeight: 44 }}>{option.label}</MenuItem>)}
+        </TextField>
+        <Typography role="status" variant="body2" color="text.secondary" sx={{ mt: selectedStop ? 1 : 0 }}>
+          {selectedStop ? `${selectedStop.label} · ${selectedStop.stop.type}` : ''}
+        </Typography>
+      </Box>
+    ) : null}
     <Box
       sx={{
         position: 'relative',
@@ -434,9 +503,9 @@ export default function MultiRouteMap({
         '& .leaflet-tile-pane': {
           filter: activeMapLayer.tileFilter,
         },
-        '& .leaflet-overlay-pane': {
-          filter: 'saturate(1.08) contrast(1.05)',
-        },
+        // Leaflet panes are zero-sized positioning origins. CSS filters on the
+        // pane can clip its SVG children and make valid route paths disappear.
+        '& .leaflet-overlay-pane, & .leaflet-overlay-pane path': { filter: 'none' },
         '& .leaflet-tile': {
           imageRendering: 'auto',
         },
@@ -455,6 +524,7 @@ export default function MultiRouteMap({
         },
       }}
       className="trovan-map"
+      data-map-presentation={overviewMode ? 'overview' : 'detailed'}
     >
       <Box
         data-testid="routing-map-render-level"
@@ -551,23 +621,27 @@ export default function MultiRouteMap({
         </Paper>
       ) : null}
 
-      <MapStyleToggle value={mapStyle} onChange={setMapStyle} />
+      {!overviewMode && <MapStyleToggle value={mapStyle} onChange={setMapStyle} />}
 
       {selectableJobs.length ? (
         <Paper
           sx={{
-            ...mapFloatingPanelSx,
             position: 'absolute',
             left: 58,
             top: 58,
             zIndex: 1000,
-            p: 0.75,
+            p: 0,
+            bgcolor: '#FFFFFF',
+            border: '1px solid #D8DDE3',
+            borderRadius: '6px',
+            boxShadow: '0 1px 4px rgba(11,19,36,0.12)',
           }}
         >
           <Stack direction="row" spacing={0.75} alignItems="center">
             <Button
               size="small"
-              variant={isDrawingArea ? 'contained' : 'outlined'}
+              variant={isDrawingArea ? 'contained' : 'text'}
+              sx={{ color: isDrawingArea ? '#FFFFFF' : '#172332' }}
               data-testid="routing-map-draw-area"
               aria-pressed={isDrawingArea}
               onClick={() => {
@@ -594,16 +668,18 @@ export default function MultiRouteMap({
       ) : null}
 
       <MapContainer
-        attributionControl={false}
+        ref={mapRef}
+        attributionControl
         center={getMapCenter()}
         zoom={12}
         style={{ height: '100%', width: '100%' }}
         className="z-0"
       >
         <TileLayer
-          key={`${mapStyle}-base`}
+          key={overviewMode ? 'overview-base' : `${mapStyle}-base`}
           attribution={activeMapLayer.attribution}
           url={activeMapLayer.url}
+          maxNativeZoom={overviewMode ? 16 : undefined}
         />
         {activeMapLayer.labelUrl ? (
           <TileLayer
@@ -711,6 +787,21 @@ export default function MultiRouteMap({
             }
             return stops;
           })();
+          // On the compact Dispatch map, nearby stop pins otherwise cover one
+          // another. Keep the individual stops in the selector and reveal their
+          // pins again once the operator zooms in or selects a specific stop.
+          const nearbyStopGroups: number[][] = [];
+          if (showStopSelector && zoom < 15 && !selectedStopKey) {
+            const groups: Array<{ indices: number[]; point: L.Point }> = [];
+            visibleStops.forEach((stop) => {
+              const point = L.CRS.EPSG3857.latLngToPoint(L.latLng(stop.lat, stop.lng), zoom);
+              const group = groups.find(({ point: origin }) => origin.distanceTo(point) < 48);
+              if (group) group.indices.push(stops.indexOf(stop));
+              else groups.push({ indices: [stops.indexOf(stop)], point });
+            });
+            nearbyStopGroups.push(...groups.filter((group) => group.indices.length > 1).map((group) => group.indices));
+          }
+          const groupedStopIndexes = new Set(nearbyStopGroups.flat());
           const routeFocus = isRouteSelected ? 'selected' : isRouteMuted || shouldClusterRoute ? 'muted' : 'default';
           const routeIsHiddenForExceptions = displayMode === 'exceptions' && !route.hasException && !isRouteSelected;
 
@@ -723,7 +814,7 @@ export default function MultiRouteMap({
             data-map-display-mode={displayMode}
             data-map-render-level={renderLevel}
           >
-            {route.polyline?.coordinates && !routeIsHiddenForExceptions ? (
+            {route.polyline?.coordinates && route.polyline.coordinates.length >= 2 && !routeIsHiddenForExceptions ? (
               <Polyline
                 positions={route.polyline.coordinates.map((coord: [number, number]) => [
                   coord[1],
@@ -732,8 +823,8 @@ export default function MultiRouteMap({
                 color={route.color}
                 weight={routeLineWeight}
                 opacity={routeLineOpacity}
-                dashArray="6 1"
-                lineCap="butt"
+                dashArray={route.polyline.kind === 'sequence' ? '8 6' : undefined}
+                lineCap="round"
                 lineJoin="round"
                 className={
                   isRouteSelected
@@ -753,6 +844,7 @@ export default function MultiRouteMap({
             {route.vehicle?.currentLocation && !(shouldClusterRoute && !isRouteSelected) && !routeIsHiddenForExceptions && displayMode !== 'density' ? (
               <Marker
                 title={`${route.vehicle.make} ${route.vehicle.model} on ${routeLabel(route)}`}
+                zIndexOffset={isRouteSelected ? 900 : 0}
                 position={[route.vehicle.currentLocation.lat, route.vehicle.currentLocation.lng]}
                 icon={createVehicleIcon(route.color, isRouteMuted, isRouteSelected)}
                 opacity={simplifyUnrelated ? 0.16 : isRouteMuted ? 0.46 : 1}
@@ -811,7 +903,73 @@ export default function MultiRouteMap({
               </Marker>
             ) : null}
 
-            {visibleStops.map((stop) => {
+            {nearbyStopGroups.map((indices) => {
+              const groupedStops = indices.map((index) => stops[index]);
+              const anchor: [number, number] = [
+                groupedStops.reduce((sum, stop) => sum + stop.lat, 0) / groupedStops.length,
+                groupedStops.reduce((sum, stop) => sum + stop.lng, 0) / groupedStops.length,
+              ];
+              const project = (lat: number, lng: number) => L.CRS.EPSG3857.latLngToPoint(L.latLng(lat, lng), zoom);
+              const anchorPoint = project(...anchor);
+              const obstacles = routes.flatMap((otherRoute) => [
+                ...(otherRoute.vehicle?.currentLocation
+                  ? [project(otherRoute.vehicle.currentLocation.lat, otherRoute.vehicle.currentLocation.lng)]
+                  : []),
+                ...(otherRoute.stops || []).flatMap((stop, index) =>
+                  otherRoute.id === route.id && indices.includes(index) ? [] : [project(stop.lat, stop.lng)]),
+              ]);
+              const offsets: Array<[number, number]> = [
+                [0, 0], [0, -48], [48, 0], [-48, 0], [0, 48],
+                [48, -48], [-48, -48], [48, 48], [-48, 48],
+                [0, -80], [80, 0], [-80, 0], [0, 80],
+              ];
+              const offset = offsets.find(([x, y]) => obstacles.every((point) =>
+                Math.abs(anchorPoint.x + x - point.x) >= 42 || Math.abs(anchorPoint.y + y - point.y) >= 42,
+              )) || offsets.at(-1)!;
+              const displayPoint = anchorPoint.add(L.point(...offset));
+              const displayLatLng = L.CRS.EPSG3857.pointToLatLng(displayPoint, zoom);
+              const position: [number, number] = [displayLatLng.lat, displayLatLng.lng];
+              return (
+                <Fragment key={`${route.id}-nearby-${indices.join('-')}`}>
+                {offset[0] || offset[1] ? (
+                  <Polyline positions={[anchor, position]} color={route.color} weight={1.5} opacity={0.75} dashArray="3 4" interactive={false} />
+                ) : null}
+                <Marker
+                  key={`${route.id}-nearby-${indices.join('-')}`}
+                  title={`${indices.length} nearby stops on ${routeLabel(route)}`}
+                  position={position}
+                  icon={createNearbyStopIcon(indices.length, route.color)}
+                >
+                  <Popup>
+                    <Stack spacing={0.5}>
+                      <Typography variant="subtitle2" fontWeight={600}>Nearby stops</Typography>
+                      {indices.map((index) => (
+                        <Button
+                          key={index}
+                          size="small"
+                          sx={{ justifyContent: 'flex-start', textAlign: 'left' }}
+                          onClick={event => {
+                            // Closing the group detaches the click target. Do not let
+                            // the same click reach Leaflet and close the new popup.
+                            event.stopPropagation();
+                            mapRef.current?.closePopup();
+                            setSelectedStopKey(JSON.stringify([route.id, index]));
+                            setInternalSelectedRoute(route.id);
+                            onRouteSelect?.(route.id);
+                            mapRef.current?.setView([stops[index].lat, stops[index].lng], 16, { animate: false });
+                          }}
+                        >
+                          Stop #{index + 1} · {stops[index].address}
+                        </Button>
+                      ))}
+                    </Stack>
+                  </Popup>
+                </Marker>
+                </Fragment>
+              );
+            })}
+
+            {visibleStops.filter((stop) => !groupedStopIndexes.has(stops.indexOf(stop))).map((stop) => {
               const originalIndex = Math.max(0, stops.indexOf(stop));
               const importance = stopImportance(stop);
               const stopRole =
@@ -823,6 +981,12 @@ export default function MultiRouteMap({
               return (
               <Marker
                 key={`${route.id}-stop-${originalIndex}`}
+                ref={marker => {
+                  const key = JSON.stringify([route.id, originalIndex]);
+                  if (marker) stopMarkers.current.set(key, marker);
+                  else stopMarkers.current.delete(key);
+                }}
+                zIndexOffset={isRouteSelected ? 1000 : 0}
                 title={`${routeLabel(route)} stop ${originalIndex + 1}`}
                 position={[stop.lat, stop.lng]}
                 icon={createStopIcon({
@@ -860,10 +1024,10 @@ export default function MultiRouteMap({
           );
         })}
 
-        <FitBounds routes={routes} />
+        <FitBounds routes={boundsRoutes} />
       </MapContainer>
 
-      <MapFilmOverlay variant={mapStyle} />
+      {!overviewMode && <MapFilmOverlay variant={mapStyle} />}
 
       {routes.length === 0 ? (
         <Box
@@ -891,5 +1055,6 @@ export default function MultiRouteMap({
         </Box>
       ) : null}
     </Box>
+    </>
   );
 }

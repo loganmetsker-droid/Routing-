@@ -429,6 +429,9 @@ export class MetricsService implements OnModuleInit {
           organizationId,
         })
         .setParameter('status', 'SERVICED')
+        .andWhere(organizationId ? 'proof.organizationId = :organizationId' : '1=1', {
+          organizationId,
+        })
         .getRawOne<{ proofedStops: string | null; servicedStops: string | null }>(),
       this.telemetryRepository
         .createQueryBuilder('telemetry')

@@ -1,0 +1,75 @@
+import { expect, test } from '@playwright/test';
+
+const payload = (state = 'summary', reason = 'completed') => ({
+  organization: { id: 'public', name: 'Trovan', slug: 'trovan', branding: {} },
+  locationSharing: { state, reason },
+  routeRun: { id: 'public-route', status: state === 'active' ? 'in_progress' : reason === 'completed' ? 'completed' : 'assigned', completedAt: reason === 'completed' ? new Date().toISOString() : null },
+  stops: [],
+  // Deliberately present unsafe fields in a summary response to test client defense in depth.
+  vehicle: { id: 'public-vehicle', make: 'Test', model: 'Van', licensePlate: 'Assigned vehicle' },
+  latestTelemetry: { latitude: 39.75, longitude: -104.99, timestamp: new Date().toISOString() },
+  expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+});
+
+for (const width of [1536, 898, 390]) {
+  for (const colorScheme of ['light', 'dark'] as const) {
+    test(`status-only tracking ${width} ${colorScheme}`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 }); await page.emulateMedia({ colorScheme });
+      await page.addInitScript(mode => localStorage.setItem('trovan.theme.mode', mode), colorScheme);
+      const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+      await page.route('**/api/public/tracking/**', route => route.fulfill({ json: payload() }));
+      await page.goto('/track/synthetic-lifetime?dataMode=live');
+      await expect(page.getByRole('heading', { name: 'Delivery completed', exact: true })).toBeVisible();
+      await expect(page.getByText('Live location is no longer shared.', { exact: false })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Vehicle', exact: true })).toHaveCount(0);
+      await expect(page.getByText('39.750', { exact: false })).toHaveCount(0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      expect(await page.locator('.MuiPaper-root').evaluateAll(elements => elements.every(element => {
+        const bounds = element.getBoundingClientRect(); return bounds.left >= 0 && bounds.right <= innerWidth;
+      }))).toBe(true);
+      await page.screenshot({ path: `.tmp/playwright/public-tracking/tracking-summary-${width}-${colorScheme}.png`, fullPage: true });
+      expect(errors).toEqual([]);
+    });
+  }
+}
+
+test('active location is removed on next lifecycle refresh; errors hide cached location and retry works by keyboard', async ({ page }) => {
+  await page.clock.install();
+  let state = 'active'; let fail = false;
+  await page.route('**/api/public/tracking/**', route => fail
+    ? route.fulfill({ status: 503, json: { message: 'Temporarily unavailable' } })
+    : route.fulfill({ json: payload(state, state === 'active' ? '' : 'reassigned') }));
+  await page.goto('/track/synthetic-lifetime?dataMode=live');
+  await expect(page.getByText('39.750', { exact: false })).toBeVisible();
+  state = 'summary'; await page.clock.fastForward(15_100);
+  await expect(page.getByRole('heading', { name: 'Location sharing ended', exact: true })).toBeVisible();
+  await expect(page.getByText('39.750', { exact: false })).toHaveCount(0);
+  fail = true; await page.clock.fastForward(15_100);
+  await expect(page.getByRole('heading', { name: 'Tracking link unavailable' })).toBeVisible();
+  await expect(page.getByText('39.750', { exact: false })).toHaveCount(0);
+  await page.screenshot({ path: '.tmp/playwright/public-tracking/tracking-error.png', fullPage: true });
+  fail = false; await page.getByRole('button', { name: 'Try again' }).focus(); await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Location sharing ended', exact: true })).toBeVisible();
+});
+
+test('an open page removes its summary when the link expires', async ({ page }) => {
+  await page.clock.install();
+  await page.route('**/api/public/tracking/**', route => route.fulfill({ json: { ...payload(), expiresAt: new Date(Date.now() + 5000).toISOString() } }));
+  await page.goto('/track/synthetic-lifetime?dataMode=live');
+  await expect(page.getByRole('heading', { name: 'Delivery completed', exact: true })).toBeVisible();
+  await page.clock.fastForward(6000);
+  await expect(page.getByRole('heading', { name: 'Tracking link unavailable' })).toBeVisible();
+});
+
+test('an unresponsive refresh cannot leave old coordinates on screen indefinitely', async ({ page }) => {
+  await page.clock.install(); let requests = 0;
+  await page.route('**/api/public/tracking/**', async route => {
+    requests++;
+    if (requests === 1) await route.fulfill({ json: payload('active', '') });
+    // Subsequent request deliberately remains unanswered until page teardown.
+  });
+  await page.goto('/track/synthetic-lifetime?dataMode=live');
+  await expect(page.getByText('39.750', { exact: false })).toBeVisible();
+  await page.clock.fastForward(21_000);
+  await expect(page.getByText('39.750', { exact: false })).toHaveCount(0);
+});

@@ -1,0 +1,20 @@
+# Keep caches, dotenv files, unrelated sources and credentials out of the context.
+**
+!package.json
+!package-lock.json
+!backend/
+!backend/package.json
+!backend/tsconfig.json
+!backend/tsconfig.build.json
+!backend/src/
+!backend/src/**
+!backend/migration-runtime.js
+!backend/run-migration.js
+!backend/start-stage.cjs
+!backend/staging-migration.cjs
+!backend/stage-callbacks.cjs
+!frontend/
+!frontend/package.json
+!shared/
+!shared/contracts/
+!shared/contracts/**

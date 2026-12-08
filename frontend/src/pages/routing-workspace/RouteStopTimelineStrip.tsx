@@ -132,16 +132,18 @@ export function RouteStopTimelineStrip({
                     aria-label={`Select ${group.label} stop ${stop.sequence}`}
                     aria-pressed={isSelected}
                     sx={{
-                      minWidth: 26,
-                      width: 26,
-                      height: 26,
+                      minWidth: 34,
+                      minHeight: 34,
+                      width: 34,
+                      height: 34,
+                      flex: '0 0 34px',
                       p: 0,
-                      borderRadius: '50%',
+                      borderRadius: '6px',
                       bgcolor: isSelected ? groupAccent : alpha(groupAccent, 0.12),
                       color: isSelected ? theme.palette.common.white : groupAccent,
-                      border: '2px solid',
+                      border: '1px solid',
                       borderColor: isSelected ? alpha(groupAccent, 0.2) : alpha(groupAccent, 0.55),
-                      fontWeight: 950,
+                      fontWeight: 600,
                       '&:hover': {
                         bgcolor: isSelected ? groupAccent : alpha(groupAccent, 0.2),
                       },
@@ -280,6 +282,9 @@ export function RouteStopTimelineStrip({
       )}
 
       <Box
+        role="region"
+        aria-label="Route totals"
+        tabIndex={0}
         sx={{
           display: 'grid',
           gridTemplateColumns: 'repeat(7, minmax(92px, 1fr))',
@@ -287,6 +292,11 @@ export function RouteStopTimelineStrip({
           borderTop: '1px solid',
           borderColor: 'divider',
           overflowX: 'auto',
+          '&:focus-visible': {
+            outline: '2px solid',
+            outlineColor: 'primary.main',
+            outlineOffset: '-2px',
+          },
         }}
       >
         {[

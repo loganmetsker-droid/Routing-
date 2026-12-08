@@ -10,12 +10,13 @@ import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Server, Socket } from 'socket.io';
 import { Repository } from 'typeorm';
+import { SocketAuthority } from '../../common/websocket/socket-authority';
+import { canReadFleet, FLEET_READ_ROLES } from '../../common/guards/fleet-read.roles';
 import { AuthSession } from '../auth/entities/auth-session.entity';
 import { Route } from './entities/route.entity';
 import { createCorsOriginValidator } from '../../common/http/cors-origin.util';
 import {
   authenticateSocket,
-  getSocketAuth,
   socketOrganizationRoom,
 } from '../../common/websocket/socket-auth.util';
 
@@ -34,12 +35,15 @@ export class DispatchGateway {
   server: Server;
 
   private readonly logger = new Logger(DispatchGateway.name);
+  private readonly authority: SocketAuthority;
 
   constructor(
     private readonly jwtService: JwtService,
     @InjectRepository(AuthSession)
     private readonly authSessions: Repository<AuthSession>,
-  ) {}
+  ) { this.authority = new SocketAuthority(authSessions); }
+
+  onModuleDestroy() { this.authority.close(); }
 
   private emitToOrganization(
     organizationId: string,
@@ -48,7 +52,7 @@ export class DispatchGateway {
     channel?: string,
   ) {
     const room = socketOrganizationRoom('dispatch', organizationId, channel);
-    this.server.to(room).emit(event, { ...payload, organizationId });
+    void this.authority.emit(room, event, { ...payload, organizationId }, FLEET_READ_ROLES);
   }
 
   private routeOrganizationId(route: Route, event: string) {
@@ -66,15 +70,17 @@ export class DispatchGateway {
    */
   async handleConnection(client: Socket) {
     try {
-      const auth = await authenticateSocket(
+      if (!await this.authority.authenticateAndAttach(client, () => authenticateSocket(
         this.jwtService,
         client,
         this.authSessions,
-      );
-      client.data.auth = auth;
-      client.join(socketOrganizationRoom('dispatch', auth.organizationId));
+      ))) return;
+      const currentAuth = await this.authority.authorize(client);
+      if (!currentAuth) return;
+      if (!canReadFleet(currentAuth.roles)) return;
+      client.join(socketOrganizationRoom('dispatch', currentAuth.organizationId));
       this.logger.log(
-        `Client connected: ${client.id} org=${auth.organizationId}`,
+        `Client connected: ${client.id} org=${currentAuth.organizationId}`,
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -88,6 +94,7 @@ export class DispatchGateway {
    * Handle client disconnection
    */
   handleDisconnect(client: Socket) {
+    this.authority.remove(client);
     this.logger.log(`Client disconnected: ${client.id}`);
   }
 
@@ -95,10 +102,13 @@ export class DispatchGateway {
    * Subscribe to route updates
    */
   @SubscribeMessage('subscribe:routes')
-  handleSubscribeRoutes(@ConnectedSocket() client: Socket) {
-    const auth = getSocketAuth(client);
+  async handleSubscribeRoutes(@ConnectedSocket() client: Socket) {
+    const auth = await this.authority.authorize(client);
     if (!auth) {
       return { event: 'error', data: { message: 'Unauthorized' } };
+    }
+    if (!canReadFleet(auth.roles)) {
+      return { event: 'error', data: { message: 'Fleet dispatch access required' } };
     }
     const room = socketOrganizationRoom('dispatch', auth.organizationId, 'routes');
     this.logger.log(
@@ -112,10 +122,13 @@ export class DispatchGateway {
    * Subscribe to vehicle updates
    */
   @SubscribeMessage('subscribe:vehicles')
-  handleSubscribeVehicles(@ConnectedSocket() client: Socket) {
-    const auth = getSocketAuth(client);
+  async handleSubscribeVehicles(@ConnectedSocket() client: Socket) {
+    const auth = await this.authority.authorize(client);
     if (!auth) {
       return { event: 'error', data: { message: 'Unauthorized' } };
+    }
+    if (!canReadFleet(auth.roles)) {
+      return { event: 'error', data: { message: 'Fleet dispatch access required' } };
     }
     const room = socketOrganizationRoom('dispatch', auth.organizationId, 'vehicles');
     this.logger.log(

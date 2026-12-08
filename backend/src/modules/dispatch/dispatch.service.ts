@@ -3,12 +3,13 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   forwardRef,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { EntityManager, In, Repository } from 'typeorm';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
 import { firstValueFrom } from 'rxjs';
@@ -29,9 +30,12 @@ import {
 import { DispatchEvent } from './entities/dispatch-event.entity';
 import { RouteVersion, RouteVersionStatus } from './entities/route-version.entity';
 import { RouteRunStop } from './entities/route-run-stop.entity';
+import { StopEvent } from './entities/stop-event.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Driver } from '../drivers/entities/driver.entity';
 import { Job, JobStatus } from '../jobs/entities/job.entity';
+import { Organization } from '../organizations/entities/organization.entity';
+import { assertOrganizationServiceActive } from '../organizations/service-access';
 import { CreateRouteDto } from './dto/create-route.dto';
 import { UpdateRouteDto } from './dto/update-route.dto';
 import {
@@ -60,7 +64,6 @@ import {
   normalizeIncomingRouteStatus,
   normalizePlanningMetadata,
 } from './dispatch-workflow';
-import { canTransitionRerouteRequest } from './reroute-workflow';
 import {
   buildRerouteImpactSummary,
   preserveDegradedOrSimulatedQuality,
@@ -68,7 +71,7 @@ import {
 } from './reroute-impact';
 import { validateRerouteActionPayload } from './reroute-action-validation';
 import { assertSplitRouteConsistency, splitRouteJobIds } from './split-route';
-import { validateRerouteOverride } from './reroute-override';
+import { resolveAuthenticatedOverrideIdentity, validateRerouteOverride } from './reroute-override';
 import {
   buildRerouteAlternatives,
   evaluateRerouteConstraints,
@@ -87,6 +90,13 @@ import {
   routingServiceAuthHeaders,
 } from '../../common/routing/routing-service-url.util';
 import { summarizeOptimizeRequestForLog } from '../../common/routing/optimize-request-log.util';
+import { optimizerBudgetError } from '../../common/routing/optimizer-budget.util';
+import {
+  assertRouteOperationallyVerified,
+  hasVerifiedRoadNetworkOutput,
+  hasVerifiedRoadNetworkRouteEvidence,
+} from './route-quality';
+import { reconcileRouteCompletion } from './route-completion';
 
 @Injectable()
 export class DispatchService {
@@ -141,51 +151,28 @@ export class DispatchService {
       return;
     }
 
+    const orphanVehicles = vehicles.filter((vehicle) => !vehicle.organizationId);
+    if (orphanVehicles.length > 0) {
+      throw new BadRequestException('VEHICLES_WITHOUT_REVIEWED_ORGANIZATION_SCOPE');
+    }
     const mismatchedVehicles = vehicles.filter(
-      (vehicle) => vehicle.organizationId && vehicle.organizationId !== organizationId,
+      (vehicle) => vehicle.organizationId !== organizationId,
     );
     if (mismatchedVehicles.length > 0) {
       throw new BadRequestException('VEHICLES_OUTSIDE_ORGANIZATION_SCOPE');
     }
 
+    const orphanJobs = jobs.filter((job) => !job.organizationId);
+    if (orphanJobs.length > 0) {
+      throw new BadRequestException('JOBS_WITHOUT_REVIEWED_ORGANIZATION_SCOPE');
+    }
     const mismatchedJobs = jobs.filter(
-      (job) => job.organizationId && job.organizationId !== organizationId,
+      (job) => job.organizationId !== organizationId,
     );
     if (mismatchedJobs.length > 0) {
       throw new BadRequestException('JOBS_OUTSIDE_ORGANIZATION_SCOPE');
     }
 
-    const orphanVehicleIds = vehicles
-      .filter((vehicle) => !vehicle.organizationId)
-      .map((vehicle) => vehicle.id);
-    if (orphanVehicleIds.length > 0) {
-      await this.vehicleRepository
-        .createQueryBuilder()
-        .update()
-        .set({ organizationId })
-        .where('id IN (:...ids)', { ids: orphanVehicleIds })
-        .execute();
-      vehicles.forEach((vehicle) => {
-        if (!vehicle.organizationId) {
-          vehicle.organizationId = organizationId;
-        }
-      });
-    }
-
-    const orphanJobIds = jobs.filter((job) => !job.organizationId).map((job) => job.id);
-    if (orphanJobIds.length > 0) {
-      await this.jobRepository
-        .createQueryBuilder()
-        .update()
-        .set({ organizationId })
-        .where('id IN (:...ids)', { ids: orphanJobIds })
-        .execute();
-      jobs.forEach((job) => {
-        if (!job.organizationId) {
-          job.organizationId = organizationId;
-        }
-      });
-    }
   }
 
   private ensureValidRouteTransition(current: RouteStatus, next: RouteStatus) {
@@ -213,16 +200,16 @@ export class DispatchService {
     action?: string | null;
     actor?: string | null;
     packId?: string | null;
-  }) {
+  }, manager?: EntityManager) {
     let organizationId = event.organizationId;
     if (!organizationId && event.routeId) {
-      const route = await this.routeRepository.findOne({
+      const route = await (manager?.getRepository(Route) || this.routeRepository).findOne({
         where: { id: event.routeId },
         select: ['id', 'organizationId'] as any,
       });
       organizationId = route?.organizationId || null;
     }
-    await this.dispatchEvents.log({ ...event, organizationId });
+    await this.dispatchEvents.log({ ...event, organizationId }, manager);
   }
 
   private getActorLabel(actor?: DispatchActorContext | null) {
@@ -248,33 +235,38 @@ export class DispatchService {
   private async getNextRouteVersionNumber(
     routeId: string,
     organizationId?: string | null,
+    manager?: EntityManager,
   ) {
-    return this.routeVersioning.getNextRouteVersionNumber(routeId, organizationId);
+    return this.routeVersioning.getNextRouteVersionNumber(routeId, organizationId, manager);
   }
 
   private async seedPublishedRouteVersion(
     route: Route,
     actor?: DispatchActorContext,
+    manager?: EntityManager,
   ) {
-    return this.routeVersioning.seedPublishedRouteVersion(route, actor);
+    return this.routeVersioning.seedPublishedRouteVersion(route, actor, manager);
   }
 
   private async ensureRouteVersionBackfill(
     route: Route,
     actor?: DispatchActorContext,
+    manager?: EntityManager,
   ): Promise<RouteVersion> {
-    return this.routeVersioning.ensureRouteVersionBackfill(route, actor);
+    return this.routeVersioning.ensureRouteVersionBackfill(route, actor, manager);
   }
 
   private async ensurePlanningDraftVersion(
     route: Route,
     actor?: DispatchActorContext,
     mutationType?: string,
+    manager?: EntityManager,
   ): Promise<RouteVersion> {
     return this.routeVersioning.ensurePlanningDraftVersion(
       route,
       actor,
       mutationType,
+      manager,
     );
   }
 
@@ -290,8 +282,11 @@ export class DispatchService {
     return this.optimizerState.getHealth();
   }
 
-  getOptimizationJobs(limit = 100) {
-    return this.optimizationJobs.list(limit);
+  getOptimizationJobs(limit = 100, actor?: DispatchActorContext) {
+    if (!actor?.organizationId) {
+      throw new ForbiddenException('Organization scope required');
+    }
+    return this.optimizationJobs.list(actor.organizationId, limit);
   }
 
   async getOptimizerEvents(limit = 50): Promise<OptimizerEvent[]> {
@@ -368,14 +363,95 @@ export class DispatchService {
     return 'optimized';
   }
 
+  private hasVerifiedRoadNetworkEvidence(value: {
+    data_quality?: unknown;
+    optimization_status?: unknown;
+    is_fallback?: unknown;
+    planner_diagnostics?: unknown;
+  }): boolean {
+    return hasVerifiedRoadNetworkOutput(value);
+  }
+
+  private rejectUnverifiedOptimizerOutput(value: Parameters<DispatchService['hasVerifiedRoadNetworkEvidence']>[0]) {
+    if (!this.hasVerifiedRoadNetworkEvidence(value)) {
+      throw new BadRequestException(
+        'ROUTE_QUALITY_NOT_DISPATCHABLE: Estimated, fallback, simulated, or unverified route output is draft-only and cannot be published or dispatched.',
+      );
+    }
+  }
+
+  private requireVerifiedRouteForOperation(route: Route) {
+    assertRouteOperationallyVerified(route.routeData);
+  }
+
+  /** Save published routes and claim their jobs as one tenant-scoped operation. */
+  private async persistOptimizedRoutes(
+    routes: Route[],
+    organizationId: string | null | undefined,
+    actor?: DispatchActorContext,
+  ): Promise<Route[]> {
+    if (!organizationId) {
+      throw new BadRequestException('ROUTE_ORGANIZATION_REQUIRED');
+    }
+    const jobIds = routes.flatMap((route) => route.jobIds);
+    if (jobIds.length === 0 || new Set(jobIds).size !== jobIds.length ||
+      routes.some((route) => route.organizationId !== organizationId ||
+        !hasVerifiedRoadNetworkRouteEvidence(route.routeData))) {
+      throw new BadRequestException('ROUTE_QUALITY_OR_JOB_SET_INVALID');
+    }
+
+    return this.routeRepository.manager.transaction(async (manager) => {
+      // The operator's suspension transaction takes this same organization
+      // lock first. Check access while it is held so a queued worker cannot
+      // publish a route after suspension commits.
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+      });
+      if (!organization) throw new ForbiddenException('Customer service is unavailable');
+      await assertOrganizationServiceActive(manager, organizationId);
+      const jobs = await manager.getRepository(Job).createQueryBuilder('job')
+        .where('job.id IN (:...jobIds)', { jobIds })
+        .andWhere('job.organization_id = :organizationId', { organizationId })
+        .orderBy('job.id', 'ASC')
+        .setLock('pessimistic_write')
+        .getMany();
+      if (jobs.length !== jobIds.length || jobs.some((job) =>
+        ![JobStatus.PENDING, JobStatus.UNSCHEDULED].includes(job.status) ||
+        job.assignedRouteId != null)) {
+        throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+      }
+
+      const savedRoutes: Route[] = [];
+      for (const route of routes) {
+        const savedRoute = await manager.getRepository(Route).save(route);
+        await this.seedPublishedRouteVersion(savedRoute, actor, manager);
+        const claim = await manager.getRepository(Job).createQueryBuilder()
+          .update()
+          .set({ status: JobStatus.ASSIGNED, assignedRouteId: savedRoute.id })
+          .where('id IN (:...ids)', { ids: savedRoute.jobIds })
+          .andWhere('organization_id = :organizationId', { organizationId })
+          .andWhere('assigned_route_id IS NULL')
+          .andWhere('status IN (:...statuses)', { statuses: [JobStatus.PENDING, JobStatus.UNSCHEDULED] })
+          .execute();
+        if (claim.affected !== savedRoute.jobIds.length) {
+          throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+        }
+        savedRoutes.push(savedRoute);
+      }
+      return savedRoutes;
+    });
+  }
+
   private computeImpactSummary(beforeSnapshot: any, afterSnapshot: any) {
     return buildRerouteImpactSummary(beforeSnapshot, afterSnapshot);
   }
 
-  private async loadJobsByIds(jobIds: string[]): Promise<Job[]> {
+  private async loadJobsByIds(jobIds: string[], organizationId?: string): Promise<Job[]> {
     if (!Array.isArray(jobIds) || jobIds.length === 0) return [];
     const uniqueIds = Array.from(new Set(jobIds));
-    return this.jobRepository.findByIds(uniqueIds);
+    return this.jobRepository.find({
+      where: { id: In(uniqueIds), ...(organizationId ? { organizationId } : {}) },
+    });
   }
 
   private async computeRerouteConstraintDiagnostics(params: {
@@ -391,18 +467,23 @@ export class DispatchService {
         ...(Array.isArray(params.afterSnapshot?.jobIds) ? params.afterSnapshot.jobIds : []),
       ]),
     );
+    const scope = params.route.organizationId ? { organizationId: params.route.organizationId } : {};
     const [jobs, vehicle, driver] = await Promise.all([
-      this.loadJobsByIds(impactedIds),
+      this.loadJobsByIds(impactedIds, params.route.organizationId),
       params.route.vehicleId
-        ? this.vehicleRepository.findOne({ where: { id: params.route.vehicleId } })
+        ? this.vehicleRepository.findOne({ where: { id: params.route.vehicleId, ...scope } })
         : Promise.resolve(null),
       params.route.driverId
-        ? this.driverRepository.findOne({ where: { id: params.route.driverId } })
+        ? this.driverRepository.findOne({ where: { id: params.route.driverId, ...scope } })
         : Promise.resolve(null),
     ]);
+    // A referenced but unavailable resource must not silently become an
+    // unconstrained plan merely because its private details were filtered out.
+    if (params.route.vehicleId && !vehicle) throw new NotFoundException('Vehicle not found');
+    if (params.route.driverId && !driver) throw new NotFoundException('Driver not found');
     const targetRoute =
       params.action === 'reassign_stop_to_route' && typeof params.payload?.targetRouteId === 'string'
-        ? await this.routeRepository.findOne({ where: { id: params.payload.targetRouteId } })
+        ? await this.routeRepository.findOne({ where: { id: params.payload.targetRouteId, ...scope } })
         : null;
 
     return evaluateRerouteConstraints({
@@ -434,6 +515,7 @@ export class DispatchService {
   private async generatePolyline(
     jobIds: string[],
     routingResponse: RoutingServiceResponse,
+    organizationId?: string,
   ): Promise<any> {
     // Check if routing service returned polyline geometry
     if (routingResponse.polyline) {
@@ -441,7 +523,10 @@ export class DispatchService {
     }
 
     // Otherwise, generate simple polyline from job locations
-    const jobs = await this.jobRepository.findByIds(jobIds);
+    const jobs = await this.loadJobsByIds(jobIds, organizationId);
+    if (organizationId && jobs.length !== new Set(jobIds).size) {
+      throw new NotFoundException('One or more jobs not found');
+    }
 
     const coordinates = [];
     for (const job of jobs) {
@@ -776,7 +861,12 @@ export class DispatchService {
 
   private async callOptimizerV2(
     request: OptimizeRequest,
+    organizationId?: string | null,
   ): Promise<OptimizeResponse> {
+    const budgetError = optimizerBudgetError(request.vehicles.length, request.stops.length);
+    if (budgetError) {
+      throw new BadRequestException(`OPTIMIZER_BUDGET_EXCEEDED: ${budgetError}`);
+    }
     const requestUrl = `${this.routingServiceUrl}/optimize`;
     this.logger.log(
       `[ROUTING:REQUEST] Calling routing service v2 at ${requestUrl} for ${request.vehicles.length} vehicles and ${request.stops.length} stops`,
@@ -791,7 +881,7 @@ export class DispatchService {
     const response: any = await firstValueFrom(
       this.httpService.post<OptimizeResponse>(requestUrl, request, {
         timeout: 60_000,
-        headers: routingServiceAuthHeaders(this.configService),
+        headers: routingServiceAuthHeaders(this.configService, organizationId),
       }) as any,
     );
 
@@ -817,17 +907,34 @@ export class DispatchService {
     vehicleId: string,
     jobIds: string[],
     objective?: string | null,
+    organizationId?: string,
   ): Promise<RoutingServiceResponse> {
+    const budgetError = optimizerBudgetError(1, jobIds.length);
+    if (budgetError) {
+      throw new BadRequestException(`OPTIMIZER_BUDGET_EXCEEDED: ${budgetError}`);
+    }
     const requestUrl = `${this.routingServiceUrl}/optimize`;
     const objectiveUsed = this.resolveOptimizationObjective(objective);
+    // Ownership failures must not become successful simulated plans in the
+    // optimizer availability fallback below. Re-read with the route's scope.
+    let scopedVehicle: Vehicle | null = null;
+    let scopedJobs: Job[] | null = null;
+    if (organizationId) {
+      [scopedVehicle, scopedJobs] = await Promise.all([
+        this.vehicleRepository.findOne({ where: { id: vehicleId, organizationId } }),
+        this.loadJobsByIds(jobIds, organizationId),
+      ]);
+      if (!scopedVehicle) throw new NotFoundException('Vehicle not found');
+      if (scopedJobs.length !== new Set(jobIds).size) throw new NotFoundException('One or more jobs not found');
+    }
     try {
-      const vehicle = await this.vehicleRepository.findOne({
+      const vehicle = scopedVehicle || await this.vehicleRepository.findOne({
         where: { id: vehicleId },
       });
       if (!vehicle) {
         throw new NotFoundException(`Vehicle ${vehicleId} not found`);
       }
-      const jobs = await this.jobRepository.findByIds(jobIds);
+      const jobs = scopedJobs || await this.jobRepository.findByIds(jobIds);
       if (jobs.length !== jobIds.length) {
         throw new BadRequestException('ROUTING_SERVICE_ERROR: Some jobs were not found');
       }
@@ -840,6 +947,7 @@ export class DispatchService {
       });
       const optimizeResponse = await this.callOptimizerV2(
         this.buildOptimizeRequest([vehicle], jobs, objectiveUsed, drivers),
+        organizationId || vehicle.organizationId,
       );
       const optimizedRoute = optimizeResponse.routes.find(
         (route) => route.vehicle_id === vehicleId,
@@ -916,18 +1024,27 @@ export class DispatchService {
     vehicleIds: string[],
     jobIds: string[],
     objective?: string | null,
+    organizationId?: string,
   ): Promise<GlobalRoutingServiceResponse> {
+    const budgetError = optimizerBudgetError(vehicleIds.length, jobIds.length);
+    if (budgetError) {
+      throw new BadRequestException(`OPTIMIZER_BUDGET_EXCEEDED: ${budgetError}`);
+    }
     const requestUrl = `${this.routingServiceUrl}/optimize`;
     const objectiveUsed = this.resolveOptimizationObjective(objective);
+    const vehicles = organizationId
+      ? await this.vehicleRepository.find({ where: { id: In(vehicleIds), organizationId } })
+      : await this.vehicleRepository.findByIds(vehicleIds);
+    const jobs = organizationId
+      ? await this.loadJobsByIds(jobIds, organizationId)
+      : await this.jobRepository.findByIds(jobIds);
+    if (vehicles.length !== new Set(vehicleIds).size) {
+      throw new NotFoundException('One or more vehicles not found');
+    }
+    if (jobs.length !== new Set(jobIds).size) {
+      throw new NotFoundException('One or more jobs not found');
+    }
     try {
-      const vehicles = await this.vehicleRepository.findByIds(vehicleIds);
-      const jobs = await this.jobRepository.findByIds(jobIds);
-      if (vehicles.length !== vehicleIds.length) {
-        throw new BadRequestException('ROUTING_SERVICE_ERROR: Some vehicles were not found');
-      }
-      if (jobs.length !== jobIds.length) {
-        throw new BadRequestException('ROUTING_SERVICE_ERROR: Some jobs were not found');
-      }
 
       const assignedDrivers = await this.driverRepository.find({
         where: {
@@ -939,6 +1056,7 @@ export class DispatchService {
       });
       const optimizeResponse = await this.callOptimizerV2(
         this.buildOptimizeRequest(vehicles, jobs, objectiveUsed, assignedDrivers),
+        organizationId || vehicles[0]?.organizationId,
       );
       const jobsById = new Map(jobs.map((job) => [job.id, job]));
       const vehiclesById = new Map(vehicles.map((vehicle) => [vehicle.id, vehicle]));
@@ -1029,13 +1147,17 @@ export class DispatchService {
     this.logger.log(`[ROUTE:CREATE_GLOBAL] Starting global route creation for ${dto.vehicleIds.length} vehicles and ${dto.jobIds.length} jobs`);
 
     // Step 1: Validate vehicles exist
-    const vehicles = await this.vehicleRepository.findByIds(dto.vehicleIds);
+    const vehicles = actor?.organizationId
+      ? await this.vehicleRepository.find({ where: { id: In(dto.vehicleIds), organizationId: actor.organizationId } })
+      : await this.vehicleRepository.findByIds(dto.vehicleIds);
     if (vehicles.length !== dto.vehicleIds.length) {
       throw new BadRequestException(`VEHICLES_NOT_FOUND: Some vehicles were not found.`);
     }
 
     // Step 2: Validate jobs exist and are pending
-    const jobs = await this.jobRepository.findByIds(dto.jobIds);
+    const jobs = actor?.organizationId
+      ? await this.loadJobsByIds(dto.jobIds, actor.organizationId)
+      : await this.jobRepository.findByIds(dto.jobIds);
     if (jobs.length !== dto.jobIds.length) {
       throw new BadRequestException(`JOBS_NOT_FOUND: Some jobs were not found.`);
     }
@@ -1074,6 +1196,7 @@ export class DispatchService {
         dto.vehicleIds,
         dto.jobIds,
         objectiveUsed,
+        organizationId || undefined,
       );
     } catch (error: any) {
       this.optimizationJobs.update(optimizationJob.id, 'failed', {
@@ -1082,7 +1205,24 @@ export class DispatchService {
       throw error;
     }
 
-    const savedRoutes: Route[] = [];
+    const assignedRouteInfos = Object.values(routingResponse.routes).filter(
+      (routeInfo) => routeInfo.route.length > 0,
+    );
+    if (assignedRouteInfos.some((routeInfo) => !this.hasVerifiedRoadNetworkEvidence({
+      data_quality: routeInfo.data_quality || routingResponse.data_quality,
+      optimization_status: routeInfo.optimization_status || routingResponse.optimization_status,
+      is_fallback: routingResponse.is_fallback === true,
+      planner_diagnostics: routeInfo.planner_diagnostics || routingResponse.planner_diagnostics,
+    }))) {
+      this.optimizationJobs.update(optimizationJob.id, 'failed', {
+        error: 'ROUTE_QUALITY_NOT_DISPATCHABLE',
+      });
+      throw new BadRequestException(
+        'ROUTE_QUALITY_NOT_DISPATCHABLE: Estimated, fallback, simulated, or unverified route output is draft-only and cannot be published or dispatched.',
+      );
+    }
+
+    const preparedRoutes: Route[] = [];
 
     // Step 4: Create individual route entities
     for (const [vehicleId, routeInfo] of Object.entries(routingResponse.routes)) {
@@ -1129,20 +1269,20 @@ export class DispatchService {
       });
       this.syncPersistedWorkflowStatus(routeEntity as Route);
 
-      const savedRoute = await this.routeRepository.save(routeEntity);
-      await this.seedPublishedRouteVersion(savedRoute, actor);
-      savedRoutes.push(savedRoute);
+      preparedRoutes.push(routeEntity as Route);
+    }
 
-    await this.jobRepository
-      .createQueryBuilder()
-      .update()
-      .set({ status: JobStatus.ASSIGNED, assignedRouteId: savedRoute.id })
-      .where('id IN (:...ids)', { ids: optimizedJobIds })
-      .andWhere('organization_id = :organizationId', {
-        organizationId: savedRoute.organizationId,
-      })
-      .execute();
+    let savedRoutes: Route[];
+    try {
+      savedRoutes = await this.persistOptimizedRoutes(preparedRoutes, organizationId, actor);
+    } catch (error) {
+      this.optimizationJobs.update(optimizationJob.id, 'failed', {
+        error: 'JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE',
+      });
+      throw error;
+    }
 
+    for (const savedRoute of savedRoutes) {
       this.dispatchGateway.emitRouteCreated(savedRoute);
       await this.logDispatchEvent({
         routeId: savedRoute.id,
@@ -1153,8 +1293,8 @@ export class DispatchService {
         actor: this.getActorLabel(actor),
         actorUserId: this.getActorUserId(actor),
         payload: {
-          vehicleId,
-          jobCount: optimizedJobIds.length,
+          vehicleId: savedRoute.vehicleId,
+          jobCount: savedRoute.jobIds.length,
           status: savedRoute.status,
         },
       });
@@ -1195,18 +1335,6 @@ export class DispatchService {
     actor?: DispatchActorContext,
   ): Promise<Route> {
     const objectiveUsed = this.resolveOptimizationObjective(createRouteDto.objective);
-    const optimizationJob = this.optimizationJobs.create({
-      kind: 'single-route',
-      objective: objectiveUsed,
-      organizationId: actor?.organizationId || undefined,
-      vehicleIds: [createRouteDto.vehicleId],
-      jobIds: createRouteDto.jobIds,
-      metrics: {
-        objective: objectiveUsed,
-        objectiveLabel: getOptimizationObjectiveLabel(objectiveUsed),
-      },
-    });
-    this.optimizationJobs.update(optimizationJob.id, 'running');
     const startTime = Date.now();
     this.logger.log(
       `[ROUTE:CREATE] Starting route creation for vehicle ${createRouteDto.vehicleId.substring(0, 8)} with ${createRouteDto.jobIds.length} jobs`,
@@ -1215,7 +1343,9 @@ export class DispatchService {
     // Step 1: Validate vehicle exists
     this.logger.log(`[ROUTE:CREATE:STEP1] Validating vehicle ${createRouteDto.vehicleId.substring(0, 8)}...`);
     const vehicle = await this.vehicleRepository.findOne({
-      where: { id: createRouteDto.vehicleId },
+      where: actor?.organizationId
+        ? { id: createRouteDto.vehicleId, organizationId: actor.organizationId }
+        : { id: createRouteDto.vehicleId },
     });
 
     if (!vehicle) {
@@ -1227,7 +1357,9 @@ export class DispatchService {
 
     // Step 2: Validate jobs exist and are pending
     this.logger.log(`[ROUTE:CREATE:STEP2] Validating ${createRouteDto.jobIds.length} jobs...`);
-    const jobs = await this.jobRepository.findByIds(createRouteDto.jobIds);
+    const jobs = actor?.organizationId
+      ? await this.loadJobsByIds(createRouteDto.jobIds, actor.organizationId)
+      : await this.jobRepository.findByIds(createRouteDto.jobIds);
 
     if (jobs.length !== createRouteDto.jobIds.length) {
       const foundIds = jobs.map((j) => j.id);
@@ -1252,6 +1384,28 @@ export class DispatchService {
       jobs[0]?.organizationId ||
       null;
     await this.ensureOrganizationScope(organizationId, [vehicle], jobs);
+    if (createRouteDto.driverId) {
+      const driver = organizationId
+        ? await this.driverRepository.findOne({
+            where: { id: createRouteDto.driverId, organizationId },
+          })
+        : null;
+      if (!driver || driver.employmentStatus !== 'active') {
+        throw new BadRequestException('DRIVER_OUTSIDE_ORGANIZATION_OR_INACTIVE');
+      }
+    }
+    const optimizationJob = this.optimizationJobs.create({
+      kind: 'single-route',
+      objective: objectiveUsed,
+      organizationId: organizationId || undefined,
+      vehicleIds: [createRouteDto.vehicleId],
+      jobIds: createRouteDto.jobIds,
+      metrics: {
+        objective: objectiveUsed,
+        objectiveLabel: getOptimizationObjectiveLabel(objectiveUsed),
+      },
+    });
+    this.optimizationJobs.update(optimizationJob.id, 'running');
 
     // Step 3: Call routing service for optimization
     this.logger.log(`[ROUTE:CREATE:STEP3] Calling routing service for route optimization...`);
@@ -1261,10 +1415,25 @@ export class DispatchService {
         createRouteDto.vehicleId,
         createRouteDto.jobIds,
         objectiveUsed,
+        organizationId || undefined,
       );
     } catch (error: any) {
       this.optimizationJobs.update(optimizationJob.id, 'failed', {
         error: error?.message || 'optimization failed',
+      });
+      throw error;
+    }
+
+    try {
+      this.rejectUnverifiedOptimizerOutput({
+        data_quality: routingResponse.data_quality,
+        optimization_status: routingResponse.optimization_status,
+        is_fallback: routingResponse.is_fallback === true,
+        planner_diagnostics: routingResponse.planner_diagnostics,
+      });
+    } catch (error) {
+      this.optimizationJobs.update(optimizationJob.id, 'failed', {
+        error: 'ROUTE_QUALITY_NOT_DISPATCHABLE',
       });
       throw error;
     }
@@ -1328,30 +1497,23 @@ export class DispatchService {
     });
     this.syncPersistedWorkflowStatus(route as Route);
 
-    const savedRoute = await this.routeRepository.save(route);
-    await this.seedPublishedRouteVersion(savedRoute, actor);
+    let savedRoute: Route;
+    try {
+      [savedRoute] = await this.persistOptimizedRoutes([route as Route], organizationId, actor);
+    } catch (error) {
+      this.optimizationJobs.update(optimizationJob.id, 'failed', {
+        error: 'JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE',
+      });
+      throw error;
+    }
 
     const duration = Date.now() - startTime;
     this.logger.log(
       `[ROUTE:CREATE:COMPLETE] Route ${savedRoute.id.substring(0, 8)} created in ${duration}ms (color: ${color}, distance: ${routingResponse.total_distance_km}km, stops: ${routingResponse.num_jobs})`,
     );
 
-    // Step 7: Link jobs to route
-    this.logger.log(
-      `[ROUTE:CREATE:STEP7] Linking ${savedRoute.jobIds.length} jobs to route ${savedRoute.id.substring(0, 8)}...`,
-    );
-    await this.jobRepository
-      .createQueryBuilder()
-      .update()
-      .set({ status: JobStatus.ASSIGNED, assignedRouteId: savedRoute.id })
-      .where('id IN (:...ids)', { ids: savedRoute.jobIds })
-      .andWhere('organization_id = :organizationId', {
-        organizationId: savedRoute.organizationId,
-      })
-      .execute();
-
-    // Step 8: Broadcast via WebSocket
-    this.logger.log(`[ROUTE:CREATE:STEP8] Broadcasting route creation via WebSocket...`);
+    // Broadcast only after the route, version, and job claim commit together.
+    this.logger.log(`[ROUTE:CREATE:STEP7] Broadcasting route creation via WebSocket...`);
     this.dispatchGateway.emitRouteCreated(savedRoute);
     await this.logDispatchEvent({
       routeId: savedRoute.id,
@@ -1390,43 +1552,69 @@ export class DispatchService {
    * Find all routes
    */
   async findAll(status?: RouteStatus, actor?: DispatchActorContext): Promise<Route[]> {
+    const query = this.routeReadQuery(actor).orderBy('route.createdAt', 'DESC');
     if (status) {
-      return this.routeRepository.find({
-        where: { status, ...(actor?.organizationId ? { organizationId: actor.organizationId } : {}) } as any,
-        relations: ['vehicle'],
-        order: { createdAt: 'DESC' },
-      });
+      query.andWhere('route.status = :status', { status });
     }
+    return (await query.getMany()).map((route) => this.omitUnavailableVehicleRelation(route));
+  }
 
-    return this.routeRepository.find({
-      where: actor?.organizationId ? ({ organizationId: actor.organizationId } as any) : undefined,
-      relations: ['vehicle'],
-      order: { createdAt: 'DESC' },
-    });
+  private routeReadQuery(actor?: DispatchActorContext) {
+    const organizationId = actor?.organizationId;
+    const query = this.routeRepository.createQueryBuilder('route').leftJoinAndSelect(
+      'route.vehicle',
+      'vehicle',
+      organizationId ? 'vehicle.organizationId = :organizationId' : undefined,
+      { organizationId },
+    );
+    if (organizationId) {
+      query.where('route.organizationId = :organizationId', { organizationId });
+    }
+    return query;
+  }
+
+  private omitUnavailableVehicleRelation(route: Route): Route {
+    // A filtered/deleted relation is not an instruction to clear its stored ID
+    // when a caller subsequently saves notes, status or version metadata.
+    if (route.vehicleId && !route.vehicle) {
+      delete route.vehicle;
+    }
+    return route;
+  }
+
+  private async attachVisibleVehicle(route: Route, actor?: DispatchActorContext): Promise<Route> {
+    const visible = await this.findOne(route.id, actor);
+    if (visible.vehicle) route.vehicle = visible.vehicle;
+    else delete route.vehicle;
+    return route;
   }
 
   /**
    * Find one route by ID
    */
   async findOne(id: string, actor?: DispatchActorContext): Promise<Route> {
-    const route = await this.routeRepository.findOne({
-      where: { id, ...(actor?.organizationId ? { organizationId: actor.organizationId } : {}) } as any,
-      relations: ['vehicle'],
-    });
+    const route = await this.routeReadQuery(actor)
+      .andWhere('route.id = :id', { id })
+      .getOne();
 
     if (!route) {
       throw new NotFoundException(`Route ${id} not found`);
     }
 
-    return route;
+    return this.omitUnavailableVehicleRelation(route);
   }
 
   async listRouteVersions(routeId: string, actor?: DispatchActorContext): Promise<RouteVersion[]> {
-    const route = await this.findOne(routeId, actor);
-    await this.ensureRouteVersionBackfill(route);
-    return this.routeVersionRepository.find({
-      where: { routeId, ...(actor?.organizationId ? { organizationId: actor.organizationId } : {}) } as any,
-      order: { versionNumber: 'DESC' },
+    return this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
+      // This apparent read may backfill route/version rows; keep it behind the
+      // same service-off boundary as explicit version writes.
+      if (hasVerifiedRoadNetworkRouteEvidence(route.routeData)) {
+        await this.ensureRouteVersionBackfill(route, actor, manager);
+      }
+      return manager.getRepository(RouteVersion).find({
+        where: { routeId, organizationId: route.organizationId },
+        order: { versionNumber: 'DESC' },
+      });
     });
   }
 
@@ -1434,37 +1622,39 @@ export class DispatchService {
     routeId: string,
     actor?: DispatchActorContext,
   ): Promise<RouteVersion> {
-    const route = await this.findOne(routeId, actor);
-    await this.ensureRouteVersionBackfill(route, actor);
-    const version = this.routeVersionRepository.create({
-      routeId,
-      organizationId: route.organizationId || null,
-      versionNumber: await this.getNextRouteVersionNumber(
+    return this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
+      if (hasVerifiedRoadNetworkRouteEvidence(route.routeData)) {
+        await this.ensureRouteVersionBackfill(route, actor, manager);
+      }
+      const versions = manager.getRepository(RouteVersion);
+      const version = versions.create({
         routeId,
-        route.organizationId,
-      ),
-      status: 'DRAFT',
-      snapshot: this.buildRouteVersionSnapshot(route),
-      createdByUserId: this.getActorUserId(actor),
+        organizationId: route.organizationId,
+        versionNumber: await this.getNextRouteVersionNumber(routeId, route.organizationId, manager),
+        status: 'DRAFT',
+        snapshot: this.buildRouteVersionSnapshot(route),
+        createdByUserId: this.getActorUserId(actor),
+      });
+      const saved = await versions.save(version);
+      await this.logDispatchEvent({
+        organizationId: route.organizationId,
+        routeId,
+        aggregateType: 'ROUTE_VERSION',
+        aggregateId: saved.id,
+        eventType: 'ROUTE_VERSION_CREATED',
+        source: 'workflow',
+        code: 'ROUTE_VERSION_CREATED',
+        message: 'Route version snapshot created.',
+        actor: this.getActorLabel(actor),
+        actorUserId: this.getActorUserId(actor),
+        payload: {
+          versionId: saved.id,
+          versionNumber: saved.versionNumber,
+          routeSnapshot: this.buildRouteSnapshot(route),
+        },
+      }, manager);
+      return saved;
     });
-    const saved = await this.routeVersionRepository.save(version);
-    await this.logDispatchEvent({
-      routeId,
-      aggregateType: 'ROUTE_VERSION',
-      aggregateId: saved.id,
-      eventType: 'ROUTE_VERSION_CREATED',
-      source: 'workflow',
-      code: 'ROUTE_VERSION_CREATED',
-      message: 'Route version snapshot created.',
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: {
-        versionId: saved.id,
-        versionNumber: saved.versionNumber,
-        routeSnapshot: this.buildRouteSnapshot(route),
-      },
-    });
-    return saved;
   }
 
   async reviewRouteVersion(
@@ -1472,44 +1662,37 @@ export class DispatchService {
     versionId: string,
     actor?: DispatchActorContext,
   ): Promise<RouteVersion> {
-    await this.findOne(routeId, actor);
-    const version = await this.routeVersionRepository.findOne({
-      where: {
-        id: versionId,
+    return this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
+      const versions = manager.getRepository(RouteVersion);
+      const version = await versions.findOne({
+        where: { id: versionId, routeId, organizationId: route.organizationId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!version) throw new NotFoundException(`Route version ${versionId} not found`);
+      if (version.status !== 'DRAFT') {
+        throw new BadRequestException(
+          `Only DRAFT versions can be reviewed. Current: ${version.status}`,
+        );
+      }
+      version.status = 'REVIEWED';
+      version.reviewedByUserId = this.getActorUserId(actor);
+      version.reviewedAt = new Date();
+      const saved = await versions.save(version);
+      await this.logDispatchEvent({
+        organizationId: route.organizationId,
         routeId,
-        ...(actor?.organizationId ? { organizationId: actor.organizationId } : {}),
-      } as any,
+        aggregateType: 'ROUTE_VERSION',
+        aggregateId: saved.id,
+        eventType: 'ROUTE_VERSION_REVIEWED',
+        source: 'workflow',
+        code: 'ROUTE_VERSION_REVIEWED',
+        message: 'Route version moved to review state.',
+        actor: this.getActorLabel(actor),
+        actorUserId: this.getActorUserId(actor),
+        payload: { versionId: saved.id, versionNumber: saved.versionNumber },
+      }, manager);
+      return saved;
     });
-
-    if (!version) {
-      throw new NotFoundException(`Route version ${versionId} not found`);
-    }
-    if (version.status !== 'DRAFT') {
-      throw new BadRequestException(
-        `Only DRAFT versions can be reviewed. Current: ${version.status}`,
-      );
-    }
-
-    version.status = 'REVIEWED';
-    version.reviewedByUserId = this.getActorUserId(actor);
-    version.reviewedAt = new Date();
-    const saved = await this.routeVersionRepository.save(version);
-    await this.logDispatchEvent({
-      routeId,
-      aggregateType: 'ROUTE_VERSION',
-      aggregateId: saved.id,
-      eventType: 'ROUTE_VERSION_REVIEWED',
-      source: 'workflow',
-      code: 'ROUTE_VERSION_REVIEWED',
-      message: 'Route version moved to review state.',
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: {
-        versionId: saved.id,
-        versionNumber: saved.versionNumber,
-      },
-    });
-    return saved;
   }
 
   async approveRouteVersion(
@@ -1517,44 +1700,37 @@ export class DispatchService {
     versionId: string,
     actor?: DispatchActorContext,
   ): Promise<RouteVersion> {
-    await this.findOne(routeId, actor);
-    const version = await this.routeVersionRepository.findOne({
-      where: {
-        id: versionId,
+    return this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
+      const versions = manager.getRepository(RouteVersion);
+      const version = await versions.findOne({
+        where: { id: versionId, routeId, organizationId: route.organizationId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!version) throw new NotFoundException(`Route version ${versionId} not found`);
+      if (!['DRAFT', 'REVIEWED'].includes(version.status)) {
+        throw new BadRequestException(
+          `Only DRAFT or REVIEWED versions can be approved. Current: ${version.status}`,
+        );
+      }
+      version.status = 'APPROVED';
+      version.approvedByUserId = this.getActorUserId(actor);
+      version.approvedAt = new Date();
+      const saved = await versions.save(version);
+      await this.logDispatchEvent({
+        organizationId: route.organizationId,
         routeId,
-        ...(actor?.organizationId ? { organizationId: actor.organizationId } : {}),
-      } as any,
+        aggregateType: 'ROUTE_VERSION',
+        aggregateId: saved.id,
+        eventType: 'ROUTE_VERSION_APPROVED',
+        source: 'workflow',
+        code: 'ROUTE_VERSION_APPROVED',
+        message: 'Route version approved for publish.',
+        actor: this.getActorLabel(actor),
+        actorUserId: this.getActorUserId(actor),
+        payload: { versionId: saved.id, versionNumber: saved.versionNumber },
+      }, manager);
+      return saved;
     });
-
-    if (!version) {
-      throw new NotFoundException(`Route version ${versionId} not found`);
-    }
-    if (!['DRAFT', 'REVIEWED'].includes(version.status)) {
-      throw new BadRequestException(
-        `Only DRAFT or REVIEWED versions can be approved. Current: ${version.status}`,
-      );
-    }
-
-    version.status = 'APPROVED';
-    version.approvedByUserId = this.getActorUserId(actor);
-    version.approvedAt = new Date();
-    const saved = await this.routeVersionRepository.save(version);
-    await this.logDispatchEvent({
-      routeId,
-      aggregateType: 'ROUTE_VERSION',
-      aggregateId: saved.id,
-      eventType: 'ROUTE_VERSION_APPROVED',
-      source: 'workflow',
-      code: 'ROUTE_VERSION_APPROVED',
-      message: 'Route version approved for publish.',
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: {
-        versionId: saved.id,
-        versionNumber: saved.versionNumber,
-      },
-    });
-    return saved;
   }
 
   async publishRouteVersion(
@@ -1562,89 +1738,197 @@ export class DispatchService {
     versionId: string,
     actor?: DispatchActorContext,
   ): Promise<RouteVersion> {
-    const route = await this.findOne(routeId, actor);
-    if ([RouteStatus.IN_PROGRESS, RouteStatus.COMPLETED, RouteStatus.CANCELLED].includes(route.status)) {
-      throw new BadRequestException(
-        `Route ${routeId} cannot publish versions while in status ${route.status}`,
-      );
-    }
-
-    const version = await this.routeVersionRepository.findOne({
-      where: {
-        id: versionId,
-        routeId,
-        ...(actor?.organizationId ? { organizationId: actor.organizationId } : {}),
-      } as any,
-    });
-    if (!version) {
-      throw new NotFoundException(`Route version ${versionId} not found`);
-    }
-    if (version.status !== 'APPROVED') {
-      throw new BadRequestException(
-        `Only APPROVED versions can be published. Current: ${version.status}`,
-      );
-    }
-
-    await this.routeVersionRepository.update(
-      {
-        routeId,
-        status: 'PUBLISHED',
-        ...(actor?.organizationId ? { organizationId: actor.organizationId } : {}),
-      } as any,
-      { status: 'SUPERSEDED' },
-    );
-
-    version.status = 'PUBLISHED';
-    version.publishedByUserId = this.getActorUserId(actor);
-    version.publishedAt = new Date();
-
-    const snapshotRoute = (version.snapshot?.route || {}) as Record<string, unknown>;
-    route.jobIds = Array.isArray(snapshotRoute.jobIds)
-      ? (snapshotRoute.jobIds as string[])
-      : route.jobIds;
-    route.driverId =
-      typeof version.snapshot?.driverId === 'string'
+    const { route, saved } = await this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
+      if ([RouteStatus.IN_PROGRESS, RouteStatus.COMPLETED, RouteStatus.CANCELLED].includes(route.status)) {
+        throw new BadRequestException(
+          `Route ${routeId} cannot publish versions while in status ${route.status}`,
+        );
+      }
+      // An older approved snapshot must not erase a newer reroute hold and
+      // restore dispatchable optimizer evidence while the request stays open.
+      const openReroute = await manager.getRepository(RerouteRequest).findOne({
+        where: { routeId, organizationId: route.organizationId, status: In(['requested', 'approved']) },
+      });
+      if (openReroute || isDispatchBlockedByRerouteState(
+        (route.routeData?.reroute_state as string | null) || null,
+      )) {
+        throw new BadRequestException('ROUTE_REROUTE_PENDING');
+      }
+      const versions = manager.getRepository(RouteVersion);
+      const version = await versions.findOne({
+        where: { id: versionId, routeId, organizationId: route.organizationId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!version) throw new NotFoundException(`Route version ${versionId} not found`);
+      if (version.status !== 'APPROVED') {
+        throw new BadRequestException(
+          `Only APPROVED versions can be published. Current: ${version.status}`,
+        );
+      }
+      const latest = await versions.findOne({
+        where: { routeId, organizationId: route.organizationId },
+        order: { versionNumber: 'DESC' },
+      });
+      if (latest?.id !== version.id) {
+        throw new BadRequestException('ROUTE_VERSION_NOT_LATEST');
+      }
+      const snapshotRoute = (version.snapshot?.route || {}) as Record<string, unknown>;
+      const snapshotRouteData = (version.snapshot?.routeData || {}) as Record<string, unknown>;
+      const lastAppliedReroute = await manager.getRepository(RerouteRequest).findOne({
+        where: { routeId, organizationId: route.organizationId, status: 'applied' },
+        order: { appliedAt: 'DESC', createdAt: 'DESC' },
+      });
+      if (lastAppliedReroute &&
+          snapshotRouteData.last_applied_reroute_request_id !== lastAppliedReroute.id) {
+        throw new BadRequestException('ROUTE_VERSION_STALE_AFTER_REROUTE');
+      }
+      this.requireVerifiedRouteForOperation({ routeData: snapshotRouteData } as Route);
+      const nextJobIds = Array.isArray(snapshotRoute.jobIds)
+        ? (snapshotRoute.jobIds as string[])
+        : route.jobIds;
+      const nextDriverId = typeof version.snapshot?.driverId === 'string'
         ? String(version.snapshot.driverId)
         : route.driverId;
-    route.polyline = (version.snapshot?.polyline as any) || route.polyline;
-    route.routeData = {
-      ...((version.snapshot?.routeData as Record<string, unknown>) || route.routeData || {}),
-      route_version: this.buildRouteVersionMetadata(version, {
-        lastPublishedVersionId: version.id,
-        lastPublishedVersionNumber: version.versionNumber,
-      }),
-    };
-    route.totalDistanceKm =
-      typeof snapshotRoute.totalDistanceKm === 'number'
-        ? Number(snapshotRoute.totalDistanceKm)
-        : route.totalDistanceKm;
-    route.totalDurationMinutes =
-      typeof snapshotRoute.totalDurationMinutes === 'number'
-        ? Number(snapshotRoute.totalDurationMinutes)
-        : route.totalDurationMinutes;
-    route.jobCount = Array.isArray(route.jobIds) ? route.jobIds.length : route.jobCount;
-    this.syncPersistedWorkflowStatus(route);
-    await this.routeRepository.save(route);
-
-    const saved = await this.routeVersionRepository.save(version);
-
-    await this.logDispatchEvent({
-      routeId,
-      aggregateType: 'ROUTE_VERSION',
-      aggregateId: saved.id,
-      eventType: 'ROUTE_VERSION_PUBLISHED',
-      source: 'workflow',
-      code: 'ROUTE_VERSION_PUBLISHED',
-      message: 'Route version published as the active plan.',
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: {
-        versionId: saved.id,
-        versionNumber: saved.versionNumber,
-      },
+      // Approval does not make old/deleted/foreign references authoritative.
+      await this.validateRouteUpdateReferences(route, {
+        jobIds: nextJobIds,
+        driverId: nextDriverId,
+        vehicleId: route.vehicleId || undefined,
+      }, manager);
+      const currentJobs = await this.lockRouteJobsForMutation(manager, route, nextJobIds);
+      // A version contains a route snapshot, not a snapshot of job-stop
+      // ownership. It may reorder current work, but must not resurrect an old
+      // membership after a job has moved away or create a route without stops.
+      if (new Set(nextJobIds).size !== new Set(route.jobIds).size ||
+          nextJobIds.some((jobId) => !route.jobIds.includes(jobId))) {
+        throw new BadRequestException('ROUTE_JOB_SET_CHANGED');
+      }
+      if (currentJobs.some((job) => job.status && ![
+        JobStatus.PENDING, JobStatus.UNSCHEDULED, JobStatus.SCHEDULED, JobStatus.ASSIGNED,
+      ].includes(job.status))) {
+        throw new BadRequestException('ROUTE_JOB_STATUS_CHANGED');
+      }
+      if (nextJobIds.length > 0) {
+        const claimed = await manager.getRepository(Job).createQueryBuilder()
+          .update()
+          .set({ assignedRouteId: route.id, status: JobStatus.ASSIGNED })
+          .where('id IN (:...jobIds)', { jobIds: nextJobIds })
+          .andWhere('organization_id = :organizationId', { organizationId: route.organizationId })
+          .andWhere('(assigned_route_id IS NULL OR assigned_route_id = :routeId)', { routeId: route.id })
+          .execute();
+        if (claimed.affected !== nextJobIds.length) {
+          throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+        }
+      }
+      await versions.update(
+        { routeId, organizationId: route.organizationId, status: 'PUBLISHED' },
+        { status: 'SUPERSEDED' },
+      );
+      version.status = 'PUBLISHED';
+      version.publishedByUserId = this.getActorUserId(actor);
+      version.publishedAt = new Date();
+      route.jobIds = nextJobIds;
+      route.driverId = nextDriverId;
+      if (Object.prototype.hasOwnProperty.call(version.snapshot, 'notes')) {
+        if (version.snapshot.notes !== null && typeof version.snapshot.notes !== 'string') {
+          throw new BadRequestException('ROUTE_NOTES_INVALID');
+        }
+        route.notes = version.snapshot.notes as string;
+      }
+      if (Object.prototype.hasOwnProperty.call(version.snapshot, 'plannedStart')) {
+        const plannedStart = version.snapshot.plannedStart;
+        if (plannedStart !== null && typeof plannedStart !== 'string') {
+          throw new BadRequestException('ROUTE_PLANNED_START_INVALID');
+        }
+        const parsed = typeof plannedStart === 'string' ? new Date(plannedStart) : null;
+        if (parsed && Number.isNaN(parsed.getTime())) {
+          throw new BadRequestException('ROUTE_PLANNED_START_INVALID');
+        }
+        route.plannedStart = parsed as Date;
+      }
+      route.polyline = (version.snapshot?.polyline as any) || route.polyline;
+      route.routeData = {
+        ...((version.snapshot?.routeData as Record<string, unknown>) || route.routeData || {}),
+        route_version: this.buildRouteVersionMetadata(version, {
+          lastPublishedVersionId: version.id,
+          lastPublishedVersionNumber: version.versionNumber,
+        }),
+      };
+      route.totalDistanceKm = typeof snapshotRoute.totalDistanceKm === 'number'
+        ? Number(snapshotRoute.totalDistanceKm) : route.totalDistanceKm;
+      route.totalDurationMinutes = typeof snapshotRoute.totalDurationMinutes === 'number'
+        ? Number(snapshotRoute.totalDurationMinutes) : route.totalDurationMinutes;
+      route.jobCount = Array.isArray(route.jobIds) ? route.jobIds.length : route.jobCount;
+      this.syncPersistedWorkflowStatus(route);
+      await manager.getRepository(Route).save(route);
+      await this.resequenceRouteRunStops(manager, route.id, route.organizationId, nextJobIds);
+      const saved = await versions.save(version);
+      await this.logDispatchEvent({
+        organizationId: route.organizationId,
+        routeId,
+        aggregateType: 'ROUTE_VERSION',
+        aggregateId: saved.id,
+        eventType: 'ROUTE_VERSION_PUBLISHED',
+        source: 'workflow',
+        code: 'ROUTE_VERSION_PUBLISHED',
+        message: 'Route version published as the active plan.',
+        actor: this.getActorLabel(actor),
+        actorUserId: this.getActorUserId(actor),
+        payload: { versionId: saved.id, versionNumber: saved.versionNumber },
+      }, manager);
+      return { route, saved };
     });
-    this.dispatchGateway.emitRouteUpdated(route);
+    // The locked row omits its relation; emit the committed tenant-filtered
+    // shape used by normal route reads.
+    this.dispatchGateway.emitRouteUpdated(await this.attachVisibleVehicle(route, actor));
     return saved;
+  }
+
+  private async validateRouteUpdateReferences(route: Route, update: UpdateRouteDto, manager?: EntityManager) {
+    const scope = route.organizationId ? { organizationId: route.organizationId } : {};
+    const vehicles = manager?.getRepository(Vehicle) || this.vehicleRepository;
+    const drivers = manager?.getRepository(Driver) || this.driverRepository;
+    const jobs = manager?.getRepository(Job) || this.jobRepository;
+    let vehicle: Vehicle | undefined;
+    if (update.vehicleId) {
+      const found = await vehicles.findOne({ where: { id: update.vehicleId, ...scope } });
+      if (!found) throw new NotFoundException('Vehicle not found');
+      vehicle = found;
+    }
+    if (update.driverId) {
+      const driver = await drivers.findOne({ where: { id: update.driverId, ...scope } });
+      if (!driver) throw new NotFoundException('Driver not found');
+    }
+    if (update.jobIds?.length) {
+      const ids = [...new Set(update.jobIds)];
+      const found = await jobs.find({ where: { id: In(ids), ...scope } });
+      if (found.length !== ids.length) throw new NotFoundException('One or more jobs were not found');
+    }
+    return vehicle;
+  }
+
+  private async lockRouteJobsForMutation(
+    manager: EntityManager,
+    route: Route,
+    jobIds: string[],
+    requireUnique = true,
+  ): Promise<Job[]> {
+    const uniqueIds = [...new Set(jobIds)];
+    if (requireUnique && uniqueIds.length !== jobIds.length) {
+      throw new BadRequestException('ROUTE_QUALITY_OR_JOB_SET_INVALID');
+    }
+    if (uniqueIds.length === 0) return [];
+    const jobs = await manager.getRepository(Job).createQueryBuilder('job')
+      .where('job.id IN (:...jobIds)', { jobIds: uniqueIds })
+      .andWhere('job.organizationId = :organizationId', { organizationId: route.organizationId })
+      .orderBy('job.id', 'ASC')
+      .setLock('pessimistic_write')
+      .getMany();
+    if (jobs.length !== uniqueIds.length || jobs.some((job) =>
+      job.assignedRouteId && job.assignedRouteId !== route.id)) {
+      throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+    }
+    return jobs;
   }
 
   /**
@@ -1655,17 +1939,22 @@ export class DispatchService {
     updateRouteDto: UpdateRouteDto,
     actor?: DispatchActorContext,
   ): Promise<Route> {
-    const route = await this.findOne(id, actor);
-    const beforeSnapshot = this.buildRouteSnapshot(route);
-
+    const visibleRoute = await this.findOne(id, actor);
     if (updateRouteDto.status) {
       const normalizedNextStatus = this.normalizeRouteStatus(updateRouteDto.status);
       updateRouteDto.status = normalizedNextStatus as any;
+      if ([RouteStatus.ASSIGNED, RouteStatus.IN_PROGRESS].includes(normalizedNextStatus as RouteStatus)) {
+        this.requireVerifiedRouteForOperation(visibleRoute);
+      }
     }
-
-    if (updateRouteDto.status && updateRouteDto.status !== route.status) {
-      this.ensureValidRouteTransition(route.status, updateRouteDto.status as RouteStatus);
-
+    if (updateRouteDto.status && updateRouteDto.status !== visibleRoute.status) {
+      if (Object.keys(updateRouteDto).some((key) => key !== 'status')) {
+        throw new BadRequestException('ROUTE_STATUS_AND_DRAFT_EDIT_MIXED');
+      }
+      // Preserve the reference validation formerly applied before delegating
+      // state transitions, even though the transition ignores other fields.
+      await this.validateRouteUpdateReferences(visibleRoute, updateRouteDto);
+      this.ensureValidRouteTransition(visibleRoute.status, updateRouteDto.status as RouteStatus);
       if (updateRouteDto.status === RouteStatus.IN_PROGRESS) {
         return this.startRoute(id, actor);
       }
@@ -1675,27 +1964,72 @@ export class DispatchService {
       if (updateRouteDto.status === RouteStatus.CANCELLED) {
         return this.cancelRoute(id, actor);
       }
+      throw new BadRequestException('ROUTE_STATUS_REQUIRES_WORKFLOW');
     }
 
-    await this.ensurePlanningDraftVersion(route, actor, 'route_update');
-    Object.assign(route, updateRouteDto);
-    this.syncPersistedWorkflowStatus(route);
-
-    const updatedRoute = await this.routeRepository.save(route);
-    await this.logDispatchEvent({
-      routeId: updatedRoute.id,
-      source: 'workflow',
-      code: 'ROUTE_UPDATED',
-      message: 'Route details updated.',
-      eventType: 'ROUTE_UPDATED',
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: {
-        before: beforeSnapshot,
-        after: this.buildRouteSnapshot(updatedRoute),
-      },
+    const updatedRoute = await this.withActiveLockedRoute(id, actor, async (manager, route) => {
+      if (route.status !== visibleRoute.status) {
+        throw new BadRequestException('Route changed while editing; refresh and retry');
+      }
+      if ([RouteStatus.IN_PROGRESS, RouteStatus.COMPLETED, RouteStatus.CANCELLED].includes(route.status)) {
+        throw new BadRequestException('ROUTE_DRAFT_EDIT_UNAVAILABLE');
+      }
+      // Keep linked resources in their dedicated assignment/reoptimization
+      // workflows. A generic DTO has no new road-network evidence or stop
+      // ownership transaction with which to publish these changes safely.
+      await this.validateRouteUpdateReferences(route, updateRouteDto, manager);
+      if (updateRouteDto.vehicleId !== undefined && updateRouteDto.vehicleId !== route.vehicleId) {
+        throw new BadRequestException('ROUTE_VEHICLE_REQUIRES_REOPTIMIZATION');
+      }
+      if (updateRouteDto.driverId !== undefined && updateRouteDto.driverId !== route.driverId) {
+        throw new BadRequestException('ROUTE_DRIVER_REQUIRES_ASSIGNMENT');
+      }
+      if (updateRouteDto.jobIds !== undefined && (
+        updateRouteDto.jobIds.length !== route.jobIds.length ||
+        updateRouteDto.jobIds.some((jobId, index) => jobId !== route.jobIds[index])
+      )) {
+        throw new BadRequestException('ROUTE_JOBS_REQUIRE_REOPTIMIZATION');
+      }
+      if (updateRouteDto.objective !== undefined) {
+        throw new BadRequestException('ROUTE_OBJECTIVE_REQUIRES_REOPTIMIZATION');
+      }
+      if (updateRouteDto.notes === undefined && updateRouteDto.plannedStart === undefined) {
+        return route;
+      }
+      const draft = await this.routeVersioning.getOrCreateEditableDraftVersion(route, actor, manager);
+      const beforeSnapshot = draft.snapshot;
+      const snapshot = { ...draft.snapshot };
+      if (updateRouteDto.notes !== undefined) snapshot.notes = updateRouteDto.notes;
+      if (updateRouteDto.plannedStart !== undefined) {
+        const plannedStart = updateRouteDto.plannedStart === null
+          ? null : new Date(updateRouteDto.plannedStart);
+        if (plannedStart && Number.isNaN(plannedStart.getTime())) {
+          throw new BadRequestException('ROUTE_PLANNED_START_INVALID');
+        }
+        snapshot.plannedStart = plannedStart?.toISOString() || null;
+      }
+      draft.snapshot = snapshot;
+      await manager.getRepository(RouteVersion).save(draft);
+      await this.logDispatchEvent({
+        organizationId: route.organizationId,
+        routeId: route.id,
+        aggregateType: 'ROUTE_VERSION',
+        aggregateId: draft.id,
+        source: 'workflow',
+        code: 'ROUTE_DRAFT_UPDATED',
+        message: 'Route draft updated; the published route is unchanged.',
+        eventType: 'ROUTE_DRAFT_UPDATED',
+        actor: this.getActorLabel(actor),
+        actorUserId: this.getActorUserId(actor),
+        payload: {
+          versionId: draft.id,
+          before: beforeSnapshot,
+          after: snapshot,
+        },
+      }, manager);
+      return route;
     });
-    return updatedRoute;
+    return this.attachVisibleVehicle(updatedRoute, actor);
   }
 
   /**
@@ -1706,65 +2040,100 @@ export class DispatchService {
     driverId: string,
     actor?: DispatchActorContext,
   ): Promise<Route> {
-    const route = await this.findOne(routeId, actor);
-
-    if ([RouteStatus.COMPLETED, RouteStatus.CANCELLED].includes(route.status)) {
-      throw new BadRequestException(
-        `Cannot assign driver to ${route.status} route`,
-      );
-    }
-
-    const driver = await this.driverRepository.findOne({
-      where: {
-        id: driverId,
-        ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-      } as any,
+    const visibleRoute = await this.findOne(routeId, actor);
+    this.requireVerifiedRouteForOperation(visibleRoute);
+    if (!visibleRoute.organizationId) throw new ForbiddenException('Customer service is unavailable');
+    const organizationId = visibleRoute.organizationId;
+    const updatedRoute = await this.routeRepository.manager.transaction(async (manager) => {
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+      });
+      if (!organization) throw new ForbiddenException('Customer service is unavailable');
+      return this.assignDriverWithHeldOrganizationLock(manager, organizationId, routeId, driverId, actor);
     });
+    this.notifyDriverAssignmentCommitted(updatedRoute);
+    return updatedRoute;
+  }
 
-    if (!driver) {
-      throw new NotFoundException(`Driver ${driverId} not found`);
+  /**
+   * Shared dispatch mutation for customer assignment and a narrowly scoped
+   * support assignment. The caller must already hold the organization row lock
+   * until its transaction commits; support adds its audit in that transaction.
+   */
+  async assignDriverWithHeldOrganizationLock(
+    manager: EntityManager, organizationId: string, routeId: string, driverId: string,
+    actor?: DispatchActorContext,
+    supportGuard?: { expectedUpdatedAt: string; requireInitialAssignment: true },
+  ): Promise<Route> {
+    await assertOrganizationServiceActive(manager, organizationId);
+    const routeRepository = manager.getRepository(Route);
+    const route = await routeRepository.findOne({
+      where: { id: routeId, organizationId }, lock: { mode: 'pessimistic_write' },
+    });
+    if (!route) throw new NotFoundException('Route not found');
+    this.requireVerifiedRouteForOperation(route);
+    if ([RouteStatus.COMPLETED, RouteStatus.CANCELLED].includes(route.status)) {
+      throw new BadRequestException(`Cannot assign driver to ${route.status} route`);
+    }
+    if (supportGuard) {
+      if (!route.updatedAt || route.updatedAt.toISOString() !== supportGuard.expectedUpdatedAt) {
+        throw new ConflictException('Route changed; refresh before assigning a driver');
+      }
+      if (![RouteStatus.PLANNED, RouteStatus.ASSIGNED].includes(route.status) ||
+        ![RouteWorkflowStatus.PLANNED, RouteWorkflowStatus.READY_FOR_DISPATCH].includes(route.workflowStatus) ||
+        route.dispatchedAt || route.actualStart || route.driverId || !route.vehicleId ||
+        isDispatchBlockedByRerouteState((route.routeData?.reroute_state as string | null) || null)) {
+        throw new ConflictException('Only an unassigned, undispatched route with a vehicle can receive a support driver assignment');
+      }
+    }
+    const driver = await manager.getRepository(Driver).findOne({
+      where: { id: driverId, organizationId },
+      ...(supportGuard ? { lock: { mode: 'pessimistic_write' as const } } : {}),
+    });
+    if (!driver) throw new NotFoundException(`Driver ${driverId} not found`);
+    const vehicle = route.vehicleId
+      ? await manager.getRepository(Vehicle).findOne({ where: { id: route.vehicleId, organizationId },
+        ...(supportGuard ? { lock: { mode: 'pessimistic_write' as const } } : {}) })
+      : null;
+    if (route.vehicleId && !vehicle) throw new NotFoundException('Vehicle not found');
+    if (supportGuard && (driver.employmentStatus !== 'active' ||
+      !['available', 'off_duty'].includes(driver.status) ||
+      (driver.currentVehicleId && driver.currentVehicleId !== route.vehicleId) ||
+      vehicle?.status !== 'available')) {
+      throw new ConflictException('Driver or vehicle is no longer available for this route');
     }
 
-    await this.ensurePlanningDraftVersion(route, actor, 'assign_driver');
+    const lockedJobs = await this.lockRouteJobsForMutation(manager, route, route.jobIds);
+    if (supportGuard && lockedJobs.some((job) =>
+      ![JobStatus.PENDING, JobStatus.UNSCHEDULED, JobStatus.ASSIGNED].includes(job.status))) {
+      throw new ConflictException('Route contains a job that is no longer assignable');
+    }
+    await this.ensurePlanningDraftVersion(route, actor, 'assign_driver', manager);
     route.driverId = driverId;
-    if (route.status === RouteStatus.PLANNED) {
-      route.status = RouteStatus.ASSIGNED;
-    }
+    if (route.status === RouteStatus.PLANNED) route.status = RouteStatus.ASSIGNED;
     this.syncPersistedWorkflowStatus(route);
-
-    await this.driverRepository.update(
-      {
-        id: driverId,
-        ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-      } as any,
-      {
-        status: 'on_route',
-        currentVehicleId: route.vehicleId,
-      },
-    );
-
-    await this.vehicleRepository.update(
-      {
-        id: route.vehicleId,
-        ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-      } as any,
-      { status: 'in_route' },
-    );
-
-    await this.jobRepository
-      .createQueryBuilder()
-      .update()
-      .set({ status: JobStatus.ASSIGNED, assignedRouteId: route.id })
-      .where('id IN (:...ids)', { ids: route.jobIds })
-      .andWhere('organization_id = :organizationId', {
-        organizationId: route.organizationId,
-      })
-      .execute();
-
-    const updatedRoute = await this.routeRepository.save(route);
-    this.dispatchGateway.emitRouteUpdated(updatedRoute);
+    await manager.getRepository(Driver).update({ id: driverId, organizationId }, {
+      status: 'on_route', currentVehicleId: route.vehicleId,
+    });
+    if (route.vehicleId) {
+      await manager.getRepository(Vehicle).update({ id: route.vehicleId, organizationId },
+        { status: 'in_route' });
+    }
+    if (route.jobIds?.length) {
+      const claim = await manager.getRepository(Job).createQueryBuilder()
+        .update()
+        .set({ status: JobStatus.ASSIGNED, assignedRouteId: route.id })
+        .where('id IN (:...ids)', { ids: route.jobIds })
+        .andWhere('organization_id = :organizationId', { organizationId })
+        .andWhere('(assigned_route_id IS NULL OR assigned_route_id = :routeId)', { routeId: route.id })
+        .execute();
+      if (claim.affected !== route.jobIds.length) {
+        throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+      }
+    }
+    const updatedRoute = await routeRepository.save(route);
     await this.logDispatchEvent({
-      routeId: updatedRoute.id,
+      organizationId, routeId: updatedRoute.id,
       source: 'workflow',
       code: 'ROUTE_DRIVER_ASSIGNED',
       message: 'Driver assigned to route.',
@@ -1776,8 +2145,14 @@ export class DispatchService {
         vehicleId: updatedRoute.vehicleId,
         status: updatedRoute.status,
       },
-    });
+    }, manager);
+    if (vehicle) updatedRoute.vehicle = vehicle;
     return updatedRoute;
+  }
+
+  notifyDriverAssignmentCommitted(route: Route): void {
+    try { this.dispatchGateway.emitRouteUpdated(route); }
+    catch (error) { this.logger.warn(`Route ${route.id} was assigned, but its live update failed: ${String(error)}`); }
   }
 
   /**
@@ -1786,62 +2161,76 @@ export class DispatchService {
   async startRoute(id: string, actor?: DispatchActorContext): Promise<Route> {
     this.logger.log(`[ROUTE:START] Initiating route start for ${id.substring(0, 8)}...`);
 
-    const route = await this.findOne(id, actor);
-    if (isDispatchBlockedByRerouteState((route.routeData?.reroute_state as string | null) || null)) {
-      throw new BadRequestException(
-        `Route ${id} has pending reroute state '${route.routeData?.reroute_state}' and cannot be dispatched`,
-      );
-    }
-
-    if (![RouteStatus.PLANNED, RouteStatus.ASSIGNED].includes(route.status)) {
-      throw new BadRequestException(
-        `ROUTE_INVALID_STATUS: Cannot start route ${id.substring(0, 8)} - must be in 'planned' or 'assigned' status but is '${route.status}'`,
-      );
-    }
-
-    // Step 1: Update route status
-    this.logger.log(`[ROUTE:START:STEP1] Updating route status to IN_PROGRESS...`);
-    route.status = RouteStatus.IN_PROGRESS;
-    route.actualStart = new Date();
-    this.syncPersistedWorkflowStatus(route);
-
-    // Step 2: Update vehicle status to "in_route"
-    this.logger.log(`[ROUTE:START:STEP2] Updating vehicle ${route.vehicleId.substring(0, 8)} status to "in_route"...`);
-    await this.vehicleRepository.update(
-      {
-        id: route.vehicleId,
-        ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-      } as any,
-      { status: 'in_route' },
-    );
-
-    // Step 3: Update job statuses to "in_progress"
-    this.logger.log(`[ROUTE:START:STEP3] Updating ${route.jobIds.length} jobs to "in_progress" status...`);
-    const updateResult = await this.jobRepository
-      .createQueryBuilder()
-      .update()
-      .set({ status: JobStatus.IN_PROGRESS, assignedRouteId: route.id })
-      .where('id IN (:...ids)', { ids: route.jobIds })
-      .andWhere('organization_id = :organizationId', {
-        organizationId: route.organizationId,
-      })
-      .execute();
-    this.logger.log(`[ROUTE:START:STEP3] Updated ${updateResult.affected} jobs`);
-
-    // Step 4: Save route
-    this.logger.log(`[ROUTE:START:STEP4] Saving route changes...`);
-    const updatedRoute = await this.routeRepository.save(route);
+    const visibleRoute = await this.findOne(id, actor);
+    this.requireVerifiedRouteForOperation(visibleRoute);
+    if (!visibleRoute.organizationId) throw new ForbiddenException('Customer service is unavailable');
+    const organizationId = visibleRoute.organizationId;
+    const updatedRoute = await this.routeRepository.manager.transaction(async (manager) => {
+      // The service-off transition takes this organization lock first. Keep it
+      // through all route/vehicle/job writes so suspension cannot interleave.
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+      });
+      if (!organization) throw new ForbiddenException('Customer service is unavailable');
+      await assertOrganizationServiceActive(manager, organizationId);
+      const route = await manager.getRepository(Route).findOne({
+        where: { id, organizationId }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!route) throw new NotFoundException('Route not found');
+      this.requireVerifiedRouteForOperation(route);
+      if (isDispatchBlockedByRerouteState((route.routeData?.reroute_state as string | null) || null)) {
+        throw new BadRequestException(
+          `Route ${id} has pending reroute state '${route.routeData?.reroute_state}' and cannot be dispatched`,
+        );
+      }
+      if (![RouteStatus.PLANNED, RouteStatus.ASSIGNED].includes(route.status)) {
+        throw new BadRequestException(
+          `ROUTE_INVALID_STATUS: Cannot start route ${id.substring(0, 8)} - must be in 'planned' or 'assigned' status but is '${route.status}'`,
+        );
+      }
+      if (!route.driverId || !route.vehicleId || !Array.isArray(route.jobIds) || route.jobIds.length === 0) {
+        throw new BadRequestException('ROUTE_START_NOT_READY: Assign a driver, vehicle, and at least one job before starting');
+      }
+      const driver = await manager.getRepository(Driver).findOne({
+        where: { id: route.driverId, organizationId },
+        lock: { mode: 'pessimistic_read' },
+      });
+      const vehicle = await manager.getRepository(Vehicle).findOne({
+        where: { id: route.vehicleId, organizationId },
+        lock: { mode: 'pessimistic_read' },
+      });
+      if (!driver || driver.employmentStatus !== 'active' || !vehicle) {
+        throw new BadRequestException('ROUTE_START_NOT_READY: Assign an active driver and owned vehicle before starting');
+      }
+      await this.lockRouteJobsForMutation(manager, route, route.jobIds);
+      route.status = RouteStatus.IN_PROGRESS;
+      route.actualStart = new Date();
+      this.syncPersistedWorkflowStatus(route);
+      await manager.getRepository(Vehicle).update({ id: route.vehicleId, organizationId }, { status: 'in_route' });
+      if (route.jobIds.length) {
+        const claim = await manager.getRepository(Job).createQueryBuilder().update()
+          .set({ status: JobStatus.IN_PROGRESS, assignedRouteId: route.id })
+          .where('id IN (:...ids)', { ids: route.jobIds })
+          .andWhere('organization_id = :organizationId', { organizationId })
+          .andWhere('(assigned_route_id IS NULL OR assigned_route_id = :routeId)', { routeId: route.id })
+          .execute();
+        if (claim.affected !== route.jobIds.length) {
+          throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+        }
+      }
+      return manager.getRepository(Route).save(route);
+    });
 
     this.logger.log(
-      `[ROUTE:START:COMPLETE] Route ${route.id.substring(0, 8)} started successfully. Vehicle ${route.vehicleId.substring(0, 8)} now in_route with ${route.jobIds.length} assigned jobs`,
+      `[ROUTE:START:COMPLETE] Route ${updatedRoute.id.substring(0, 8)} started successfully. Vehicle ${updatedRoute.vehicleId.substring(0, 8)} now in_route with ${updatedRoute.jobIds.length} assigned jobs`,
     );
     await this.logDispatchEvent({
-      routeId: route.id,
+      routeId: updatedRoute.id,
       source: 'workflow',
       level: 'info',
       code: 'ROUTE_STARTED',
       eventType: 'ROUTE_STARTED',
-      message: `Route ${route.id} started`,
+      message: `Route ${updatedRoute.id} started`,
       actor: this.getActorLabel(actor),
       actorUserId: this.getActorUserId(actor),
       payload: { status: updatedRoute.status, workflowStatus: updatedRoute.workflowStatus },
@@ -1854,111 +2243,140 @@ export class DispatchService {
     return updatedRoute;
   }
 
-  /**
-   * Complete a route
-   */
-  async completeRoute(id: string, actor?: DispatchActorContext): Promise<Route> {
-    const route = await this.findOne(id, actor);
-
-    if (route.status !== RouteStatus.IN_PROGRESS) {
-      throw new BadRequestException(
-        `Route must be 'in_progress' to complete. Current: ${route.status}`,
-      );
+  /** Serialize legacy route writes with the Trovan service-off transition. */
+  private async withActiveLockedRoute<T>(
+    id: string,
+    actor: DispatchActorContext | undefined,
+    work: (manager: EntityManager, route: Route & { organizationId: string }) => Promise<T>,
+  ): Promise<T> {
+    const visibleRoute = await this.findOne(id, actor);
+    if (!visibleRoute.organizationId) {
+      throw new ForbiddenException('Customer service is unavailable');
     }
+    const organizationId = visibleRoute.organizationId;
+    return this.routeRepository.manager.transaction(async (manager) => {
+      // Suspension takes the organization write lock first. Retain this read
+      // lock until every related route/job/vehicle change has committed.
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+      });
+      if (!organization) throw new ForbiddenException('Customer service is unavailable');
+      await assertOrganizationServiceActive(manager, organizationId);
+      const route = await manager.getRepository(Route).findOne({
+        where: { id, organizationId }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!route) throw new NotFoundException('Route not found');
+      return work(manager, route as Route & { organizationId: string });
+    });
+  }
 
-    route.status = RouteStatus.COMPLETED;
-    route.completedAt = new Date();
-    this.syncPersistedWorkflowStatus(route);
+  private async withActiveLockedRoutePair<T>(
+    sourceRoute: Route,
+    targetRoute: Route,
+    work: (manager: EntityManager, source: Route, target: Route) => Promise<T>,
+  ): Promise<T> {
+    const organizationId = sourceRoute.organizationId;
+    if (!organizationId || targetRoute.organizationId !== organizationId) {
+      throw new NotFoundException('Route not found');
+    }
+    return this.routeRepository.manager.transaction(async (manager) => {
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+      });
+      if (!organization) throw new ForbiddenException('Customer service is unavailable');
+      await assertOrganizationServiceActive(manager, organizationId);
+      const locked = new Map<string, Route>();
+      // A stable lock order avoids deadlocks between opposite-direction moves.
+      for (const routeId of [sourceRoute.id, targetRoute.id].sort()) {
+        const route = await manager.getRepository(Route).findOne({
+          where: { id: routeId, organizationId }, lock: { mode: 'pessimistic_write' },
+        });
+        if (!route) throw new NotFoundException('Route not found');
+        locked.set(routeId, route);
+      }
+      return work(manager, locked.get(sourceRoute.id)!, locked.get(targetRoute.id)!);
+    });
+  }
 
-    // Update vehicle status back to "available"
-    await this.vehicleRepository.update(
-      {
-        id: route.vehicleId,
-        ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-      } as any,
-      { status: 'available' },
-    );
-
-    // Mark route jobs completed
-    await this.jobRepository
-      .createQueryBuilder()
-      .update()
-      .set({
-        status: JobStatus.COMPLETED,
-        completedAt: new Date(),
-      })
-      .where('id IN (:...ids)', { ids: route.jobIds })
-      .andWhere('organization_id = :organizationId', {
+  /** Complete a route and related fleet/job state atomically. */
+  async completeRoute(id: string, actor?: DispatchActorContext): Promise<Route> {
+    const completedRoute = await this.withActiveLockedRoute(id, actor, async (manager, route) => {
+      if (route.status !== RouteStatus.IN_PROGRESS) {
+        throw new BadRequestException(
+          `Route must be 'in_progress' to complete. Current: ${route.status}`,
+        );
+      }
+      await reconcileRouteCompletion(manager, route);
+      const saved = await manager.getRepository(Route).save(route);
+      await this.logDispatchEvent({
         organizationId: route.organizationId,
-      })
-      .execute();
-
-    const completedRoute = await this.routeRepository.save(route);
-
-    // Broadcast route completion via WebSocket
-    this.dispatchGateway.emitRouteCompleted(completedRoute);
-    await this.logDispatchEvent({
-      routeId: route.id,
-      source: 'workflow',
-      level: 'info',
-      code: 'ROUTE_COMPLETED',
-      eventType: 'ROUTE_COMPLETED',
-      message: `Route ${route.id} completed`,
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: { status: completedRoute.status, workflowStatus: completedRoute.workflowStatus },
+        routeId: saved.id,
+        source: 'workflow',
+        level: 'info',
+        code: 'ROUTE_COMPLETED',
+        eventType: 'ROUTE_COMPLETED',
+        message: `Route ${saved.id} completed`,
+        actor: this.getActorLabel(actor),
+        actorUserId: this.getActorUserId(actor),
+        payload: { status: saved.status, workflowStatus: saved.workflowStatus },
+      }, manager);
+      return saved;
     });
 
-    return completedRoute;
+    // Preserve the tenant-filtered vehicle relation in the response while
+    // broadcasting only the committed route state.
+    const visibleCompletedRoute = await this.attachVisibleVehicle(completedRoute, actor);
+    this.dispatchGateway.emitRouteCompleted(visibleCompletedRoute);
+
+    return visibleCompletedRoute;
   }
 
   /**
    * Cancel a route
    */
   async cancelRoute(id: string, actor?: DispatchActorContext): Promise<Route> {
-    const route = await this.findOne(id, actor);
-    this.ensureValidRouteTransition(route.status, RouteStatus.CANCELLED);
-
-    const wasInProgress = route.status === RouteStatus.IN_PROGRESS;
-    route.status = RouteStatus.CANCELLED;
-    this.syncPersistedWorkflowStatus(route);
-
-    // Reset vehicle status if in route
-    if (wasInProgress) {
-      await this.vehicleRepository.update(
-        {
-          id: route.vehicleId,
-          ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-        } as any,
-        { status: 'available' },
-      );
-    }
-
-    // Reset job statuses back to pending
-    await this.jobRepository
-      .createQueryBuilder()
-      .update()
-      .set({ status: JobStatus.PENDING, assignedRouteId: null })
-      .where('id IN (:...ids)', { ids: route.jobIds })
-      .andWhere('organization_id = :organizationId', {
+    const cancelledRoute = await this.withActiveLockedRoute(id, actor, async (manager, route) => {
+      this.ensureValidRouteTransition(route.status, RouteStatus.CANCELLED);
+      await this.lockRouteJobsForMutation(manager, route, route.jobIds);
+      const wasInProgress = route.status === RouteStatus.IN_PROGRESS;
+      route.status = RouteStatus.CANCELLED;
+      this.syncPersistedWorkflowStatus(route);
+      if (wasInProgress && route.vehicleId) {
+        await manager.getRepository(Vehicle).update(
+          { id: route.vehicleId, organizationId: route.organizationId },
+          { status: 'available' },
+        );
+      }
+      if (route.jobIds.length > 0) {
+        const cancellation = await manager.getRepository(Job).createQueryBuilder()
+          .update()
+          .set({ status: JobStatus.PENDING, assignedRouteId: null })
+          .where('id IN (:...ids)', { ids: route.jobIds })
+          .andWhere('organization_id = :organizationId', { organizationId: route.organizationId })
+          .andWhere('(assigned_route_id IS NULL OR assigned_route_id = :routeId)', { routeId: route.id })
+          .execute();
+        if (cancellation.affected !== route.jobIds.length) {
+          throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+        }
+      }
+      const saved = await manager.getRepository(Route).save(route);
+      await this.logDispatchEvent({
         organizationId: route.organizationId,
-      })
-      .execute();
-
-    const cancelledRoute = await this.routeRepository.save(route);
-    this.dispatchGateway.emitRouteCancelled(cancelledRoute);
-    await this.logDispatchEvent({
-      routeId: route.id,
-      source: 'workflow',
-      level: 'warning',
-      code: 'ROUTE_CANCELLED',
-      eventType: 'ROUTE_CANCELLED',
-      message: `Route ${route.id} cancelled`,
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: { status: cancelledRoute.status, workflowStatus: cancelledRoute.workflowStatus },
+        routeId: saved.id,
+        source: 'workflow',
+        level: 'warning',
+        code: 'ROUTE_CANCELLED',
+        eventType: 'ROUTE_CANCELLED',
+        message: `Route ${saved.id} cancelled`,
+        actor: this.getActorLabel(actor),
+        actorUserId: this.getActorUserId(actor),
+        payload: { status: saved.status, workflowStatus: saved.workflowStatus },
+      }, manager);
+      return saved;
     });
-    return cancelledRoute;
+    const visibleCancelledRoute = await this.attachVisibleVehicle(cancelledRoute, actor);
+    this.dispatchGateway.emitRouteCancelled(visibleCancelledRoute);
+    return visibleCancelledRoute;
   }
 
   /**
@@ -1979,10 +2397,7 @@ export class DispatchService {
     ].includes(route.status);
   }
 
-  private async applyJobOrderToRoute(
-    route: Route,
-    jobOrder: string[],
-  ): Promise<Route> {
+  private routeObjectiveFor(route: Route): OptimizationObjective {
     const routeData = (route.routeData || {}) as Record<string, unknown>;
     const plannerDiagnostics =
       routeData.planner_diagnostics &&
@@ -1990,14 +2405,139 @@ export class DispatchService {
       !Array.isArray(routeData.planner_diagnostics)
         ? (routeData.planner_diagnostics as Record<string, unknown>)
         : null;
-    const routeObjective = this.resolveOptimizationObjective(
+    return this.resolveOptimizationObjective(
       typeof routeData.objective_used === 'string'
         ? String(routeData.objective_used)
         : typeof plannerDiagnostics?.objective_used === 'string'
             ? String(plannerDiagnostics.objective_used)
             : undefined,
     );
+  }
+
+  private routeEditFingerprint(route: Route): string {
+    return JSON.stringify({
+      status: route.status,
+      vehicleId: route.vehicleId,
+      driverId: route.driverId,
+      jobIds: route.jobIds,
+      plannedStart: route.plannedStart,
+      routeData: route.routeData,
+      updatedAt: route.updatedAt,
+    });
+  }
+
+  private optimizerJobFingerprint(job: Job): string {
+    return JSON.stringify({
+      revision: job.revision,
+      updatedAt: job.updatedAt,
+      pickupLocation: job.pickupLocation,
+      deliveryLocation: job.deliveryLocation,
+      timeWindowStart: job.timeWindowStart,
+      timeWindowEnd: job.timeWindowEnd,
+      priority: job.priority,
+      weight: job.weight,
+      volume: job.volume,
+      quantity: job.quantity,
+      estimatedDuration: job.estimatedDuration,
+      routingRequirements: job.routingRequirements,
+    });
+  }
+
+  private async captureOptimizerJobInputs(organizationId: string, jobIds: string[]): Promise<Map<string, string>> {
+    const uniqueIds = [...new Set(jobIds)];
+    if (uniqueIds.length === 0) return new Map();
+    const jobs = await this.loadJobsByIds(uniqueIds, organizationId);
+    if (jobs.length !== uniqueIds.length) throw new NotFoundException('One or more jobs were not found');
+    return new Map(jobs.map((job) => [job.id, this.optimizerJobFingerprint(job)]));
+  }
+
+  private assertOptimizerJobInputsUnchanged(expected: Map<string, string>, lockedJobs: Job[]): void {
+    const actual = new Map(lockedJobs.map((job) => [job.id, this.optimizerJobFingerprint(job)]));
+    if (actual.size !== expected.size || [...expected].some(([id, fingerprint]) =>
+      actual.get(id) !== fingerprint)) {
+      throw new BadRequestException('ROUTE_OPTIMIZER_INPUT_CHANGED');
+    }
+  }
+
+  private async assertRoutePreflightActive(route: Route): Promise<string> {
+    if (!route.organizationId) throw new ForbiddenException('Customer service is unavailable');
+    // Avoid sending suspended customer route data to the optimizer. The final
+    // transaction must still recheck this state under the organization lock.
+    await assertOrganizationServiceActive(this.routeRepository.manager, route.organizationId);
+    return route.organizationId;
+  }
+
+  private async resequenceRouteRunStops(
+    manager: EntityManager,
+    routeId: string,
+    organizationId: string,
+    jobOrder: string[],
+  ): Promise<void> {
+    if (!this.routeRunStopRepository) return;
+    const stops = await manager.getRepository(RouteRunStop).createQueryBuilder('stop')
+      .where('stop.routeId = :routeId', { routeId })
+      .andWhere('stop.organizationId = :organizationId', { organizationId })
+      .orderBy('stop.stopSequence', 'ASC')
+      .addOrderBy('stop.id', 'ASC')
+      .setLock('pessimistic_write')
+      .getMany();
+    if (stops.length === 0) return;
+    const priority = new Map(jobOrder.map((jobId, index) => [jobId, index]));
+    const ordered = [...stops].sort((left, right) =>
+      (priority.get(left.jobId) ?? Number.MAX_SAFE_INTEGER) -
+      (priority.get(right.jobId) ?? Number.MAX_SAFE_INTEGER) ||
+      left.stopSequence - right.stopSequence || left.id.localeCompare(right.id));
+    // The unique (route, sequence) index is immediate. Move every stop above
+    // the current range before assigning final contiguous positions.
+    const temporaryBase = Math.max(stops.length, ...stops.map((stop) => stop.stopSequence)) + stops.length + 1;
+    if (temporaryBase + stops.length > 2_147_483_647) {
+      throw new BadRequestException('Route stop sequence limit exceeded');
+    }
+    const repository = manager.getRepository(RouteRunStop);
+    for (const [index, stop] of ordered.entries()) {
+      const update = await repository.update(
+        { id: stop.id, routeId, organizationId },
+        { stopSequence: temporaryBase + index },
+      );
+      if (update.affected !== 1) throw new BadRequestException('Route stops changed while editing; refresh and retry');
+    }
+    for (const [index, stop] of ordered.entries()) {
+      const update = await repository.update(
+        { id: stop.id, routeId, organizationId },
+        { stopSequence: index + 1 },
+      );
+      if (update.affected !== 1) throw new BadRequestException('Route stops changed while editing; refresh and retry');
+    }
+  }
+
+  private async verifiedJobOrderResponse(route: Route, jobOrder: string[]): Promise<RoutingServiceResponse> {
+    const response = await this.callRoutingService(
+      route.vehicleId,
+      jobOrder,
+      this.routeObjectiveFor(route),
+      route.organizationId,
+    );
+    this.rejectUnverifiedOptimizerOutput({
+      data_quality: response.data_quality,
+      optimization_status: response.optimization_status,
+      is_fallback: response.is_fallback === true,
+      planner_diagnostics: response.planner_diagnostics,
+    });
+    return response;
+  }
+
+  private async applyJobOrderToRoute(
+    route: Route,
+    jobOrder: string[],
+    beforePersist?: () => Promise<unknown>,
+    preverifiedResponse?: RoutingServiceResponse,
+    precomputedPolyline?: any,
+    manager?: EntityManager,
+  ): Promise<Route> {
+    const routes = manager?.getRepository(Route) || this.routeRepository;
+    const routeObjective = this.routeObjectiveFor(route);
     if (jobOrder.length === 0) {
+      if (beforePersist) await beforePersist();
       route.jobIds = [];
       route.jobCount = 0;
       route.polyline = null;
@@ -2012,15 +2552,20 @@ export class DispatchService {
         dropped_jobs: [],
       };
       this.syncPersistedWorkflowStatus(route);
-      return this.routeRepository.save(route);
+      return routes.save(route);
     }
 
-    const routingResponse = await this.callRoutingService(
-      route.vehicleId,
-      jobOrder,
-      routeObjective,
-    );
-    const polyline = await this.generatePolyline(jobOrder, routingResponse);
+    const routingResponse = preverifiedResponse || await this.verifiedJobOrderResponse(route, jobOrder);
+    this.rejectUnverifiedOptimizerOutput({
+      data_quality: routingResponse.data_quality,
+      optimization_status: routingResponse.optimization_status,
+      is_fallback: routingResponse.is_fallback === true,
+      planner_diagnostics: routingResponse.planner_diagnostics,
+    });
+    const polyline = precomputedPolyline ??
+      await this.generatePolyline(jobOrder, routingResponse, route.organizationId);
+    // A failed optimizer result must not create a published/draft version.
+    if (beforePersist) await beforePersist();
 
     let eta: Date | null = null;
     if (route.plannedStart && routingResponse.total_duration_minutes) {
@@ -2049,7 +2594,7 @@ export class DispatchService {
       fallback_reason: routingResponse.fallback_reason || null,
     };
     this.syncPersistedWorkflowStatus(route);
-    return this.routeRepository.save(route);
+    return routes.save(route);
   }
 
   /**
@@ -2065,7 +2610,8 @@ export class DispatchService {
     );
 
     const route = await this.findOne(routeId, actor);
-    const beforeSnapshot = this.buildRouteSnapshot(route);
+    const organizationId = await this.assertRoutePreflightActive(route);
+    const preflightFingerprint = this.routeEditFingerprint(route);
 
     if (!this.canEditDispatchRoute(route)) {
       throw new BadRequestException(
@@ -2087,51 +2633,65 @@ export class DispatchService {
       );
     }
 
-    await this.ensurePlanningDraftVersion(route, actor, 'reorder_stops');
-    const updatedRoute = await this.applyJobOrderToRoute(route, newJobOrder);
-
-    if (this.routeRunStopRepository) {
-      const stops = await this.routeRunStopRepository.find({
-        where: actor?.organizationId
-          ? { routeId: routeId, organizationId: actor.organizationId }
-          : { routeId: routeId },
-        order: { stopSequence: 'ASC' },
-      });
-      const stopByJob = new Map(stops.map((stop) => [stop.jobId, stop]));
-      const reorderedStops = updatedRoute.jobIds
-        .map((jobId, index) => {
-          const stop = stopByJob.get(jobId);
-          if (!stop) return null;
-          stop.stopSequence = index + 1;
-          return stop;
-        })
-        .filter(Boolean) as RouteRunStop[];
-      if (reorderedStops.length) {
-        await this.routeRunStopRepository.save(reorderedStops);
+    await this.validateRouteUpdateReferences(route, {
+      jobIds: newJobOrder, vehicleId: route.vehicleId, driverId: route.driverId,
+    });
+    const optimizerJobInputs = await this.captureOptimizerJobInputs(organizationId, newJobOrder);
+    // Optimization can take up to a minute; never hold the suspension lock
+    // through that external request. Revalidate its input under the final lock.
+    const response = newJobOrder.length
+      ? await this.verifiedJobOrderResponse(route, newJobOrder)
+      : undefined;
+    const polyline = response
+      ? await this.generatePolyline(newJobOrder, response, organizationId)
+      : undefined;
+    const updatedRoute = await this.withActiveLockedRoute(routeId, actor, async (manager, lockedRoute) => {
+      if (this.routeEditFingerprint(lockedRoute) !== preflightFingerprint) {
+        throw new BadRequestException('Route changed while editing; refresh and retry');
       }
-    }
+      if (!this.canEditDispatchRoute(lockedRoute)) {
+        throw new BadRequestException(`Cannot reorder stops for ${lockedRoute.status} route`);
+      }
+      await this.validateRouteUpdateReferences(lockedRoute, {
+        jobIds: newJobOrder, vehicleId: lockedRoute.vehicleId, driverId: lockedRoute.driverId,
+      }, manager);
+      const lockedJobs = await this.lockRouteJobsForMutation(manager, lockedRoute, newJobOrder);
+      this.assertOptimizerJobInputsUnchanged(optimizerJobInputs, lockedJobs);
+      const beforeSnapshot = this.buildRouteSnapshot(lockedRoute);
+      const saved = await this.applyJobOrderToRoute(
+        lockedRoute,
+        newJobOrder,
+        () => this.ensurePlanningDraftVersion(lockedRoute, actor, 'reorder_stops', manager),
+        response,
+        polyline,
+        manager,
+      );
+      await this.resequenceRouteRunStops(manager, routeId, organizationId, newJobOrder);
+      await this.logDispatchEvent({
+        organizationId,
+        routeId: saved.id,
+        source: 'workflow',
+        code: 'ROUTE_REORDERED',
+        message: 'Route stop order updated.',
+        eventType: 'ROUTE_REORDERED',
+        actor: this.getActorLabel(actor),
+        actorUserId: this.getActorUserId(actor),
+        payload: {
+          before: beforeSnapshot,
+          after: this.buildRouteSnapshot(saved),
+        },
+      }, manager);
+      return saved;
+    });
 
     this.logger.log(
       `Route ${routeId} stops reordered. New distance: ${updatedRoute.totalDistanceKm} km`,
     );
 
     // Broadcast route update via WebSocket
-    this.dispatchGateway.emitRouteUpdated(updatedRoute);
-    await this.logDispatchEvent({
-      routeId: updatedRoute.id,
-      source: 'workflow',
-      code: 'ROUTE_REORDERED',
-      message: 'Route stop order updated.',
-      eventType: 'ROUTE_REORDERED',
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: {
-        before: beforeSnapshot,
-        after: this.buildRouteSnapshot(updatedRoute),
-      },
-    });
-
-    return updatedRoute;
+    const visibleUpdatedRoute = await this.attachVisibleVehicle(updatedRoute, actor);
+    this.dispatchGateway.emitRouteUpdated(visibleUpdatedRoute);
+    return visibleUpdatedRoute;
   }
 
   async moveStopToRoute(
@@ -2145,6 +2705,10 @@ export class DispatchService {
   ) {
     const sourceRoute = await this.findOne(routeId, actor);
     const targetRoute = await this.findOne(payload.targetRouteId, actor);
+    const organizationId = await this.assertRoutePreflightActive(sourceRoute);
+    if (targetRoute.organizationId !== organizationId) throw new NotFoundException('Route not found');
+    const sourceFingerprint = this.routeEditFingerprint(sourceRoute);
+    const targetFingerprint = this.routeEditFingerprint(targetRoute);
 
     if (!this.canEditDispatchRoute(sourceRoute) || !this.canEditDispatchRoute(targetRoute)) {
       throw new BadRequestException('Only not-started routes can accept dispatch edits');
@@ -2168,20 +2732,17 @@ export class DispatchService {
       throw new BadRequestException('Route run stop repository unavailable');
     }
 
-    const movedStop = await this.routeRunStopRepository.findOne({
-      where: actor?.organizationId
-        ? { routeId: sourceRoute.id, jobId: payload.jobId, organizationId: actor.organizationId }
-        : { routeId: sourceRoute.id, jobId: payload.jobId },
+    const movedStops = await this.routeRunStopRepository.find({
+      where: { routeId: sourceRoute.id, jobId: payload.jobId, organizationId },
+      order: { stopSequence: 'ASC', id: 'ASC' },
     });
-    if (!movedStop) {
+    if (movedStops.length === 0) {
       throw new NotFoundException(`Route stop not found for job ${payload.jobId}`);
     }
-    if (!['PENDING', 'DISPATCHED'].includes(movedStop.status)) {
+    if (movedStops.some((stop) => !['PENDING', 'DISPATCHED'].includes(stop.status))) {
       throw new BadRequestException('Only future stops can be moved between routes');
     }
 
-    const beforeSource = this.buildRouteSnapshot(sourceRoute);
-    const beforeTarget = this.buildRouteSnapshot(targetRoute);
     const targetSequence = Math.max(
       1,
       Math.min(payload.targetSequence || targetRoute.jobIds.length + 1, targetRoute.jobIds.length + 1),
@@ -2190,131 +2751,311 @@ export class DispatchService {
     const nextTargetOrder = targetRoute.jobIds.filter((jobId) => jobId !== payload.jobId);
     nextTargetOrder.splice(targetSequence - 1, 0, payload.jobId);
 
-    await this.ensurePlanningDraftVersion(sourceRoute, actor, 'move_stop_to_route');
-    await this.ensurePlanningDraftVersion(targetRoute, actor, 'move_stop_to_route');
-
-    const updatedSourceRoute = await this.applyJobOrderToRoute(sourceRoute, nextSourceOrder);
-    const updatedTargetRoute = await this.applyJobOrderToRoute(targetRoute, nextTargetOrder);
-
-    const [sourceStops, targetStops] = await Promise.all([
-      this.routeRunStopRepository.find({
-        where: actor?.organizationId
-          ? { routeId: sourceRoute.id, organizationId: actor.organizationId }
-          : { routeId: sourceRoute.id },
-        order: { stopSequence: 'ASC' },
-      }),
-      this.routeRunStopRepository.find({
-        where: actor?.organizationId
-          ? { routeId: targetRoute.id, organizationId: actor.organizationId }
-          : { routeId: targetRoute.id },
-        order: { stopSequence: 'ASC' },
-      }),
-    ]);
-
-    const remainingSourceStops = sourceStops.filter((stop) => stop.id !== movedStop.id);
-    const existingTargetStops = targetStops.filter((stop) => stop.id !== movedStop.id);
-
-    if (existingTargetStops.length > 0) {
-      existingTargetStops.forEach((stop, index) => {
-        stop.stopSequence = 1000 + index + 1;
+    // Validate both original routes before either route/version is changed.
+    // Checking only the destination after saving the source permits partial
+    // edits and can expose foreign job coordinates through recalculation.
+    await this.validateRouteUpdateReferences(sourceRoute, {
+      jobIds: sourceRoute.jobIds, vehicleId: sourceRoute.vehicleId, driverId: sourceRoute.driverId,
+    });
+    await this.validateRouteUpdateReferences(targetRoute, {
+      jobIds: nextTargetOrder, vehicleId: targetRoute.vehicleId, driverId: targetRoute.driverId,
+    });
+    const optimizerJobInputs = await this.captureOptimizerJobInputs(organizationId,
+      [...sourceRoute.jobIds, ...nextTargetOrder]);
+    // Resolve every non-empty route before any version or route write. A
+    // degraded second route must not leave the first route partially moved.
+    const sourceResponse = nextSourceOrder.length
+      ? await this.verifiedJobOrderResponse(sourceRoute, nextSourceOrder)
+      : undefined;
+    const targetResponse = nextTargetOrder.length
+      ? await this.verifiedJobOrderResponse(targetRoute, nextTargetOrder)
+      : undefined;
+    const sourcePolyline = sourceResponse
+      ? await this.generatePolyline(nextSourceOrder, sourceResponse, organizationId)
+      : undefined;
+    const targetPolyline = targetResponse
+      ? await this.generatePolyline(nextTargetOrder, targetResponse, organizationId)
+      : undefined;
+    const changed = await this.withActiveLockedRoutePair(sourceRoute, targetRoute,
+      async (manager, lockedSource, lockedTarget) => {
+        if (this.routeEditFingerprint(lockedSource) !== sourceFingerprint ||
+            this.routeEditFingerprint(lockedTarget) !== targetFingerprint) {
+          throw new BadRequestException('Route changed while editing; refresh and retry');
+        }
+        if (!this.canEditDispatchRoute(lockedSource) || !this.canEditDispatchRoute(lockedTarget) ||
+            !lockedSource.jobIds.includes(payload.jobId)) {
+          throw new BadRequestException('Routes changed while editing; refresh and retry');
+        }
+        await this.validateRouteUpdateReferences(lockedSource, {
+          jobIds: lockedSource.jobIds, vehicleId: lockedSource.vehicleId, driverId: lockedSource.driverId,
+        }, manager);
+        await this.validateRouteUpdateReferences(lockedTarget, {
+          jobIds: nextTargetOrder, vehicleId: lockedTarget.vehicleId, driverId: lockedTarget.driverId,
+        }, manager);
+        const sourceJobs = await this.lockRouteJobsForMutation(manager, lockedSource, lockedSource.jobIds);
+        const targetJobs = await this.lockRouteJobsForMutation(manager, lockedTarget, lockedTarget.jobIds);
+        this.assertOptimizerJobInputsUnchanged(optimizerJobInputs, [...sourceJobs, ...targetJobs]);
+        const job = sourceJobs.find((candidate) => candidate.id === payload.jobId);
+        if (!job) {
+          throw new BadRequestException('Job is no longer assigned to the selected source route');
+        }
+        const stops = manager.getRepository(RouteRunStop);
+        const lockedStops = await stops.createQueryBuilder('stop')
+          .where('stop.routeId = :routeId', { routeId: lockedSource.id })
+          .andWhere('stop.jobId = :jobId', { jobId: payload.jobId })
+          .andWhere('stop.organizationId = :organizationId', { organizationId })
+          .orderBy('stop.id', 'ASC')
+          .setLock('pessimistic_write')
+          .getMany();
+        if (lockedStops.length !== movedStops.length ||
+            lockedStops.some((stop) => !movedStops.some((earlier) =>
+              earlier.id === stop.id && earlier.stopSequence === stop.stopSequence && earlier.status === stop.status)) ||
+            lockedStops.some((stop) => !['PENDING', 'DISPATCHED'].includes(stop.status))) {
+          throw new BadRequestException('Only future stops can be moved between routes');
+        }
+        const beforeSource = this.buildRouteSnapshot(lockedSource);
+        const beforeTarget = this.buildRouteSnapshot(lockedTarget);
+        await this.ensurePlanningDraftVersion(lockedSource, actor, 'move_stop_to_route', manager);
+        await this.ensurePlanningDraftVersion(lockedTarget, actor, 'move_stop_to_route', manager);
+        const updatedSourceRoute = await this.applyJobOrderToRoute(
+          lockedSource, nextSourceOrder, undefined, sourceResponse, sourcePolyline, manager);
+        const updatedTargetRoute = await this.applyJobOrderToRoute(
+          lockedTarget, nextTargetOrder, undefined, targetResponse, targetPolyline, manager);
+        const targetStops = await stops.createQueryBuilder('stop')
+          .where('stop.routeId = :routeId', { routeId: lockedTarget.id })
+          .andWhere('stop.organizationId = :organizationId', { organizationId })
+          .setLock('pessimistic_write')
+          .getMany();
+        const temporarySequence = Math.max(targetStops.length,
+          0, ...targetStops.map((stop) => stop.stopSequence)) + lockedStops.length + 1;
+        if (temporarySequence + lockedStops.length > 2_147_483_647) {
+          throw new BadRequestException('Route stop sequence limit exceeded');
+        }
+        for (const [index, stop] of [...lockedStops].sort((left, right) =>
+          left.stopSequence - right.stopSequence || left.id.localeCompare(right.id)).entries()) {
+          const moved = await stops.update({
+            id: stop.id, routeId: lockedSource.id, organizationId,
+          }, { routeId: lockedTarget.id, stopSequence: temporarySequence + index });
+          if (moved.affected !== 1) {
+            throw new BadRequestException('Route stop changed while editing; refresh and retry');
+          }
+        }
+        await this.resequenceRouteRunStops(manager, lockedSource.id, organizationId, nextSourceOrder);
+        await this.resequenceRouteRunStops(manager, lockedTarget.id, organizationId, nextTargetOrder);
+        const claim = await manager.getRepository(Job).createQueryBuilder()
+          .update()
+          .set({ assignedRouteId: lockedTarget.id })
+          .where('id = :jobId', { jobId: payload.jobId })
+          .andWhere('organization_id = :organizationId', { organizationId })
+          .andWhere('(assigned_route_id IS NULL OR assigned_route_id = :sourceRouteId)', {
+            sourceRouteId: lockedSource.id,
+          })
+          .execute();
+        if (claim.affected !== 1) {
+          throw new BadRequestException('Job is no longer assigned to the selected source route');
+        }
+        await this.logDispatchEvent({
+          organizationId,
+          routeId: updatedSourceRoute.id,
+          source: 'workflow',
+          code: 'ROUTE_STOP_MOVED_OUT',
+          message: `Job ${payload.jobId} moved to route ${updatedTargetRoute.id}.`,
+          eventType: 'ROUTE_STOP_MOVED_OUT',
+          actor: this.getActorLabel(actor),
+          actorUserId: this.getActorUserId(actor),
+          payload: { before: beforeSource, after: this.buildRouteSnapshot(updatedSourceRoute),
+            jobId: payload.jobId, targetRouteId: updatedTargetRoute.id },
+        }, manager);
+        await this.logDispatchEvent({
+          organizationId,
+          routeId: updatedTargetRoute.id,
+          source: 'workflow',
+          code: 'ROUTE_STOP_MOVED_IN',
+          message: `Job ${payload.jobId} received from route ${updatedSourceRoute.id}.`,
+          eventType: 'ROUTE_STOP_MOVED_IN',
+          actor: this.getActorLabel(actor),
+          actorUserId: this.getActorUserId(actor),
+          payload: { before: beforeTarget, after: this.buildRouteSnapshot(updatedTargetRoute),
+            jobId: payload.jobId, sourceRouteId: updatedSourceRoute.id },
+        }, manager);
+        return { updatedSourceRoute, updatedTargetRoute };
       });
-      await this.routeRunStopRepository.save(existingTargetStops);
-    }
-
-    movedStop.routeId = updatedTargetRoute.id;
-    movedStop.organizationId =
-      updatedTargetRoute.organizationId || actor?.organizationId || movedStop.organizationId;
-    movedStop.stopSequence = 2000;
-    await this.routeRunStopRepository.save(movedStop);
-
-    remainingSourceStops.forEach((stop, index) => {
-      stop.stopSequence = index + 1;
-    });
-
-    const stopByJobId = new Map(existingTargetStops.map((stop) => [stop.jobId, stop]));
-    stopByJobId.set(movedStop.jobId, movedStop);
-    const reorderedTargetStops = updatedTargetRoute.jobIds
-      .map((jobId, index) => {
-        const stop = stopByJobId.get(jobId);
-        if (!stop) return null;
-        stop.routeId = updatedTargetRoute.id;
-        stop.stopSequence = index + 1;
-        return stop;
-      })
-      .filter(Boolean) as RouteRunStop[];
-
-    if (remainingSourceStops.length > 0) {
-      await this.routeRunStopRepository.save(remainingSourceStops);
-    }
-    if (reorderedTargetStops.length > 0) {
-      await this.routeRunStopRepository.save(reorderedTargetStops);
-    }
-
-    await this.jobRepository
-      .createQueryBuilder()
-      .update(Job)
-      .set({ assignedRouteId: updatedTargetRoute.id })
-      .where('id = :id', { id: payload.jobId })
-      .andWhere('organization_id = :organizationId', {
-        organizationId: updatedTargetRoute.organizationId,
-      })
-      .execute();
-
-    this.dispatchGateway.emitRouteUpdated(updatedSourceRoute);
-    this.dispatchGateway.emitRouteUpdated(updatedTargetRoute);
-    await this.logDispatchEvent({
-      routeId: updatedSourceRoute.id,
-      source: 'workflow',
-      code: 'ROUTE_STOP_MOVED_OUT',
-      message: `Job ${payload.jobId} moved to route ${updatedTargetRoute.id}.`,
-      eventType: 'ROUTE_STOP_MOVED_OUT',
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: {
-        before: beforeSource,
-        after: this.buildRouteSnapshot(updatedSourceRoute),
-        jobId: payload.jobId,
-        targetRouteId: updatedTargetRoute.id,
-      },
-    });
-    await this.logDispatchEvent({
-      routeId: updatedTargetRoute.id,
-      source: 'workflow',
-      code: 'ROUTE_STOP_MOVED_IN',
-      message: `Job ${payload.jobId} received from route ${updatedSourceRoute.id}.`,
-      eventType: 'ROUTE_STOP_MOVED_IN',
-      actor: this.getActorLabel(actor),
-      actorUserId: this.getActorUserId(actor),
-      payload: {
-        before: beforeTarget,
-        after: this.buildRouteSnapshot(updatedTargetRoute),
-        jobId: payload.jobId,
-        sourceRouteId: updatedSourceRoute.id,
-      },
-    });
-
-    return {
-      sourceRoute: updatedSourceRoute,
-      targetRoute: updatedTargetRoute,
-    };
+    const [visibleSource, visibleTarget] = await Promise.all([
+      this.attachVisibleVehicle(changed.updatedSourceRoute, actor),
+      this.attachVisibleVehicle(changed.updatedTargetRoute, actor),
+    ]);
+    this.dispatchGateway.emitRouteUpdated(visibleSource);
+    this.dispatchGateway.emitRouteUpdated(visibleTarget);
+    return { sourceRoute: visibleSource, targetRoute: visibleTarget };
   }
 
   private async findRerouteRequest(
     routeId: string,
     requestId: string,
-    organizationId?: string | null,
+    organizationId: string,
+    manager: EntityManager,
   ): Promise<RerouteRequest> {
-    const request = await this.rerouteRequestRepository.findOne({
-      where: {
-        id: requestId,
-        routeId,
-        ...(organizationId ? { organizationId } : {}),
-      } as any,
+    const request = await manager.getRepository(RerouteRequest).findOne({
+      where: { id: requestId, routeId, organizationId },
+      lock: { mode: 'pessimistic_write' },
     });
     if (!request) {
       throw new NotFoundException(`Reroute request ${requestId} not found for route ${routeId}`);
     }
     return request;
+  }
+
+  private async ensureRerouteDraftVersion(
+    route: Route,
+    actor: DispatchActorContext | undefined,
+    mutationType: string,
+    manager: EntityManager,
+  ): Promise<RouteVersion> {
+    if (!route.organizationId) throw new ForbiddenException('Customer service is unavailable');
+    if (hasVerifiedRoadNetworkRouteEvidence(route.routeData)) {
+      return this.ensurePlanningDraftVersion(route, actor, mutationType, manager);
+    }
+    // Requesting an exception deliberately degrades a live in-progress route.
+    // Keep its next version a draft; never seed/publish degraded evidence.
+    if (!['requested', 'approved'].includes(String(route.routeData?.reroute_state || ''))) {
+      throw new BadRequestException('ROUTE_QUALITY_NOT_DISPATCHABLE');
+    }
+    const versions = manager.getRepository(RouteVersion);
+    const latest = await versions.findOne({
+      where: { routeId: route.id, organizationId: route.organizationId },
+      order: { versionNumber: 'DESC' },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (latest && latest.status !== 'PUBLISHED') {
+      route.routeData = { ...(route.routeData || {}),
+        route_version: this.buildRouteVersionMetadata(latest) };
+      return latest;
+    }
+    const draft = versions.create({
+      routeId: route.id,
+      organizationId: route.organizationId,
+      versionNumber: (latest?.versionNumber || 0) + 1,
+      status: 'DRAFT',
+      snapshot: this.buildRouteVersionSnapshot(route),
+      createdByUserId: this.getActorUserId(actor),
+    });
+    const saved = await versions.save(draft);
+    route.routeData = { ...(route.routeData || {}),
+      route_version: this.buildRouteVersionMetadata(saved, latest ? {
+        lastPublishedVersionId: latest.id,
+        lastPublishedVersionNumber: latest.versionNumber,
+        forkedFromVersionId: latest.id,
+      } : {}) };
+    await this.logDispatchEvent({
+      organizationId: route.organizationId,
+      routeId: route.id,
+      aggregateType: 'ROUTE_VERSION',
+      aggregateId: saved.id,
+      eventType: latest ? 'ROUTE_DRAFT_FORKED_FROM_PUBLISHED' : 'ROUTE_VERSION_CREATED',
+      source: 'workflow',
+      code: latest ? 'ROUTE_DRAFT_FORKED_FROM_PUBLISHED' : 'ROUTE_VERSION_CREATED',
+      message: latest ? `Planning draft forked before ${mutationType}.`
+        : `Planning draft created before ${mutationType}.`,
+      actor: this.getActorLabel(actor),
+      actorUserId: this.getActorUserId(actor),
+      payload: { routeId: route.id, mutationType, draftVersionId: saved.id,
+        publishedVersionId: latest?.id || null },
+    }, manager);
+    return saved;
+  }
+
+  private async lockFutureRerouteStops(
+    manager: EntityManager,
+    route: Route & { organizationId: string },
+    jobIds: string[],
+  ): Promise<RouteRunStop[]> {
+    if (!this.routeRunStopRepository || jobIds.length === 0) return [];
+    const stops = await manager.getRepository(RouteRunStop).createQueryBuilder('stop')
+      .where('stop.routeId = :routeId', { routeId: route.id })
+      .andWhere('stop.organizationId = :organizationId', { organizationId: route.organizationId })
+      .andWhere('stop.jobId IN (:...jobIds)', { jobIds })
+      .orderBy('stop.stopSequence', 'ASC')
+      .addOrderBy('stop.id', 'ASC')
+      .setLock('pessimistic_write')
+      .getMany();
+    if (stops.some((stop) => !['PENDING', 'DISPATCHED'].includes(stop.status))) {
+      throw new BadRequestException('Only future stops can be moved or removed');
+    }
+    return stops;
+  }
+
+  private async resequenceFutureRerouteStops(
+    manager: EntityManager,
+    route: Route & { organizationId: string },
+    jobOrder: string[],
+    previousJobOrder?: string[],
+  ): Promise<void> {
+    if (!this.routeRunStopRepository) return;
+    const stops = await manager.getRepository(RouteRunStop).createQueryBuilder('stop')
+      .where('stop.routeId = :routeId', { routeId: route.id })
+      .andWhere('stop.organizationId = :organizationId', { organizationId: route.organizationId })
+      .orderBy('stop.stopSequence', 'ASC')
+      .addOrderBy('stop.id', 'ASC')
+      .setLock('pessimistic_write')
+      .getMany();
+    if (stops.length === 0) return;
+    const isFuture = (stop: RouteRunStop) => ['PENDING', 'DISPATCHED'].includes(stop.status);
+    const historical = stops.filter((stop) => !isFuture(stop));
+    if (previousJobOrder && historical.some((stop) =>
+      previousJobOrder.indexOf(stop.jobId) !== jobOrder.indexOf(stop.jobId))) {
+      throw new BadRequestException('Cannot reorder already serviced route stops');
+    }
+    const priority = new Map(jobOrder.map((jobId, index) => [jobId, index]));
+    const future = stops.filter(isFuture);
+    if (future.some((stop) => !priority.has(stop.jobId))) {
+      throw new BadRequestException('Route stop job mismatch; refresh and retry');
+    }
+    const sortedFuture = [...future].sort((left, right) =>
+      priority.get(left.jobId)! - priority.get(right.jobId)! ||
+      left.stopSequence - right.stopSequence || left.id.localeCompare(right.id));
+    const historicalIds = new Set(historical.map((stop) => stop.id));
+    let futureIndex = 0;
+    const ordered = stops.map((stop) => historicalIds.has(stop.id) ? stop : sortedFuture[futureIndex++]);
+    const finalSequences = new Map<string, number>();
+    let priorAnchorSequence = 0;
+    let cursor = 0;
+    while (cursor < ordered.length) {
+      const nextHistoricalIndex = ordered.findIndex((stop, index) =>
+        index >= cursor && historicalIds.has(stop.id));
+      const segmentEnd = nextHistoricalIndex < 0 ? ordered.length : nextHistoricalIndex;
+      const nextAnchorSequence = nextHistoricalIndex < 0
+        ? Number.MAX_SAFE_INTEGER : ordered[nextHistoricalIndex].stopSequence;
+      if (nextAnchorSequence - priorAnchorSequence - 1 < segmentEnd - cursor) {
+        throw new BadRequestException('Cannot reorder future stops across already serviced route stops');
+      }
+      for (let index = cursor; index < segmentEnd; index++) {
+        finalSequences.set(ordered[index].id, priorAnchorSequence + index - cursor + 1);
+      }
+      if (nextHistoricalIndex < 0) break;
+      priorAnchorSequence = nextAnchorSequence;
+      cursor = nextHistoricalIndex + 1;
+    }
+    if (future.length === 0) return;
+    const temporaryBase = Math.max(stops.length,
+      ...stops.map((stop) => stop.stopSequence), ...finalSequences.values()) + stops.length + 1;
+    if (temporaryBase + future.length > 2_147_483_647) {
+      throw new BadRequestException('Route stop sequence limit exceeded');
+    }
+    const repository = manager.getRepository(RouteRunStop);
+    for (const [index, stop] of future.entries()) {
+      const changed = await repository.update({ id: stop.id, routeId: route.id,
+        organizationId: route.organizationId }, { stopSequence: temporaryBase + index });
+      if (changed.affected !== 1) {
+        throw new BadRequestException('Route stops changed while editing; refresh and retry');
+      }
+    }
+    for (const stop of future) {
+      const changed = await repository.update({ id: stop.id, routeId: route.id,
+        organizationId: route.organizationId }, { stopSequence: finalSequences.get(stop.id)! });
+      if (changed.affected !== 1) {
+        throw new BadRequestException('Route stops changed while editing; refresh and retry');
+      }
+    }
   }
 
   private buildAfterSnapshotFromSimulation(
@@ -2359,7 +3100,7 @@ export class DispatchService {
     payload: Record<string, any> | undefined,
     actor?: DispatchActorContext,
   ) {
-    const route = await this.findOne(routeId, actor);
+    return this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
     validateRerouteActionPayload(action, payload, route);
     const beforeSnapshot = this.buildRouteSnapshot(route);
     const afterSnapshot = this.buildAfterSnapshotFromSimulation(
@@ -2381,6 +3122,7 @@ export class DispatchService {
       impactSummary,
     );
     await this.logDispatchEvent({
+      organizationId: route.organizationId,
       routeId,
       source: 'reroute',
       level: constraintDiagnostics.feasible ? 'info' : 'warning',
@@ -2400,7 +3142,7 @@ export class DispatchService {
       reasonCode: constraintDiagnostics.reasonCodes[0] || null,
       action,
       packId: constraintDiagnostics.selectedPackId,
-    });
+    }, manager);
     return {
       beforeSnapshot,
       afterSnapshot,
@@ -2426,23 +3168,28 @@ export class DispatchService {
             : 'Plan is high-risk or infeasible without intervention.',
       },
     };
+    });
   }
 
   private async executeSplitRoute(
-    route: Route,
+    route: Route & { organizationId: string },
     payload: Record<string, any>,
+    manager: EntityManager,
   ): Promise<{ childRoute: Route; parentJobIds: string[]; childJobIds: string[] }> {
     const splitAtIndex = payload.splitAtIndex;
     const originalJobIds = [...route.jobIds];
     const { parentJobIds, childJobIds } = splitRouteJobIds(route.jobIds, splitAtIndex);
     assertSplitRouteConsistency(originalJobIds, parentJobIds, childJobIds);
+    const childStops = await this.lockFutureRerouteStops(manager, route, childJobIds);
+    const { route_version: _parentVersion, pending_reroute_request_id: _parentRequest,
+      ...childRouteData } = route.routeData || {};
 
     if (payload.childVehicleId) {
-      const childVehicle = await this.vehicleRepository.findOne({
+      const childVehicle = await manager.getRepository(Vehicle).findOne({
         where: {
           id: payload.childVehicleId,
-          ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-        } as any,
+          organizationId: route.organizationId,
+        },
       });
       if (!childVehicle) {
         throw new BadRequestException(`split_route childVehicleId not found: ${payload.childVehicleId}`);
@@ -2450,19 +3197,20 @@ export class DispatchService {
     }
 
     if (payload.childDriverId) {
-      const childDriver = await this.driverRepository.findOne({
+      const childDriver = await manager.getRepository(Driver).findOne({
         where: {
           id: payload.childDriverId,
-          ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-        } as any,
+          organizationId: route.organizationId,
+        },
       });
       if (!childDriver) {
         throw new BadRequestException(`split_route childDriverId not found: ${payload.childDriverId}`);
       }
     }
 
-    const childRoute = this.routeRepository.create({
-      organizationId: route.organizationId || undefined,
+    const routes = manager.getRepository(Route);
+    const childRoute = routes.create({
+      organizationId: route.organizationId,
       vehicleId: payload.childVehicleId || route.vehicleId,
       driverId:
         typeof payload.childDriverId === 'string'
@@ -2470,11 +3218,12 @@ export class DispatchService {
           : null,
       jobIds: childJobIds,
       routeData: {
-        ...(route.routeData || {}),
+        ...childRouteData,
         parent_route_id: route.id,
         split_route_child: true,
         rerouting: false,
         reroute_state: 'applied',
+        pending_reroute_request_id: null,
         warnings: [
           ...(Array.isArray(route.routeData?.warnings) ? route.routeData.warnings : []),
           `Child route created from split of route ${route.id.slice(0, 8)}.`,
@@ -2495,30 +3244,38 @@ export class DispatchService {
       notes: `Split from route ${route.id}`,
     });
     this.syncPersistedWorkflowStatus(childRoute as Route);
-    const savedChildRoute = await this.routeRepository.save(childRoute);
+    const savedChildRoute = await routes.save(childRoute);
 
     route.jobIds = parentJobIds;
     route.jobCount = parentJobIds.length;
     this.syncPersistedWorkflowStatus(route);
-    await this.routeRepository.save(route);
+    await routes.save(route);
 
-    await this.jobRepository
+    const claim = await manager.getRepository(Job)
       .createQueryBuilder()
       .update()
       .set({ assignedRouteId: savedChildRoute.id, status: JobStatus.ASSIGNED })
       .where('id IN (:...ids)', { ids: childJobIds })
-      .andWhere('organization_id = :organizationId', {
-        organizationId: route.organizationId,
+      .andWhere('organization_id = :organizationId', { organizationId: route.organizationId })
+      .andWhere('(assigned_route_id IS NULL OR assigned_route_id = :sourceRouteId)', {
+        sourceRouteId: route.id,
       })
       .execute();
-
-    const childJobs = await this.jobRepository.findByIds(childJobIds);
-    if (childJobs.length !== childJobIds.length) {
-      throw new BadRequestException('split_route failed consistency check for child jobs');
+    if (claim.affected !== childJobIds.length) {
+      throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
     }
-    const misassigned = childJobs.filter((job) => job.assignedRouteId !== savedChildRoute.id);
-    if (misassigned.length > 0) {
-      throw new BadRequestException('split_route child job reassignment consistency failed');
+    if (childStops.length > 0) {
+      const stops = manager.getRepository(RouteRunStop);
+      for (const stop of childStops) {
+        const moved = await stops.update({ id: stop.id, routeId: route.id,
+          organizationId: route.organizationId }, { routeId: savedChildRoute.id });
+        if (moved.affected !== 1) {
+          throw new BadRequestException('Route stops changed while editing; refresh and retry');
+        }
+      }
+      await this.resequenceFutureRerouteStops(manager, route, parentJobIds);
+      await this.resequenceFutureRerouteStops(manager,
+        savedChildRoute as Route & { organizationId: string }, childJobIds);
     }
 
     return {
@@ -2541,16 +3298,17 @@ export class DispatchService {
     dto: RequestRerouteDto,
     actor?: DispatchActorContext,
   ): Promise<RerouteRequest> {
-    const route = await this.findOne(routeId, actor);
+    const { saved, updatedRoute } = await this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
     const now = new Date();
     validateRerouteActionPayload(dto.action as RerouteAction, dto.requestPayload, route);
 
-    const existingOpen = await this.rerouteRequestRepository.findOne({
+    const rerouteRequests = manager.getRepository(RerouteRequest);
+    const existingOpen = await rerouteRequests.findOne({
       where: {
         routeId,
-        status: 'requested',
-        ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-      } as any,
+        status: In(['requested', 'approved']),
+        organizationId: route.organizationId,
+      },
       order: { createdAt: 'DESC' },
     });
 
@@ -2561,6 +3319,9 @@ export class DispatchService {
     }
 
     const beforeSnapshot = this.buildRouteSnapshot(route);
+    if (hasVerifiedRoadNetworkRouteEvidence(route.routeData)) {
+      await this.ensureRouteVersionBackfill(route, actor, manager);
+    }
     const simulatedAfterSnapshot = this.buildAfterSnapshotFromSimulation(
       beforeSnapshot,
       dto.action as RerouteAction,
@@ -2577,7 +3338,7 @@ export class DispatchService {
       beforeSnapshot,
       simulatedAfterSnapshot,
     );
-    const rerouteRequest = this.rerouteRequestRepository.create({
+    const rerouteRequest = rerouteRequests.create({
       routeId,
       organizationId: route.organizationId || null,
       exceptionCategory: dto.exceptionCategory as RerouteExceptionCategory,
@@ -2603,7 +3364,7 @@ export class DispatchService {
       requestedAt: now,
     });
 
-    const saved = await this.rerouteRequestRepository.save(rerouteRequest);
+    const saved = await rerouteRequests.save(rerouteRequest);
 
     route.routeData = {
       ...(route.routeData || {}),
@@ -2631,9 +3392,9 @@ export class DispatchService {
           : this.getOptimizationStatusFromRouteData(route.routeData),
     };
     this.syncPersistedWorkflowStatus(route);
-    await this.routeRepository.save(route);
-    this.dispatchGateway.emitRouteUpdated(route);
+    const updatedRoute = await manager.getRepository(Route).save(route);
     await this.logDispatchEvent({
+      organizationId: route.organizationId,
       routeId,
       source: 'reroute',
       level: 'warning',
@@ -2653,8 +3414,11 @@ export class DispatchService {
       actor: this.getActorLabel(actor),
       actorUserId: this.getActorUserId(actor),
       packId: requestConstraintDiagnostics.selectedPackId,
-    });
+    }, manager);
 
+    return { saved, updatedRoute };
+    });
+    this.dispatchGateway.emitRouteUpdated(updatedRoute);
     return saved;
   }
 
@@ -2664,14 +3428,15 @@ export class DispatchService {
     dto: ReviewRerouteDto,
     actor?: DispatchActorContext,
   ): Promise<RerouteRequest> {
-    const route = await this.findOne(routeId, actor);
+    const { saved, updatedRoute } = await this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
     const request = await this.findRerouteRequest(
       routeId,
       requestId,
       route.organizationId,
+      manager,
     );
 
-    if (!canTransitionRerouteRequest(request.status, 'approved')) {
+    if (request.status !== 'requested') {
       throw new BadRequestException(
         `Cannot approve reroute request in status ${request.status}`,
       );
@@ -2681,7 +3446,7 @@ export class DispatchService {
     request.reviewerId = this.getActorUserId(actor) || dto.reviewerId || null;
     request.reviewNote = dto.reviewNote || null;
     request.reviewedAt = new Date();
-    const saved = await this.rerouteRequestRepository.save(request);
+    const saved = await manager.getRepository(RerouteRequest).save(request);
 
     route.routeData = {
       ...(route.routeData || {}),
@@ -2694,9 +3459,9 @@ export class DispatchService {
       ],
     };
     this.syncPersistedWorkflowStatus(route);
-    await this.routeRepository.save(route);
-    this.dispatchGateway.emitRouteUpdated(route);
+    const updatedRoute = await manager.getRepository(Route).save(route);
     await this.logDispatchEvent({
+      organizationId: route.organizationId,
       routeId,
       source: 'reroute',
       level: 'info',
@@ -2707,8 +3472,11 @@ export class DispatchService {
       action: request.action,
       actor: this.getActorLabel(actor),
       actorUserId: this.getActorUserId(actor),
-    });
+    }, manager);
 
+    return { saved, updatedRoute };
+    });
+    this.dispatchGateway.emitRouteUpdated(updatedRoute);
     return saved;
   }
 
@@ -2718,14 +3486,15 @@ export class DispatchService {
     dto: ReviewRerouteDto,
     actor?: DispatchActorContext,
   ): Promise<RerouteRequest> {
-    const route = await this.findOne(routeId, actor);
+    const { saved, updatedRoute } = await this.withActiveLockedRoute(routeId, actor, async (manager, route) => {
     const request = await this.findRerouteRequest(
       routeId,
       requestId,
       route.organizationId,
+      manager,
     );
 
-    if (!canTransitionRerouteRequest(request.status, 'rejected')) {
+    if (request.status !== 'requested') {
       throw new BadRequestException(
         `Cannot reject reroute request in status ${request.status}`,
       );
@@ -2735,7 +3504,7 @@ export class DispatchService {
     request.reviewerId = this.getActorUserId(actor) || dto.reviewerId || null;
     request.reviewNote = dto.reviewNote || null;
     request.reviewedAt = new Date();
-    const saved = await this.rerouteRequestRepository.save(request);
+    const saved = await manager.getRepository(RerouteRequest).save(request);
 
     route.routeData = {
       ...(route.routeData || {}),
@@ -2748,9 +3517,9 @@ export class DispatchService {
       ],
     };
     this.syncPersistedWorkflowStatus(route);
-    await this.routeRepository.save(route);
-    this.dispatchGateway.emitRouteUpdated(route);
+    const updatedRoute = await manager.getRepository(Route).save(route);
     await this.logDispatchEvent({
+      organizationId: route.organizationId,
       routeId,
       source: 'reroute',
       level: 'info',
@@ -2761,8 +3530,11 @@ export class DispatchService {
       action: request.action,
       actor: this.getActorLabel(actor),
       actorUserId: this.getActorUserId(actor),
-    });
+    }, manager);
 
+    return { saved, updatedRoute };
+    });
+    this.dispatchGateway.emitRouteUpdated(updatedRoute);
     return saved;
   }
 
@@ -2772,16 +3544,26 @@ export class DispatchService {
     dto: ApplyRerouteDto,
     actor?: DispatchActorContext,
   ): Promise<RerouteRequest> {
-    const route = await this.findOne(routeId, actor);
-    const request = await this.findRerouteRequest(
-      routeId,
-      requestId,
-      route.organizationId,
-    );
-
-    if (
-      !canTransitionRerouteRequest(request.status, 'applied')
-    ) {
+    const visibleRoute = await this.findOne(routeId, actor);
+    await this.assertRoutePreflightActive(visibleRoute);
+    const visibleRequest = await this.rerouteRequestRepository.findOne({
+      where: { id: requestId, routeId, organizationId: visibleRoute.organizationId },
+    });
+    if (!visibleRequest) throw new NotFoundException(`Reroute request ${requestId} not found for route ${routeId}`);
+    const preflightPayload = { ...(visibleRequest.requestPayload || {}), ...(dto.appliedPayload || {}) };
+    const targetRouteId = visibleRequest.action === 'reassign_stop_to_route' &&
+      typeof preflightPayload.targetRouteId === 'string' ? preflightPayload.targetRouteId : null;
+    if (targetRouteId === routeId) throw new BadRequestException('Target route must differ from source route');
+    const visibleTarget = targetRouteId ? await this.findOne(targetRouteId, actor) : null;
+    type ApplyResult = { saved?: RerouteRequest; updatedRoute?: Route; updatedTarget?: Route;
+      childRoute?: Route; blockedError?: BadRequestException };
+    const applyLocked = async (
+      manager: EntityManager,
+      route: Route & { organizationId: string },
+      targetRoute?: Route,
+    ): Promise<ApplyResult> => {
+    const request = await this.findRerouteRequest(routeId, requestId, route.organizationId, manager);
+    if (request.status !== 'approved') {
       throw new BadRequestException(
         `Cannot apply reroute request in status ${request.status}`,
       );
@@ -2794,6 +3576,24 @@ export class DispatchService {
       ...appliedPayload,
     };
     validateRerouteActionPayload(request.action as RerouteAction, effectivePayload, route);
+    if (request.action === 'reassign_stop_to_route' &&
+        (!targetRoute || effectivePayload.targetRouteId !== targetRoute.id)) {
+      throw new BadRequestException('Target route changed while applying reroute; refresh and retry');
+    }
+    const sourceJobs = await this.lockRouteJobsForMutation(manager, route, route.jobIds);
+    const selectedJobIds = request.action === 'split_route'
+      ? splitRouteJobIds(route.jobIds, effectivePayload.splitAtIndex).childJobIds
+      : ['remove_stop', 'reassign_stop_to_route'].includes(request.action) &&
+        typeof effectivePayload.jobId === 'string' ? [effectivePayload.jobId] : [];
+    if (sourceJobs.some((job) => selectedJobIds.includes(job.id) &&
+      [JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED, JobStatus.ARCHIVED]
+        .includes(job.status))) {
+      throw new BadRequestException('Only active jobs can be moved or removed');
+    }
+    if (targetRoute) {
+      if (targetRoute.organizationId !== route.organizationId) throw new NotFoundException('Target route not found');
+      await this.lockRouteJobsForMutation(manager, targetRoute, targetRoute.jobIds);
+    }
     const simulatedAfterSnapshot = this.buildAfterSnapshotFromSimulation(
       beforeSnapshot,
       request.action as RerouteAction,
@@ -2808,9 +3608,13 @@ export class DispatchService {
     });
     const overrideRequested = dto.overrideRequested === true;
     const overrideReason = (dto.overrideReason || '').trim();
-    const overrideActor = dto.overrideActor || dto.appliedBy || 'unknown';
+    const overrideIdentity = resolveAuthenticatedOverrideIdentity(actor);
+    const overrideActor = overrideIdentity.actor;
+    const overrideActorUserId = overrideIdentity.actorUserId;
+    const overrideActorRole = overrideIdentity.role;
     if (!constraintDiagnostics.feasible && !overrideRequested) {
       await this.logDispatchEvent({
+        organizationId: route.organizationId,
         routeId,
         source: 'reroute',
         level: 'error',
@@ -2826,19 +3630,20 @@ export class DispatchService {
         reasonCode: constraintDiagnostics.reasonCodes[0] || null,
         action: request.action,
         packId: constraintDiagnostics.selectedPackId,
-      });
-      throw new BadRequestException(
+      }, manager);
+      return { blockedError: new BadRequestException(
         `Reroute apply blocked by constraints: ${constraintDiagnostics.reasonCodes.join(', ')}`,
-      );
+      ) };
     }
     validateRerouteOverride({
       overrideRequested,
       overrideReason,
-      overrideActorRole: dto.overrideActorRole,
+      overrideActorRole,
       blockedReasonCodes: constraintDiagnostics.reasonCodes,
     });
     if (!constraintDiagnostics.feasible && overrideRequested) {
       await this.logDispatchEvent({
+        organizationId: route.organizationId,
         routeId,
         source: 'reroute',
         level: 'warning',
@@ -2850,17 +3655,19 @@ export class DispatchService {
           overrideActor,
           overrideReason,
           reasonCodes: constraintDiagnostics.reasonCodes,
-          overrideActorRole: dto.overrideActorRole || 'unknown',
+          overrideActorRole,
         },
         reasonCode: constraintDiagnostics.reasonCodes[0] || null,
         action: request.action,
         actor: overrideActor,
-        actorUserId: overrideActor,
+        actorUserId: overrideActorUserId,
         packId: constraintDiagnostics.selectedPackId,
-      });
+      }, manager);
     }
 
-    await this.ensurePlanningDraftVersion(route, actor, 'apply_reroute');
+    await this.ensureRerouteDraftVersion(route, actor, 'apply_reroute', manager);
+    let updatedTarget: Route | undefined;
+    let childRoute: Route | undefined;
 
     // Deterministic reroute actions for this sprint foundation.
     if (
@@ -2868,34 +3675,60 @@ export class DispatchService {
       Array.isArray(effectivePayload.newJobOrder)
     ) {
       const newJobOrder = effectivePayload.newJobOrder as string[];
+      const priorJobOrder = [...route.jobIds];
       const invalidJobs = newJobOrder.filter((jobId) => !route.jobIds.includes(jobId));
-      if (invalidJobs.length > 0 || newJobOrder.length !== route.jobIds.length) {
+      if (invalidJobs.length > 0 || newJobOrder.length !== route.jobIds.length ||
+          new Set(newJobOrder).size !== route.jobIds.length) {
         throw new BadRequestException('Invalid newJobOrder for reorder_stops');
       }
       route.jobIds = newJobOrder;
+      await this.resequenceFutureRerouteStops(manager, route, newJobOrder, priorJobOrder);
     } else if (request.action === 'remove_stop' && typeof effectivePayload.jobId === 'string') {
+      const removedStops = await this.lockFutureRerouteStops(manager, route, [effectivePayload.jobId]);
       route.jobIds = route.jobIds.filter((id) => id !== effectivePayload.jobId);
-      await this.jobRepository
+      route.jobCount = route.jobIds.length;
+      const release = await manager.getRepository(Job)
         .createQueryBuilder()
         .update()
         .set({ status: JobStatus.PENDING, assignedRouteId: null })
         .where('id = :id', { id: effectivePayload.jobId })
-        .andWhere('organization_id = :organizationId', {
-          organizationId: route.organizationId,
+        .andWhere('organization_id = :organizationId', { organizationId: route.organizationId })
+        .andWhere('(assigned_route_id IS NULL OR assigned_route_id = :sourceRouteId)', {
+          sourceRouteId: route.id,
         })
         .execute();
+      if (release.affected !== 1) throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+      if (removedStops.length > 0) {
+        const stops = manager.getRepository(RouteRunStop);
+        const stopEvents = manager.getRepository(StopEvent);
+        const departedAt = new Date();
+        for (const stop of removedStops) {
+          const skipped = await stops.update({ id: stop.id, routeId: route.id,
+            organizationId: route.organizationId }, { status: 'SKIPPED', actualDeparture: departedAt });
+          if (skipped.affected !== 1) throw new BadRequestException('Route stops changed while editing; refresh and retry');
+          await stopEvents.save(stopEvents.create({
+            organizationId: route.organizationId,
+            routeRunStopId: stop.id,
+            eventType: 'SKIPPED',
+            actorUserId: this.getActorUserId(actor),
+            payload: { action: 'remove_stop', requestId: request.id, jobId: stop.jobId },
+          }));
+        }
+      }
     } else if (request.action === 'hold_stop' && typeof effectivePayload.jobId === 'string') {
       const heldJobId = effectivePayload.jobId;
+      const priorJobOrder = [...route.jobIds];
       route.jobIds = [...route.jobIds.filter((id) => id !== heldJobId), heldJobId];
+      await this.resequenceFutureRerouteStops(manager, route, route.jobIds, priorJobOrder);
     } else if (
       request.action === 'reassign_driver' &&
       typeof effectivePayload.driverId === 'string'
     ) {
-      const driver = await this.driverRepository.findOne({
+      const driver = await manager.getRepository(Driver).findOne({
         where: {
           id: effectivePayload.driverId,
-          ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-        } as any,
+          organizationId: route.organizationId,
+        },
       });
       if (!driver) {
         throw new BadRequestException(`Driver not found: ${effectivePayload.driverId}`);
@@ -2905,25 +3738,23 @@ export class DispatchService {
       request.action === 'reassign_stop_to_route' &&
       typeof effectivePayload.jobId === 'string'
     ) {
-      const targetRouteId = effectivePayload.targetRouteId;
-      const targetRoute = await this.routeRepository.findOne({
-        where: {
-          id: targetRouteId,
-          ...(route.organizationId ? { organizationId: route.organizationId } : {}),
-        } as any,
-      });
       if (!targetRoute) {
-        throw new BadRequestException(`Target route not found: ${targetRouteId}`);
+        throw new BadRequestException('Target route not found');
       }
       if ([RouteStatus.COMPLETED, RouteStatus.CANCELLED].includes(targetRoute.status)) {
         throw new BadRequestException(
           `Cannot move stop to ${targetRoute.status} target route`,
         );
       }
-      await this.ensurePlanningDraftVersion(
+      if (targetRoute.jobIds.includes(effectivePayload.jobId)) {
+        throw new BadRequestException('Target route already lists the selected job');
+      }
+      const movedStops = await this.lockFutureRerouteStops(manager, route, [effectivePayload.jobId]);
+      await this.ensureRerouteDraftVersion(
         targetRoute,
         actor,
         'apply_reroute_target_route',
+        manager,
       );
       route.jobIds = route.jobIds.filter((id) => id !== effectivePayload.jobId);
       route.jobCount = route.jobIds.length;
@@ -2935,26 +3766,62 @@ export class DispatchService {
       targetRoute.jobCount = targetRoute.jobIds.length;
       targetRoute.routeData = {
         ...(targetRoute.routeData || {}),
+        data_quality: preserveDegradedOrSimulatedQuality(
+          this.getRouteDataQualityFromRouteData(targetRoute.routeData)),
+        optimization_status: 'degraded',
         warnings: [
           ...(Array.isArray(targetRoute.routeData?.warnings) ? targetRoute.routeData.warnings : []),
           `Stop ${effectivePayload.jobId} reassigned from route ${route.id.slice(0, 8)}.`,
         ],
       };
+      targetRoute.polyline = null;
+      targetRoute.eta = null;
+      targetRoute.totalDistanceKm = null;
+      targetRoute.totalDurationMinutes = null;
       this.syncPersistedWorkflowStatus(targetRoute);
-      await this.routeRepository.save(targetRoute);
+      updatedTarget = await manager.getRepository(Route).save(targetRoute);
 
-      await this.jobRepository
+      const claim = await manager.getRepository(Job)
         .createQueryBuilder()
         .update()
-        .set({ status: JobStatus.ASSIGNED, assignedRouteId: targetRoute.id })
+        .set({ status: targetRoute.status === RouteStatus.IN_PROGRESS
+          ? JobStatus.IN_PROGRESS : JobStatus.ASSIGNED, assignedRouteId: targetRoute.id })
         .where('id = :id', { id: effectivePayload.jobId })
-        .andWhere('organization_id = :organizationId', {
-          organizationId: route.organizationId,
+        .andWhere('organization_id = :organizationId', { organizationId: route.organizationId })
+        .andWhere('(assigned_route_id IS NULL OR assigned_route_id = :sourceRouteId)', {
+          sourceRouteId: route.id,
         })
         .execute();
+      if (claim.affected !== 1) throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
+      if (movedStops.length > 0) {
+        const stops = manager.getRepository(RouteRunStop);
+        const targetStops = await stops.createQueryBuilder('stop')
+          .where('stop.routeId = :routeId', { routeId: targetRoute.id })
+          .andWhere('stop.organizationId = :organizationId', { organizationId: route.organizationId })
+          .orderBy('stop.id', 'ASC')
+          .setLock('pessimistic_write')
+          .getMany();
+        const temporaryBase = Math.max(targetStops.length, 0,
+          ...targetStops.map((stop) => stop.stopSequence)) + movedStops.length + 1;
+        if (temporaryBase + movedStops.length > 2_147_483_647) {
+          throw new BadRequestException('Route stop sequence limit exceeded');
+        }
+        for (const [index, stop] of movedStops.entries()) {
+          const moved = await stops.update({ id: stop.id, routeId: route.id,
+            organizationId: route.organizationId }, {
+            routeId: targetRoute.id, stopSequence: temporaryBase + index,
+          });
+          if (moved.affected !== 1) {
+            throw new BadRequestException('Route stops changed while editing; refresh and retry');
+          }
+        }
+        await this.resequenceFutureRerouteStops(manager, route, route.jobIds);
+        await this.resequenceFutureRerouteStops(manager,
+          targetRoute as Route & { organizationId: string }, targetRoute.jobIds);
+      }
 
-      this.dispatchGateway.emitRouteUpdated(targetRoute);
       await this.logDispatchEvent({
+        organizationId: route.organizationId,
         routeId: targetRoute.id,
         source: 'reroute',
         level: 'info',
@@ -2966,19 +3833,19 @@ export class DispatchService {
           targetRouteId: targetRoute.id,
           jobId: effectivePayload.jobId,
         },
-      });
+      }, manager);
     } else if (request.action === 'split_route') {
-      const { childRoute, childJobIds } = await this.executeSplitRoute(route, effectivePayload);
+      const split = await this.executeSplitRoute(route, effectivePayload, manager);
+      childRoute = split.childRoute;
       route.routeData = {
         ...(route.routeData || {}),
         split_route_child_route_id: childRoute.id,
-        split_route_moved_job_ids: childJobIds,
+        split_route_moved_job_ids: split.childJobIds,
       };
-      this.dispatchGateway.emitRouteCreated(childRoute);
     }
 
     request.status = 'applied';
-    request.appliedBy = this.getActorUserId(actor) || dto.appliedBy || null;
+    request.appliedBy = this.getActorUserId(actor);
     request.appliedAt = new Date();
     request.afterSnapshot = this.buildRouteSnapshot(route);
     request.impactSummary = this.computeImpactSummary(beforeSnapshot, request.afterSnapshot);
@@ -3010,12 +3877,13 @@ export class DispatchService {
         appliedPayload: effectivePayload,
       };
     }
-    const saved = await this.rerouteRequestRepository.save(request);
+    const saved = await manager.getRepository(RerouteRequest).save(request);
 
     route.routeData = {
       ...(route.routeData || {}),
       reroute_state: 'applied',
       pending_reroute_request_id: null,
+      last_applied_reroute_request_id: request.id,
       rerouting: false,
       data_quality: preserveDegradedOrSimulatedQuality(
         this.getRouteDataQualityFromRouteData(route.routeData),
@@ -3029,9 +3897,9 @@ export class DispatchService {
       planner_diagnostics: request.plannerDiagnostics || null,
     };
     this.syncPersistedWorkflowStatus(route);
-    await this.routeRepository.save(route);
-    this.dispatchGateway.emitRouteUpdated(route);
+    const updatedRoute = await manager.getRepository(Route).save(route);
     await this.logDispatchEvent({
+      organizationId: route.organizationId,
       routeId,
       source: 'reroute',
       level: 'warning',
@@ -3053,12 +3921,25 @@ export class DispatchService {
       actor: !constraintDiagnostics.feasible && overrideRequested ? overrideActor : this.getActorLabel(actor),
       actorUserId:
         !constraintDiagnostics.feasible && overrideRequested
-          ? overrideActor
+          ? overrideActorUserId
           : this.getActorUserId(actor),
       packId: constraintDiagnostics.selectedPackId,
-    });
+    }, manager);
 
-    return saved;
+    return { saved, updatedRoute, updatedTarget, childRoute };
+    };
+    const result = visibleTarget
+      ? await this.withActiveLockedRoutePair(visibleRoute, visibleTarget,
+          (manager, source, target) => applyLocked(manager, source as Route & { organizationId: string }, target))
+      : await this.withActiveLockedRoute(routeId, actor, (manager, route) => applyLocked(manager, route));
+    if (result.blockedError) throw result.blockedError;
+    if (!result.saved || !result.updatedRoute) {
+      throw new BadRequestException('Reroute apply did not produce a result');
+    }
+    if (result.updatedTarget) this.dispatchGateway.emitRouteUpdated(result.updatedTarget);
+    if (result.childRoute) this.dispatchGateway.emitRouteCreated(result.childRoute);
+    this.dispatchGateway.emitRouteUpdated(result.updatedRoute);
+    return result.saved;
   }
 
   /**

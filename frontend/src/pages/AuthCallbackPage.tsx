@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from '../router';
-import { Alert, Box, Card, CardContent, CircularProgress, Stack, Typography } from '@mui/material';
+import { Alert, Box, Button, Card, CardContent, CircularProgress, Stack, Typography } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import { TopoShellBackground } from '../components/TopoShellBackground';
 import {
@@ -13,6 +13,7 @@ export default function AuthCallbackPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const [error, setError] = useState<string | null>(null);
+  const exchange = useRef<ReturnType<typeof completeWorkosCallback> | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -29,7 +30,13 @@ export default function AuthCallbackPage() {
       }
 
       try {
-        const session = await completeWorkosCallback(code, invitationToken);
+        // Reuse only this mounted callback's exchange during StrictMode effect replay.
+        // The browser transaction itself is consumed exactly once.
+        if (!exchange.current) {
+          exchange.current = completeWorkosCallback(code, invitationToken, searchParams.get('state'));
+          window.history.replaceState(window.history.state, '', window.location.pathname);
+        }
+        const session = await exchange.current;
         if (!cancelled) {
           navigate(isDriverOnlyAuthUser(session.user) ? '/driver' : '/dashboard', {
             replace: true,
@@ -67,19 +74,20 @@ export default function AuthCallbackPage() {
       <TopoShellBackground active tone="black" />
       <Card sx={{ maxWidth: 440, width: '100%', borderRadius: 2, position: 'relative', zIndex: 1, bgcolor: alpha(trovanColors.utility.panel, 0.96), color: '#FFF8ED' }}>
         <CardContent sx={{ p: 3, '&:last-child': { pb: 3 } }}>
-          <Typography variant="h5">Completing secure sign-in</Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+          <Typography variant="h5">{error ? 'Sign-in could not be completed' : 'Completing secure sign-in'}</Typography>
+          <Typography variant="body2" sx={{ mt: 1, color: '#B9C3D0' }}>
             Trovan is finishing your WorkOS session and restoring your organization context.
           </Typography>
 
           {error ? (
-            <Alert severity="error" sx={{ mt: 2 }}>
-              {error}
-            </Alert>
+            <Stack spacing={2} sx={{ mt: 2 }}>
+              <Alert severity="error">{error}</Alert>
+              <Button variant="contained" onClick={() => navigate('/login', { replace: true })}>Return to sign in</Button>
+            </Stack>
           ) : (
             <Stack direction="row" spacing={1.25} alignItems="center" sx={{ mt: 2 }}>
               <CircularProgress size={18} />
-              <Typography variant="body2" color="text.secondary">
+              <Typography variant="body2" sx={{ color: '#B9C3D0' }}>
                 Validating callback and starting your operator session...
               </Typography>
             </Stack>

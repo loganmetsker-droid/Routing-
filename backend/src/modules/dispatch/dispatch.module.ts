@@ -11,6 +11,7 @@ import { RouteAssignment } from './entities/route-assignment.entity';
 import { StopEvent } from './entities/stop-event.entity';
 import { DispatchException } from './entities/dispatch-exception.entity';
 import { ProofArtifact } from './entities/proof-artifact.entity';
+import { ProofUploadIntent } from './entities/proof-upload-intent.entity';
 import { RouteRunMessage } from './entities/route-run-message.entity';
 import { AuthSession } from '../auth/entities/auth-session.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
@@ -33,6 +34,8 @@ import { OptimizationJobLifecycleService } from './services/optimization-job-lif
 import { RouteVersioningService } from './services/route-versioning.service';
 import { ProofStorageService } from './services/proof-storage.service';
 import { RouteRunsService } from './route-runs.service';
+import { PublicTrackingLink } from './entities/public-tracking-link.entity';
+import { PublicTrackingLifetimeService } from './services/public-tracking-lifetime.service';
 import { AuthModule } from '../auth/auth.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PlatformModule } from '../platform/platform.module';
@@ -46,6 +49,7 @@ const scheduleImports = process.env.ENABLE_SCHEDULER === '1' ? [ScheduleModule.f
     PlatformModule,
     TypeOrmModule.forFeature([
       Route,
+      PublicTrackingLink,
       Vehicle,
       Job,
       JobStop,
@@ -60,6 +64,7 @@ const scheduleImports = process.env.ENABLE_SCHEDULER === '1' ? [ScheduleModule.f
       StopEvent,
       DispatchException,
       ProofArtifact,
+      ProofUploadIntent,
       RouteRunMessage,
       AuthSession,
     ]),
@@ -83,6 +88,7 @@ const scheduleImports = process.env.ENABLE_SCHEDULER === '1' ? [ScheduleModule.f
     ProofStorageService,
     RouteVersioningService,
     RouteRunsService,
+    PublicTrackingLifetimeService,
   ],
   exports: [DispatchService, DispatchGateway, ProofStorageService],
 })

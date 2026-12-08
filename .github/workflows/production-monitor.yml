@@ -2,47 +2,61 @@ name: Trovan Production Monitor
 
 on:
   schedule:
-    - cron: "7,22,37,52 * * * *"
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  smoke:
-    name: Public Health And Discovery
+  website:
+    name: Public Website, Lead Intake And Discovery
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Verify website, lead intake, and discovery assets
+      - name: Checkout public website monitor
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify public website, lead health, sitemap, and security contact
+        run: node scripts/monitor-public-website.mjs
+
+  smoke:
+    name: Product Health And Release Identity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout release monitor
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify customer WorkOS configuration
         env:
-          PRODUCTION_FRONTEND_URL: https://trytrovan.com
-        run: |
-          curl -fsS --max-time 20 "$PRODUCTION_FRONTEND_URL" > /dev/null
-          curl -fsS --max-time 20 "$PRODUCTION_FRONTEND_URL/api/marketing-leads/health" |
-            jq -e '.status == "ready"' > /dev/null
-          content_type="$(
-            curl -fsSI --max-time 20 "$PRODUCTION_FRONTEND_URL/sitemap.xml" |
-              tr -d '\r' |
-              awk -F': ' 'tolower($1) == "content-type" { print tolower($2) }'
-          )"
-          case "$content_type" in
-            *xml*) ;;
-            *)
-              echo "sitemap.xml has unexpected content type: $content_type"
-              exit 1
-              ;;
-          esac
-          curl -fsS --max-time 20 "$PRODUCTION_FRONTEND_URL/sitemap.xml" |
-            grep -q '<urlset'
-          security_content_type="$(
-            curl -fsSI --max-time 20 "$PRODUCTION_FRONTEND_URL/.well-known/security.txt" |
-              tr -d '\r' |
-              awk -F': ' 'tolower($1) == "content-type" { print tolower($2) }'
-          )"
-          case "$security_content_type" in
-            text/plain*) ;;
-            *)
-              echo "security.txt has unexpected content type: $security_content_type"
-              exit 1
-              ;;
-          esac
-          curl -fsS --max-time 20 "$PRODUCTION_FRONTEND_URL/.well-known/security.txt" |
-            grep -q 'Canonical: https://trytrovan.com/.well-known/security.txt'
+          BACKEND_URL: ${{ vars.PRODUCTION_BACKEND_URL }}
+          FRONTEND_URL: ${{ vars.PRODUCTION_FRONTEND_URL }}
+        run: node scripts/verify-customer-sign-in-config.mjs
+
+      - name: Verify API, road-network readiness, and metrics
+        env:
+          PRODUCTION_BACKEND_URL: ${{ vars.PRODUCTION_BACKEND_URL }}
+          PRODUCTION_ROUTING_SERVICE_URL: ${{ vars.PRODUCTION_ROUTING_SERVICE_URL }}
+          PRODUCTION_ROUTING_SERVICE_INTERNAL_TOKEN: ${{ secrets.PRODUCTION_ROUTING_SERVICE_INTERNAL_TOKEN }}
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
+        run: node scripts/monitor-production-health.mjs
+      - name: Verify separate staff origin and matching release identity
+        env:
+          PRODUCTION_FRONTEND_URL: ${{ vars.PRODUCTION_FRONTEND_URL }}
+          PRODUCTION_STAFF_FRONTEND_URL: ${{ vars.PRODUCTION_STAFF_FRONTEND_URL }}
+          PRODUCTION_BACKEND_URL: ${{ vars.PRODUCTION_BACKEND_URL }}
+          PRODUCTION_ROUTING_SERVICE_URL: ${{ vars.PRODUCTION_ROUTING_SERVICE_URL }}
+        run: node scripts/monitor-release-identity.mjs

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
+  isAccessDeniedError,
+  shouldRetryApiQuery,
   apiFetch,
   clearAuthToken,
   setAuthToken,
@@ -21,6 +23,21 @@ function createStorage() {
 }
 
 describe('apiClient', () => {
+  it('distinguishes explicit access denial from outages and generic errors', () => {
+    expect(isAccessDeniedError(new ApiError('Unauthorized', 401))).toBe(true);
+    expect(isAccessDeniedError(new ApiError('Forbidden', 403))).toBe(true);
+    for (const status of [400, 404, 408, 409, 422, 429, 500, 503]) {
+      expect(isAccessDeniedError(new ApiError('Other failure', status))).toBe(false);
+    }
+    expect(isAccessDeniedError(new Error('Forbidden'))).toBe(false);
+    expect(isAccessDeniedError(null)).toBe(false);
+  });
+  it('does not retry access denial while retaining one retry for transient failures', () => {
+    expect(shouldRetryApiQuery(0, new ApiError('Unauthorized', 401))).toBe(false);
+    expect(shouldRetryApiQuery(0, new ApiError('Forbidden', 403))).toBe(false);
+    expect(shouldRetryApiQuery(0, new ApiError('Unavailable', 503))).toBe(true);
+    expect(shouldRetryApiQuery(1, new ApiError('Unavailable', 503))).toBe(false);
+  });
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.stubGlobal('window', {} as Window & typeof globalThis);
@@ -66,5 +83,33 @@ describe('apiClient', () => {
         status: 403,
       }),
     );
+  });
+
+  it('keeps the validation message from the real Nest error envelope', async () => {
+    const envelope = {
+      data: null,
+      meta: { request_id: 'synthetic-job-400', timestamp: '2030-01-02T15:00:00.000Z', warnings: [] },
+      error: { code: 'Bad Request', message: 'Time window end must be after time window start' },
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      Response.json(envelope, { status: 400 }),
+    ));
+    await expect(apiFetch('/api/jobs', { method: 'POST' })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+      message: envelope.error.message,
+      details: envelope,
+    });
+  });
+
+  it('does not use a forged envelope or promote a wrapped server fault to customer copy', async () => {
+    const meta = { request_id: 'synthetic-job-fault', timestamp: '2030-01-02T15:00:00.000Z', warnings: [] };
+    const error = { code: 'INTERNAL_ERROR', message: 'Synthetic internal diagnostics' };
+    const stub = vi.fn()
+      .mockResolvedValueOnce(Response.json({ error }, { status: 422 }))
+      .mockResolvedValueOnce(Response.json({ data: null, meta, error }, { status: 500 }));
+    vi.stubGlobal('fetch', stub);
+    await expect(apiFetch('/api/jobs')).rejects.toMatchObject({ message: 'Request failed: 422', status: 422 });
+    await expect(apiFetch('/api/jobs')).rejects.toMatchObject({ message: 'Request failed: 500', status: 500 });
   });
 });

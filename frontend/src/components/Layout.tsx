@@ -12,7 +12,7 @@ export function Layout({ children }: { children: ReactNode }) {
       await logout();
     } catch {
       clearAuthSession();
-      navigate('/login');
+      navigate('/login?logout=incomplete');
       return;
     }
     navigate('/login');

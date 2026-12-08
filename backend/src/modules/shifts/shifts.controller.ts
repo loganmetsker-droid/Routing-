@@ -9,6 +9,7 @@ import {
   ParseUUIDPipe,
   HttpCode,
   HttpStatus,
+  Req,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -19,17 +20,20 @@ import {
   ApiQuery,
   ApiBody,
 } from '@nestjs/swagger';
-import { ShiftsService } from './shifts.service';
+import { ShiftsService, ShiftActor } from './shifts.service';
+import { Roles } from '../../common/decorators/roles.decorator';
 import { CreateShiftDto } from '../drivers/dto/create-shift.dto';
 import { Shift } from '../drivers/entities/shift.entity';
 
 @ApiTags('shifts')
 @ApiBearerAuth('JWT-auth')
 @Controller('shifts')
+@Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
 export class ShiftsController {
   constructor(private readonly shiftsService: ShiftsService) {}
 
   @Post()
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Create a new shift' })
   @ApiResponse({
     status: 201,
@@ -48,8 +52,8 @@ export class ShiftsController {
     status: 400,
     description: 'Invalid input data or scheduling conflict',
   })
-  async create(@Body() createShiftDto: CreateShiftDto): Promise<Shift> {
-    return this.shiftsService.create(createShiftDto);
+  async create(@Body() createShiftDto: CreateShiftDto, @Req() req: { user?: ShiftActor }): Promise<Shift> {
+    return this.shiftsService.create(createShiftDto, req.user);
   }
 
   @Get()
@@ -72,16 +76,17 @@ export class ShiftsController {
     type: [Shift],
   })
   async findAll(
+    @Req() req: { user?: ShiftActor },
     @Query('status') status?: string,
     @Query('date') date?: string,
   ): Promise<Shift[]> {
     if (status) {
-      return this.shiftsService.findByStatus(status);
+      return this.shiftsService.findByStatus(status, req.user);
     }
     if (date) {
-      return this.shiftsService.findByDate(date);
+      return this.shiftsService.findByDate(date, req.user);
     }
-    return this.shiftsService.findAll();
+    return this.shiftsService.findAll(req.user);
   }
 
   @Get('active')
@@ -91,8 +96,8 @@ export class ShiftsController {
     description: 'Return active shifts',
     type: [Shift],
   })
-  async getActiveShifts(): Promise<Shift[]> {
-    return this.shiftsService.getActiveShifts();
+  async getActiveShifts(@Req() req: { user?: ShiftActor }): Promise<Shift[]> {
+    return this.shiftsService.getActiveShifts(req.user);
   }
 
   @Get('statistics')
@@ -112,8 +117,8 @@ export class ShiftsController {
       },
     },
   })
-  async getStatistics() {
-    return this.shiftsService.getStatistics();
+  async getStatistics(@Req() req: { user?: ShiftActor }) {
+    return this.shiftsService.getStatistics(req.user);
   }
 
   @Get(':id')
@@ -125,11 +130,12 @@ export class ShiftsController {
     type: Shift,
   })
   @ApiResponse({ status: 404, description: 'Shift not found' })
-  async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<Shift> {
-    return this.shiftsService.findOne(id);
+  async findOne(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user?: ShiftActor }): Promise<Shift> {
+    return this.shiftsService.findOne(id, req.user);
   }
 
   @Patch(':id/start')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Start a shift (set actual_start, status = in_progress)' })
   @ApiParam({ name: 'id', description: 'Shift UUID' })
   @ApiResponse({
@@ -145,11 +151,12 @@ export class ShiftsController {
     status: 400,
     description: 'Shift cannot be started in current status',
   })
-  async startShift(@Param('id', ParseUUIDPipe) id: string): Promise<Shift> {
-    return this.shiftsService.startShift(id);
+  async startShift(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user?: ShiftActor }): Promise<Shift> {
+    return this.shiftsService.startShift(id, req.user);
   }
 
   @Patch(':id/end')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'End a shift (set actual_end, status = completed)' })
   @ApiParam({ name: 'id', description: 'Shift UUID' })
   @ApiResponse({
@@ -165,11 +172,12 @@ export class ShiftsController {
     status: 400,
     description: 'Shift cannot be ended in current status',
   })
-  async endShift(@Param('id', ParseUUIDPipe) id: string): Promise<Shift> {
-    return this.shiftsService.endShift(id);
+  async endShift(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user?: ShiftActor }): Promise<Shift> {
+    return this.shiftsService.endShift(id, req.user);
   }
 
   @Patch(':id/cancel')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Cancel a shift' })
   @ApiParam({ name: 'id', description: 'Shift UUID' })
   @ApiBody({
@@ -195,9 +203,10 @@ export class ShiftsController {
     description: 'Cannot cancel a completed shift',
   })
   async cancelShift(
+    @Req() req: { user?: ShiftActor },
     @Param('id', ParseUUIDPipe) id: string,
     @Body('reason') reason?: string,
   ): Promise<Shift> {
-    return this.shiftsService.cancelShift(id, reason);
+    return this.shiftsService.cancelShift(id, reason, req.user);
   }
 }

@@ -21,28 +21,35 @@ const normalizeStop = (value: unknown) => {
     ? record.proofRequirements
     : {};
   const proofStatus = isRecord(record.proofStatus) ? record.proofStatus : {};
-  const proofRequired = Boolean(proofStatus.proofRequired ?? record.proofRequired);
+  const proofRequired = typeof proofStatus.proofRequired === 'boolean'
+    ? proofStatus.proofRequired
+    : typeof record.proofRequired === 'boolean'
+      ? record.proofRequired
+      : null;
   const normalizedProofRequirements = {
     signature:
       proofRequirements.signature === 'required' ||
       proofRequirements.signature === 'optional' ||
-      proofRequirements.signature === 'not_required'
+      proofRequirements.signature === 'not_required' ||
+      proofRequirements.signature === 'unknown'
         ? proofRequirements.signature
         : proofRequired
           ? 'required'
-          : 'not_required',
+          : 'unknown',
     bol:
       proofRequirements.bol === 'required' ||
       proofRequirements.bol === 'optional' ||
-      proofRequirements.bol === 'not_required'
+      proofRequirements.bol === 'not_required' ||
+      proofRequirements.bol === 'unknown'
         ? proofRequirements.bol
-        : 'optional',
+        : 'unknown',
     documents:
       proofRequirements.documents === 'required' ||
       proofRequirements.documents === 'optional' ||
-      proofRequirements.documents === 'not_required'
+      proofRequirements.documents === 'not_required' ||
+      proofRequirements.documents === 'unknown'
         ? proofRequirements.documents
-        : 'optional',
+        : 'unknown',
   } as const;
   return {
     id:
@@ -104,10 +111,10 @@ const normalizeStop = (value: unknown) => {
       documentsCaptured: Boolean(proofStatus.documentsCaptured),
       bolSkipped: Boolean(proofStatus.bolSkipped),
       documentsSkipped: Boolean(proofStatus.documentsSkipped),
-      requiredProofComplete: Boolean(
-        proofStatus.requiredProofComplete ??
-          (!proofRequired || proofStatus.signatureCaptured),
-      ),
+      requiredProofComplete:
+        typeof proofStatus.requiredProofComplete === 'boolean'
+          ? proofStatus.requiredProofComplete
+          : proofRequired === false,
       proofCount: Number(proofStatus.proofCount || 0),
       capturedCount: Number(proofStatus.capturedCount ?? proofStatus.proofCount ?? 0),
       skippedCount: Number(proofStatus.skippedCount || 0),

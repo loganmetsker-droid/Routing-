@@ -93,6 +93,30 @@ describe('request logging sanitizers', () => {
     expect(isSensitiveKey('routeId')).toBe(false);
   });
 
+  it('redacts support capabilities in nested diagnostic values', () => {
+    const capability = 'a'.repeat(43);
+    expect(isSensitiveKey('x-trovan-support-capability')).toBe(true);
+    expect(sanitizeBody({
+      headers: { 'x-trovan-support-capability': capability },
+      supportCapability: capability,
+      reason: 'customer support',
+    })).toEqual({
+      headers: { 'x-trovan-support-capability': '[REDACTED]' },
+      supportCapability: '[REDACTED]',
+      reason: 'customer support',
+    });
+  });
+
+  it('redacts physical site access codes from nested job request bodies', () => {
+    const body = {
+      jobs: [{ routingRequirements: { site: { accessCode: 'synthetic-door-code', access_code: 'synthetic-gate-code', dockAppointment: true } } }],
+    };
+
+    expect(sanitizeBody(body)).toEqual({
+      jobs: [{ routingRequirements: { site: { accessCode: '[REDACTED]', access_code: '[REDACTED]', dockAppointment: true } } }],
+    });
+  });
+
   it('truncates deeply nested bodies to cap log processing cost', () => {
     const deep = {
       level1: {

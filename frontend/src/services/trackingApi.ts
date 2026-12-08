@@ -1,5 +1,4 @@
 import { unwrapApiData } from '@shared/contracts';
-import { getApiBaseUrl } from './apiClient';
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from './api.session';
 import {
@@ -19,8 +18,6 @@ import type {
 } from './api.types';
 import { isRecord } from './api.types';
 import { queryKeys } from './queryKeys';
-
-const API_BASE_URL = getApiBaseUrl();
 
 const normalizeTrackingLocation = (
   location: unknown,
@@ -419,24 +416,3 @@ export const useTrackingStatisticsQuery = () =>
     queryKey: queryKeys.trackingStatistics,
     queryFn: getTrackingStatistics,
   });
-
-export const connectSSE = (
-  onMessage: (data: unknown) => void,
-): EventSource => {
-  const eventSource = new EventSource(`${API_BASE_URL}/stream-route`);
-
-  eventSource.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data) as unknown;
-      onMessage(data);
-    } catch (error) {
-      console.error('SSE parse error:', error);
-    }
-  };
-
-  eventSource.onerror = (error) => {
-    console.error('SSE error:', error);
-  };
-
-  return eventSource;
-};

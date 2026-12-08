@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useLocation, useNavigate } from '../router';
+import { ApiError, isAccessDeniedError } from '../services/apiClient';
 import {
   Alert,
   Box,
@@ -23,6 +24,7 @@ import {
   TableRow,
   TextField,
   Typography,
+  useMediaQuery,
 } from '@mui/material';
 import {
   Add,
@@ -36,6 +38,9 @@ import {
 import { alpha, useTheme } from '@mui/material/styles';
 import { CircleMarker, MapContainer, Polyline, TileLayer } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
+import './jobs-workspace.css';
+import { jobLane, jobAttentionLabel, type JobLane } from './jobsBoard';
+import { readImportCoordinate } from './jobsImportCoordinates';
 import { StatusPill, type StatusPillTone } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import LoadingState from '../components/ui/LoadingState';
@@ -49,8 +54,11 @@ import {
   useUpdateJobMutation,
 } from '../services/jobsApi';
 import type { JobRecord } from '../services/api.types';
+import { getErrorMessage, isRecord } from '../services/api.types';
 import {
+  MAX_JOBS_PER_IMPORT,
   evaluateVehicleLoadFit,
+  unwrapApiData,
   type PalletLoadUnit,
 } from '@shared/contracts';
 import { usePlannerQuery } from '../services/plannerApi';
@@ -71,6 +79,17 @@ type PriorityFilter = 'all' | 'low' | 'normal' | 'high' | 'urgent';
 type AssignmentFilter = 'all' | 'assigned' | 'unassigned';
 type ServiceTypeFilter = 'all' | 'delivery' | 'special';
 type TimeWindowFilter = 'all' | 'set' | 'missing';
+type OperationalJobLane = Exclude<JobLane, 'closed'>;
+
+const BOARD_LANES: ReadonlyArray<{
+  id: OperationalJobLane;
+  title: string;
+  description: string;
+}> = [
+  { id: 'needs', title: 'Needs details', description: 'Jobs with missing information or readiness checks.' },
+  { id: 'ready', title: 'Ready to plan', description: 'Ready for route planning review.' },
+  { id: 'assigned', title: 'Assigned', description: 'Jobs assigned to routes or in progress.' },
+];
 
 type SavedViewRecord = {
   id: string;
@@ -90,6 +109,8 @@ type ImportCandidate = {
   customerName: string;
   deliveryAddress: string;
   pickupAddress?: string;
+  deliveryLocation?: { lat: number; lng: number };
+  pickupLocation?: { lat: number; lng: number };
   priority: 'low' | 'normal' | 'high' | 'urgent';
   status: string;
   timeWindowStart?: string;
@@ -468,11 +489,13 @@ const extractRoutingRequirements = (
   };
 };
 
-const normalizeImportCandidate = (record: Record<string, unknown>): ImportCandidate => ({
+const normalizeImportCandidate = (record: Record<string, unknown>, index: number): ImportCandidate => ({
   customerId: String(record.customerId || record.customer_id || '').trim() || undefined,
   customerName: String(record.customerName || record.customer_name || record.customer || '').trim() || 'Imported customer',
   deliveryAddress: String(record.deliveryAddress || record.delivery_address || record.address || '').trim(),
   pickupAddress: String(record.pickupAddress || record.pickup_address || '').trim() || undefined,
+  deliveryLocation: readImportCoordinate(record, 'delivery', index + 1),
+  pickupLocation: readImportCoordinate(record, 'pickup', index + 1),
   priority: normalizeImportPriority(String(record.priority || record.jobPriority || 'normal')),
   status: String(record.status || 'pending').trim() || 'pending',
   timeWindowStart: String(record.timeWindowStart || record.time_window_start || '').trim() || undefined,
@@ -547,7 +570,7 @@ const readLocation = (value: unknown): { lat: number; lng: number } | null => {
 };
 
 function JobMiniMap({ job }: { job: JobRecord }) {
-  const layer = trovanMapLayers.streets;
+  const layer = trovanMapLayers.clean;
   const pickup = readLocation(job.pickupLocation);
   const delivery = readLocation(job.deliveryLocation);
   const center = delivery || pickup || { lat: 39.7392, lng: -104.9903 };
@@ -565,11 +588,10 @@ function JobMiniMap({ job }: { job: JobRecord }) {
         position: 'relative',
         '& .leaflet-container': { height: '100%', width: '100%', bgcolor: 'background.default' },
         '& .leaflet-tile-pane': { filter: layer.tileFilter },
-        '& .leaflet-control-container': { display: 'none' },
       }}
     >
       <MapContainer
-        attributionControl={false}
+        attributionControl
         center={[center.lat, center.lng]}
         zoom={pickup && delivery ? 12 : 11}
         scrollWheelZoom={false}
@@ -607,8 +629,8 @@ const parseImportFile = async (file: File): Promise<ImportCandidate[]> => {
     const parsed = JSON.parse(contents);
     const records = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.jobs) ? parsed.jobs : [];
     return records
-      .map((record: unknown) =>
-        normalizeImportCandidate((record as Record<string, unknown>) || {}),
+      .map((record: unknown, index: number) =>
+        normalizeImportCandidate((record as Record<string, unknown>) || {}, index),
       )
       .filter((record: ImportCandidate) => Boolean(record.deliveryAddress));
   }
@@ -625,19 +647,22 @@ const parseImportFile = async (file: File): Promise<ImportCandidate[]> => {
   const headers = parseCsvLine(lines[0]);
   return lines
     .slice(1)
-    .map((line) => {
+    .map((line, index) => {
       const values = parseCsvLine(line);
       const record = headers.reduce<Record<string, string>>((accumulator, header, index) => {
         accumulator[header] = values[index] || '';
         return accumulator;
       }, {});
-      return normalizeImportCandidate(record);
+      return normalizeImportCandidate(record, index);
     })
     .filter((record) => Boolean(record.deliveryAddress));
 };
 
+const MAX_JOB_IMPORT_FILE_BYTES = 512 * 1024;
+
 export default function JobsPageEnhancedV2() {
   const theme = useTheme();
+  const compactBoard = useMediaQuery('(max-width:699px)', { noSsr: true });
   const navigate = useNavigate();
   const location = useLocation();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -672,9 +697,27 @@ export default function JobsPageEnhancedV2() {
   const [importFileName, setImportFileName] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const importInFlight = useRef(false);
+  const importFileReading = useRef(false);
+  const [importReview, setImportReview] = useState<string | null>(null);
+  const [importReviewNotice, setImportReviewNotice] = useState(false);
+  const importReviewButton = useRef<HTMLButtonElement>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
+  const [inspectedJobId, setInspectedJobId] = useState<string | null>(null);
+  const [activeMobileLane, setActiveMobileLane] = useState<OperationalJobLane>('needs');
+  const mobileLaneRefs = useRef<Record<OperationalJobLane, HTMLButtonElement | null>>({
+    needs: null,
+    ready: null,
+    assigned: null,
+  });
   const [formData, setFormData] = useState<JobFormData>(() => createDefaultFormData());
+  const [createError, setCreateError] = useState<string | null>(null);
+  const createInFlight = useRef(false);
+
+  useEffect(() => {
+    if (importDialogOpen && importReview) importReviewButton.current?.focus();
+  }, [importDialogOpen, importReview]);
 
   const updateUrl = (updates: Record<string, string | null | undefined>, options: { replace?: boolean } = {}) => {
     const nextParams = new URLSearchParams(location.search);
@@ -697,6 +740,24 @@ export default function JobsPageEnhancedV2() {
       assignment: updates.assignment ?? assignmentFilter,
       view: null,
     });
+  };
+
+  const selectMobileLane = (lane: OperationalJobLane) => {
+    setActiveMobileLane(lane);
+  };
+
+  const handleMobileLaneKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, lane: OperationalJobLane) => {
+    const index = BOARD_LANES.findIndex((item) => item.id === lane);
+    let nextIndex = index;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = (index + 1) % BOARD_LANES.length;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = (index - 1 + BOARD_LANES.length) % BOARD_LANES.length;
+    if (event.key === 'Home') nextIndex = 0;
+    if (event.key === 'End') nextIndex = BOARD_LANES.length - 1;
+    if (nextIndex === index) return;
+    event.preventDefault();
+    const nextLane = BOARD_LANES[nextIndex].id;
+    selectMobileLane(nextLane);
+    requestAnimationFrame(() => mobileLaneRefs.current[nextLane]?.focus());
   };
 
   useEffect(() => {
@@ -782,7 +843,8 @@ export default function JobsPageEnhancedV2() {
   const selectableJobIds = visibleJobs.map((job) => job.id).filter(Boolean) as string[];
   const allVisibleJobsSelected = selectableJobIds.length > 0 && selectedJobIds.length === selectableJobIds.length;
   const activeView = savedViews.find((view) => view.id === activeViewId) || null;
-  const focusedJob = selectedJobs[0] || visibleJobs[0] || null;
+  const focusedJob = jobs.find((job) => job.id === inspectedJobId) || selectedJobs[0] || visibleJobs[0] || null;
+  const filterCount = [statusFilter, priorityFilter, assignmentFilter, activeFilter, serviceTypeFilter, timeWindowFilter].filter((value) => value !== 'all').length;
   const routeGroups = plannerQuery.data?.groups ?? [];
   const routeStops = plannerQuery.data?.stops ?? [];
   const drivers = driversQuery.data ?? [];
@@ -830,7 +892,8 @@ export default function JobsPageEnhancedV2() {
 
   const refreshJobs = async () => {
     const jobsData = await jobsQuery.refetch();
-    setJobs(jobsData.data ?? []);
+    if (jobsData.isSuccess) setJobs(jobsData.data);
+    return jobsData;
   };
 
   const handleOptimizeSelected = () => {
@@ -864,6 +927,9 @@ export default function JobsPageEnhancedV2() {
   };
 
   const handleSubmit = async () => {
+    if (createInFlight.current) return;
+    createInFlight.current = true;
+    setCreateError(null);
     try {
       const customer = customers.find((item) => item.id === formData.customerId);
       await createJobMutation.mutateAsync({
@@ -885,16 +951,31 @@ export default function JobsPageEnhancedV2() {
       await refreshJobs();
       setBannerMessage('Job added with routing constraints and readiness context.');
     } catch (error) {
-      console.error('Failed to create job', error);
+      setCreateError(getErrorMessage(error, 'Could not create this job. Your entered details have been kept.'));
+    } finally {
+      createInFlight.current = false;
     }
   };
 
   const handleImportSelection = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    if (importInFlight.current || importFileReading.current || importReview) {
+      event.target.value = '';
+      return;
+    }
 
+    importFileReading.current = true;
+    setImportCandidates([]);
+    setImportError(null);
     try {
+      if (file.size > MAX_JOB_IMPORT_FILE_BYTES) {
+        throw new Error('Import files must be 512 KB or smaller. Split large imports into reviewed batches.');
+      }
       const parsed = await parseImportFile(file);
+      if (parsed.length > MAX_JOBS_PER_IMPORT) {
+        throw new Error(`Import at most ${MAX_JOBS_PER_IMPORT} jobs at a time. Split this file into smaller batches.`);
+      }
       setImportCandidates(parsed);
       setImportFileName(file.name);
       setImportError(parsed.length ? null : 'No valid jobs were found in the selected file.');
@@ -903,83 +984,139 @@ export default function JobsPageEnhancedV2() {
       console.error('Failed to parse import file', error);
       setImportCandidates([]);
       setImportFileName(file.name);
-      setImportError('Import supports JSON arrays or CSV files with customerName and deliveryAddress columns.');
+      setImportError(error instanceof Error && error.message.startsWith('Import ')
+        ? error.message
+        : 'Import supports JSON arrays or CSV files with customerName and deliveryAddress columns.');
       updateUrl({ import: 'true' });
     } finally {
+      importFileReading.current = false;
       event.target.value = '';
     }
   };
 
+  const closeImportDialog = () => {
+    if (importInFlight.current || importReview) return;
+    updateUrl({ import: null });
+  };
+
+  const handleReviewImport = () => {
+    setImportReview(null);
+    setImportReviewNotice(true);
+    setServiceTypeFilter('all');
+    setTimeWindowFilter('all');
+    updateUrl({
+      import: null, layout: 'list', view: null, q: null, filter: null,
+      status: null, priority: null, assignment: null,
+    }, { replace: true });
+    void refreshJobs();
+  };
+
   const handleImportJobs = async () => {
+    if (importInFlight.current || importFileReading.current || importReview) return;
     if (!importCandidates.length) {
       setImportError('Choose a file with at least one valid job row before importing.');
       return;
     }
 
+    importInFlight.current = true;
     setImporting(true);
     setImportError(null);
+    setBannerMessage(null);
 
+    const acknowledgedIds = new Set<string>();
+    let writePending = false;
+    let verifying = false;
     try {
-      await Promise.all(
-        importCandidates.map(async (candidate) => {
-          const matchedCustomer = customers.find((customer) => {
+      if (importCandidates.length > MAX_JOBS_PER_IMPORT) {
+        throw new Error(`Import at most ${MAX_JOBS_PER_IMPORT} jobs at a time.`);
+      }
+      for (const candidate of importCandidates) {
+        const matchedCustomer = customers.find((customer) => {
             if (candidate.customerId && customer.id === candidate.customerId) return true;
             return customer.name.toLowerCase() === candidate.customerName.toLowerCase();
-          });
-          const requiredDriverId = candidate.routingRequirements?.requiredDriverId?.trim();
-          const requiredDriverName = candidate.routingRequirements?.requiredDriverName?.trim();
-          const matchedDriver = drivers.find((driver) => {
+        });
+        const requiredDriverId = candidate.routingRequirements?.requiredDriverId?.trim();
+        const requiredDriverName = candidate.routingRequirements?.requiredDriverName?.trim();
+        const matchedDriver = drivers.find((driver) => {
             if (requiredDriverId && driver.id === requiredDriverId) return true;
             if (!requiredDriverName) return false;
             const requested = requiredDriverName.toLowerCase();
             return formatPersonName(driver).toLowerCase() === requested ||
               String(driver.email || '').toLowerCase() === requested;
-          });
-          if ((requiredDriverId || requiredDriverName) && !matchedDriver) {
-            throw new Error(
-              `Required driver "${requiredDriverName || requiredDriverId}" was not found in this workspace.`,
-            );
-          }
-          const routingRequirements = candidate.routingRequirements
-            ? {
-                ...candidate.routingRequirements,
-                requiredDriverId: matchedDriver?.id || requiredDriverId,
-                requiredDriverName: matchedDriver
-                  ? formatPersonName(matchedDriver)
-                  : requiredDriverName,
-              }
-            : candidate.routingRequirements;
+        });
+        if ((requiredDriverId || requiredDriverName) && !matchedDriver) {
+          throw new Error(
+            `Required driver "${requiredDriverName || requiredDriverId}" was not found in this workspace.`,
+          );
+        }
+        const routingRequirements = candidate.routingRequirements
+          ? {
+              ...candidate.routingRequirements,
+              requiredDriverId: matchedDriver?.id || requiredDriverId,
+              requiredDriverName: matchedDriver
+                ? formatPersonName(matchedDriver)
+                : requiredDriverName,
+            }
+          : candidate.routingRequirements;
 
-          await createJobMutation.mutateAsync({
-            customerId: matchedCustomer?.id,
-            customerName: matchedCustomer?.name || candidate.customerName,
-            customerPhone: matchedCustomer?.phone,
-            customerEmail: matchedCustomer?.email,
-            deliveryAddress: candidate.deliveryAddress,
-            pickupAddress: candidate.pickupAddress,
-            timeWindowStart: candidate.timeWindowStart,
-            timeWindowEnd: candidate.timeWindowEnd,
-            estimatedDuration: candidate.estimatedDuration,
-            routingRequirements,
-            priority: candidate.priority,
-            status: candidate.status || 'pending',
-          });
-        }),
-      );
+        writePending = true;
+        const response: unknown = await createJobMutation.mutateAsync({
+          customerId: matchedCustomer?.id,
+          customerName: matchedCustomer?.name || candidate.customerName,
+          customerPhone: matchedCustomer?.phone,
+          customerEmail: matchedCustomer?.email,
+          deliveryAddress: candidate.deliveryAddress,
+          pickupAddress: candidate.pickupAddress,
+          deliveryLocation: candidate.deliveryLocation,
+          pickupLocation: candidate.pickupLocation,
+          timeWindowStart: candidate.timeWindowStart,
+          timeWindowEnd: candidate.timeWindowEnd,
+          estimatedDuration: candidate.estimatedDuration,
+          routingRequirements,
+          priority: candidate.priority,
+          status: candidate.status || 'pending',
+        });
+        const data = unwrapApiData<unknown>(response);
+        const id = isRecord(data) && isRecord(data.job) ? data.job.id : undefined;
+        if ((isRecord(response) && response.error != null) ||
+          typeof id !== 'string' || !id.trim() || acknowledgedIds.has(id)) {
+          throw new Error('The server did not return a distinct job receipt.');
+        }
+        acknowledgedIds.add(id);
+        writePending = false;
+      }
 
-      await refreshJobs();
+      verifying = true;
+      const readback = await refreshJobs();
+      const readbackIds = new Set(readback.data?.map(job => job.id));
+      if (!readback.isSuccess || [...acknowledgedIds].some(id => !readbackIds.has(id))) {
+        throw new Error('The Jobs queue did not confirm the new receipts.');
+      }
       setImportCandidates([]);
       setImportFileName('');
+      setImportReviewNotice(false);
       updateUrl({ import: null });
-      setBannerMessage(`Imported ${importCandidates.length} jobs into the operator queue.`);
+      setBannerMessage(`Imported ${acknowledgedIds.size} ${acknowledgedIds.size === 1 ? 'job' : 'jobs'} into the operator queue.`);
     } catch (error) {
-      console.error('Failed to import jobs', error);
-      setImportError(
-        error instanceof Error
-          ? error.message
-          : 'One or more jobs could not be imported. Check the file format and try again.',
-      );
+      const acknowledged = acknowledgedIds.size;
+      const explicitlyRejected = error instanceof ApiError && [400, 401, 403, 422, 429].includes(error.status);
+      const unknownWrite = writePending && !explicitlyRejected;
+      if (verifying || unknownWrite || acknowledged > 0) {
+        setImportCandidates([]);
+        setImportFileName('');
+        const summary = verifying
+          ? `The server acknowledged ${acknowledged} of ${importCandidates.length} rows, but a fresh Jobs read could not confirm the full batch.`
+          : unknownWrite
+          ? `The server may have saved row ${acknowledged + 1}, but its result is unknown. ${acknowledged > 0
+            ? `Earlier rows acknowledged: ${acknowledged}. `
+            : ''}No later rows were sent.`
+          : `The server acknowledged ${acknowledged} of ${importCandidates.length} rows before the import stopped.`;
+        setImportReview(summary);
+      } else {
+        setImportError(getErrorMessage(error, 'One or more jobs could not be imported. Check the file and try again.'));
+      }
     } finally {
+      importInFlight.current = false;
       setImporting(false);
     }
   };
@@ -1038,9 +1175,21 @@ export default function JobsPageEnhancedV2() {
     return <LoadingState label="Loading jobs queue..." minHeight="50vh" />;
   }
 
+  if (isAccessDeniedError(jobsQuery.error) || (jobsQuery.isError && !jobsQuery.data)) {
+    return <Box sx={{ py: 2 }}>
+      <Typography component="h1" variant="h4" sx={{ mb: 2 }}>Jobs unavailable</Typography>
+      <Alert severity="error">We could not load your jobs. Try again to recover the queue.</Alert>
+      <Button sx={{ mt: 2 }} variant="outlined" disabled={jobsQuery.isFetching}
+        onClick={() => void jobsQuery.refetch()}>Retry jobs</Button>
+    </Box>;
+  }
+
   return (
     <Box
       data-testid="jobs-page"
+      className="jobs-workspace"
+      data-layout={searchParams.get('layout') === 'list' ? 'list' : 'board'}
+      data-color-mode={theme.palette.mode}
       sx={{
         display: 'grid',
         gap: 1.25,
@@ -1049,6 +1198,14 @@ export default function JobsPageEnhancedV2() {
       }}
     >
       <input ref={fileInputRef} type="file" accept=".json,.csv" hidden onChange={handleImportSelection} />
+      {jobsQuery.isError ? <Alert severity="warning" action={
+        <Button color="inherit" disabled={jobsQuery.isFetching} onClick={() => void jobsQuery.refetch()}>Retry jobs</Button>
+      }>Jobs could not be refreshed. Showing the last successfully loaded queue.</Alert> : null}
+      {importReviewNotice && !importDialogOpen ? (
+        <Alert severity="warning" onClose={() => setImportReviewNotice(false)}>
+          Compare the original file with Jobs. Upload only rows you confirm are missing.
+        </Alert>
+      ) : null}
 
       {bannerMessage ? (
         <Alert severity="success" onClose={() => setBannerMessage(null)}>
@@ -1057,189 +1214,134 @@ export default function JobsPageEnhancedV2() {
       ) : null}
 
       <SurfacePanel data-testid="jobs-command-panel" variant="command" padding={0} sx={{ overflow: 'hidden' }}>
+        {searchParams.get('layout') !== 'list' && <div className="jobs-board-heading"><h1>Jobs</h1><p>Manage incoming jobs from customers through to dispatch.</p></div>}
         <Stack
           direction={{ xs: 'column', xl: 'row' }}
           spacing={1}
           justifyContent="space-between"
           alignItems={{ xl: 'center' }}
-          sx={{ px: 1.2, py: 1.1, borderBottom: '1px solid', borderColor: 'divider' }}
+          sx={{ px: 1.5, py: 1.5 }}
         >
-          <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
-            <Button size="small" variant="contained" startIcon={<Add />} onClick={() => updateUrl({ create: 'true' })}>
-              New Job
-            </Button>
-            <Button
-              size="small"
-              variant="outlined"
-              startIcon={<FileUploadOutlined />}
-              onClick={() => updateUrl({ import: 'true' })}
-            >
-              Import CSV
-            </Button>
-            <Button
-              size="small"
-              variant="outlined"
-              startIcon={<Groups2Outlined />}
-              disabled={!selectedJobIds.length}
-              onClick={handleOptimizeSelected}
-            >
-              Batch Assign
-            </Button>
-            <Button
-              size="small"
-              variant="outlined"
-              startIcon={<ArchiveOutlined />}
-              disabled={!selectedJobIds.length}
-              onClick={() => void handleArchive()}
-            >
-              Archive
-            </Button>
-            <Button
-              size="small"
-              variant="outlined"
-              color="error"
-              startIcon={<BlockOutlined />}
-              disabled={!selectedJobIds.length}
-              onClick={() => void handleCancelSelected()}
-            >
-              Cancel
-            </Button>
-          </Stack>
-          <Stack direction="row" spacing={1} flexWrap="wrap" justifyContent={{ xl: 'flex-end' }} useFlexGap>
+          <Stack direction="row" spacing={1} flexWrap="wrap" sx={{ width: '100%' }} useFlexGap>
             <TextField
               size="small"
               value={searchTerm}
               onChange={(event) => updateQueueParams({ q: event.target.value })}
               placeholder="Search jobs, customers, addresses..."
-              sx={{ minWidth: { xs: '100%', sm: 240, xl: 300 } }}
+              inputProps={{ 'aria-label': 'Search jobs' }}
+              sx={{ flex: 1, minWidth: { xs: '100%', sm: 220, xl: 280 } }}
             />
-            <Button variant="outlined" endIcon={<KeyboardArrowDown />} onClick={() => updateUrl({ views: 'true' })}>
+            <Button variant="outlined" onClick={() => setMoreFiltersOpen(true)} aria-haspopup="dialog">
+              Filters{filterCount ? ` (${filterCount})` : ''}
+            </Button>
+            <div className="jobs-layout-toggle" role="group" aria-label="Jobs layout">
+              <Button aria-pressed={searchParams.get('layout') === 'list'} onClick={() => updateUrl({ layout: 'list' })}>List</Button>
+              <Button aria-pressed={searchParams.get('layout') !== 'list'} onClick={() => updateUrl({ layout: null })}>Board</Button>
+            </div>
+            <Button size="small" variant="contained" startIcon={<Add />} onClick={() => updateUrl({ create: 'true' })}>New Job</Button>
+          </Stack>
+        </Stack>
+          <Stack className="jobs-secondary-tools" direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ px: 1.5, pb: 1.5 }}>
+            <Button size="small" variant="text" startIcon={<FileUploadOutlined />} onClick={() => updateUrl({ import: 'true' })}>Import CSV</Button>
+            <Button variant="text" endIcon={<KeyboardArrowDown />} onClick={() => updateUrl({ views: 'true' })}>
               Saved Views
             </Button>
             <StatusPill label={`${queueCounts.all} active`} />
             {activeView ? <StatusPill label={activeView.name} tone="accent" /> : null}
           </Stack>
-        </Stack>
-
-        <Stack
-          direction={{ xs: 'column', md: 'row' }}
-          spacing={1}
-          flexWrap="wrap"
-          sx={{ px: 1.2, py: 1.1 }}
-          useFlexGap
-        >
-          <TextField
-            select
-            size="small"
-            label="Status"
-            value={statusFilter}
-            onChange={(event) => updateQueueParams({ status: event.target.value as StatusFilter })}
-            sx={{ width: { xs: '100%', md: 150 } }}
-          >
-            <MenuItem value="all">Status ({queueCounts.all})</MenuItem>
-            <MenuItem value="pending">Pending</MenuItem>
-            <MenuItem value="assigned">Assigned</MenuItem>
-            <MenuItem value="in_progress">In progress</MenuItem>
-            <MenuItem value="completed">Completed</MenuItem>
-          </TextField>
-          <TextField
-            select
-            size="small"
-            label="Priority"
-            value={priorityFilter}
-            onChange={(event) => updateQueueParams({ priority: event.target.value as PriorityFilter })}
-            sx={{ width: { xs: '100%', md: 150 } }}
-          >
-            <MenuItem value="all">Priority (All)</MenuItem>
-            <MenuItem value="low">Low</MenuItem>
-            <MenuItem value="normal">Normal</MenuItem>
-            <MenuItem value="high">High</MenuItem>
-            <MenuItem value="urgent">Urgent</MenuItem>
-          </TextField>
-          <TextField
-            select
-            size="small"
-            label="Date"
-            value={activeFilter === 'today' ? 'today' : 'all'}
-            onChange={(event) => updateQueueParams({ filter: event.target.value === 'today' ? 'today' : 'all' })}
-            sx={{ width: { xs: '100%', md: 180 } }}
-          >
-            <MenuItem value="all">All dates</MenuItem>
-            <MenuItem value="today">Today</MenuItem>
-          </TextField>
-          <TextField
-            select
-            size="small"
-            label="Service Type"
-            value={serviceTypeFilter}
-            onChange={(event) => setServiceTypeFilter(event.target.value as ServiceTypeFilter)}
-            sx={{ width: { xs: '100%', md: 170 } }}
-          >
-            <MenuItem value="all">Service Type (All)</MenuItem>
-            <MenuItem value="delivery">Delivery</MenuItem>
-            <MenuItem value="special">Special handling</MenuItem>
-          </TextField>
-          <TextField
-            select
-            size="small"
-            label="Time Window"
-            value={timeWindowFilter}
-            onChange={(event) => setTimeWindowFilter(event.target.value as TimeWindowFilter)}
-            sx={{ width: { xs: '100%', md: 170 } }}
-          >
-            <MenuItem value="all">Time Window (All)</MenuItem>
-            <MenuItem value="set">Window set</MenuItem>
-            <MenuItem value="missing">Missing window</MenuItem>
-          </TextField>
-          <TextField
-            select
-            size="small"
-            label="Assignment"
-            value={assignmentFilter}
-            onChange={(event) => updateQueueParams({ assignment: event.target.value as AssignmentFilter })}
-            sx={{ width: { xs: '100%', md: 160 } }}
-          >
-            <MenuItem value="all">All jobs</MenuItem>
-            <MenuItem value="assigned">Assigned</MenuItem>
-            <MenuItem value="unassigned">Unassigned</MenuItem>
-          </TextField>
-          <Button variant="outlined" endIcon={<KeyboardArrowDown />} onClick={() => setMoreFiltersOpen(true)}>
-            More Filters
-          </Button>
-          <Button
-            variant="text"
-            onClick={() => {
+        {filterCount > 0 || searchTerm ? (
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ px: 1.5, pb: 1 }}>
+            <Typography variant="body2" color="text.secondary">{visibleJobs.length} matching jobs{filterCount ? ` · ${filterCount} filters applied` : ''}</Typography>
+            <Button size="small" onClick={() => {
               setServiceTypeFilter('all');
               setTimeWindowFilter('all');
               updateUrl({ filter: 'all', q: null, status: null, priority: null, assignment: null, view: null });
-            }}
-          >
-            Clear
-          </Button>
-        </Stack>
+            }}>Clear filters</Button>
+          </Stack>
+        ) : null}
+
       </SurfacePanel>
 
       <Box
         data-testid="jobs-workspace-grid"
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: '1fr', lg: 'minmax(0, 1fr) minmax(300px, 340px)', xl: 'minmax(0, 1fr) 360px' },
+          gridTemplateColumns: '1fr',
           gap: 1.25,
           minWidth: 0,
           alignItems: 'start',
         }}
       >
-        <SurfacePanel data-testid="jobs-table-panel" variant="command" sx={{ p: 0, minWidth: 0, overflow: 'hidden' }}>
+        {searchParams.get('layout') !== 'list' ? <>
+          <div className="jobs-status-board" data-testid="jobs-status-board">
+            {compactBoard ? (
+              <div className="jobs-mobile-lane-selector" role="tablist" aria-label="Job status lanes">
+                {BOARD_LANES.map((lane) => {
+                  const count = visibleJobs.filter((job) => jobLane(job, Boolean(getJobRoute(job, routeGroups, routeStops))) === lane.id).length;
+                  const selected = activeMobileLane === lane.id;
+                  return <Button
+                    key={lane.id}
+                    ref={(element) => { mobileLaneRefs.current[lane.id] = element; }}
+                    id={`jobs-lane-tab-${lane.id}`}
+                    role="tab"
+                    aria-selected={selected}
+                    aria-controls={`jobs-lane-panel-${lane.id}`}
+                    tabIndex={selected ? 0 : -1}
+                    onClick={() => selectMobileLane(lane.id)}
+                    onKeyDown={(event) => handleMobileLaneKeyDown(event, lane.id)}
+                  >
+                    {lane.title}<span aria-hidden="true"> · {count}</span><span className="jobs-sr-only">, {count} jobs</span>
+                  </Button>;
+                })}
+              </div>
+            ) : null}
+            {BOARD_LANES.map((lane) => {
+              const laneJobs = visibleJobs.filter((job) => jobLane(job, Boolean(getJobRoute(job, routeGroups, routeStops))) === lane.id);
+              return <section
+                className={`jobs-lane jobs-lane-${lane.id}`}
+                key={lane.id}
+                id={`jobs-lane-panel-${lane.id}`}
+                role={compactBoard ? 'tabpanel' : undefined}
+                aria-labelledby={compactBoard ? `jobs-lane-tab-${lane.id}` : undefined}
+                aria-label={compactBoard ? undefined : `${lane.title}: ${laneJobs.length} jobs`}
+                hidden={compactBoard && activeMobileLane !== lane.id}
+              >
+                <header><h2><span className="jobs-lane-dot" />{lane.title}<span className="jobs-lane-count">{laneJobs.length}</span></h2><p>{lane.description}</p></header>
+                <div className="jobs-lane-cards">
+                  {laneJobs.map((job) => {
+                    const route = getJobRoute(job, routeGroups, routeStops);
+                    const driver = getJobDriver(route, drivers);
+                    const driverName = driver ? formatPersonName(driver) : 'Driver not assigned';
+                    return <article key={job.id} className="jobs-board-card" data-selected={selectedJobIds.includes(job.id)}>
+                      <button className="jobs-card-open" aria-label={`View job ${job.id}`} onClick={() => setInspectedJobId(job.id)}>
+                        <h3>{job.customerName || 'Customer not specified'}</h3>
+                        <p className="jobs-card-address">{job.deliveryAddress || 'Delivery address pending'}</p>
+                        {lane.id !== 'assigned' && <span className={`jobs-card-status ${lane.id}`}>{lane.id === 'ready' ? '✓ Ready for planning' : jobAttentionLabel(job)}</span>}
+                        {lane.id !== 'needs' && <p className="jobs-card-window">{formatJobWindow(job)}</p>}
+                        {lane.id === 'assigned' && <span className="jobs-card-driver"><span className="jobs-driver-avatar">{driver ? driverName.split(' ').map((part) => part[0]).slice(0, 2).join('') : '—'}</span>{driverName}</span>}
+                      </button>
+                      <Checkbox size="small" className="jobs-card-select" inputProps={{ 'aria-label': `Select job ${job.id}` }} checked={selectedJobIds.includes(job.id)} onChange={() => setSelectedJobIds((ids) => ids.includes(job.id) ? ids.filter((id) => id !== job.id) : [...ids, job.id])} />
+                    </article>;
+                  })}
+                  {!laneJobs.length && <p className="jobs-lane-empty">No jobs in this lane{searchTerm || filterCount ? ' match your filters' : ''}.</p>}
+                </div>
+                {lane.id === 'needs' && <Button className="jobs-lane-add" startIcon={<Add />} onClick={() => updateUrl({ create: 'true' })}>Add job</Button>}
+              </section>;
+            })}
+          </div>
+          {visibleJobs.some((job) => jobLane(job) === 'closed') && <Button onClick={() => updateUrl({ layout: 'list' })}>{visibleJobs.filter((job) => jobLane(job) === 'closed').length} completed, cancelled or failed jobs · View in list</Button>}
+        </> : <SurfacePanel data-testid="jobs-table-panel" variant="command" sx={{ p: 0, minWidth: 0, overflow: 'hidden' }}>
           <Stack
-            direction={{ xs: 'column', md: 'row' }}
+            direction={{ xs: 'column', sm: 'row' }}
             spacing={1}
             justifyContent="space-between"
-            alignItems={{ md: 'center' }}
+            alignItems={{ sm: 'center' }}
             sx={{ px: 1.2, py: 0.85, borderBottom: '1px solid', borderColor: 'divider' }}
           >
             <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
               <Checkbox
                 size="small"
+                inputProps={{ 'aria-label': 'Select all visible jobs' }}
                 checked={allVisibleJobsSelected}
                 indeterminate={selectedJobIds.length > 0 && selectedJobIds.length < selectableJobIds.length}
                 onChange={() => {
@@ -1250,27 +1352,13 @@ export default function JobsPageEnhancedV2() {
                   }
                 }}
               />
-              <Button
-                size="small"
-                variant="outlined"
-                endIcon={<KeyboardArrowDown />}
-                onClick={() => {
-                  if (allVisibleJobsSelected) {
-                    setSelectedJobIds([]);
-                  } else {
-                    setSelectedJobIds(selectableJobIds);
-                  }
-                }}
-              >
-                {selectedJobIds.length || 0} selected
-              </Button>
               <Typography variant="body2" color="text.secondary">
-                Showing 1 - {visibleJobs.length} of {queueCounts.all} jobs
+                Showing {visibleJobs.length ? 1 : 0} - {visibleJobs.length} of {queueCounts.all} jobs
               </Typography>
             </Stack>
             <Stack direction="row" spacing={1} alignItems="center">
               <Typography variant="body2" color="text.secondary">
-                Sort by: <Box component="span" sx={{ fontWeight: 800, color: 'text.primary' }}>Promised Window</Box>
+                Promised window order
               </Typography>
               <IconButton
                 size="small"
@@ -1282,7 +1370,7 @@ export default function JobsPageEnhancedV2() {
             </Stack>
           </Stack>
 
-          <TableContainer sx={{ maxHeight: { xs: 'none', lg: 'calc(100vh - 320px)' }, overflowX: 'hidden' }}>
+          <TableContainer sx={{ overflowX: 'auto' }}>
           <Table stickyHeader size="small" sx={{ width: '100%', tableLayout: 'fixed' }}>
             <TableHead
               sx={(theme) => ({
@@ -1341,12 +1429,13 @@ export default function JobsPageEnhancedV2() {
                   hover
                   selected={job.id ? selectedJobIds.includes(job.id) : false}
                   tabIndex={0}
-                  aria-label={`Select job ${job.id || 'job'}`}
-                  onClick={() => job.id && setSelectedJobIds([job.id])}
+                  aria-label={`View job ${job.id || 'job'}`}
+                  onClick={() => job.id && setInspectedJobId(job.id)}
                   onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) return;
                     if ((event.key === 'Enter' || event.key === ' ') && job.id) {
                       event.preventDefault();
-                      setSelectedJobIds([job.id]);
+                      setInspectedJobId(job.id);
                     }
                   }}
                   sx={{
@@ -1364,6 +1453,7 @@ export default function JobsPageEnhancedV2() {
                   <TableCell padding="checkbox">
                     <Checkbox
                       size="small"
+                      inputProps={{ 'aria-label': `Select job ${job.id}` }}
                       checked={job.id ? selectedJobIds.includes(job.id) : false}
                       onClick={(event) => event.stopPropagation()}
                       onChange={(event) => {
@@ -1377,25 +1467,23 @@ export default function JobsPageEnhancedV2() {
                       }}
                     />
                   </TableCell>
-                  <TableCell sx={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontWeight: 800 }}>
+                  <TableCell sx={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontWeight: 600 }}>
                     {job.id?.slice(0, 8) || '—'}
                   </TableCell>
                   <TableCell sx={{ overflow: 'hidden' }}>
                     <Typography
                       variant="body2"
-                      sx={{ fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                      sx={{ fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
                     >
                       {job.customerName || 'Unassigned customer'}
                     </Typography>
-                    {(job.customerPhone || job.customerEmail) ? (
                       <Typography
                         variant="caption"
                         color="text.secondary"
                         sx={{ whiteSpace: 'nowrap', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis' }}
                       >
-                        {job.customerPhone || job.customerEmail}
+                        {job.id}
                       </Typography>
-                    ) : null}
                   </TableCell>
                   <TableCell sx={{ overflow: 'hidden' }}>
                     <Typography variant="body2" sx={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -1439,8 +1527,7 @@ export default function JobsPageEnhancedV2() {
                       onClick={(event) => {
                         event.stopPropagation();
                         if (!job.id) return;
-                        setSelectedJobIds([job.id]);
-                        setBannerMessage(`${job.id} selected. Review assignment, route staging, or bulk actions from this queue.`);
+                        setInspectedJobId(job.id);
                       }}
                     >
                       <MoreHoriz fontSize="small" />
@@ -1452,16 +1539,19 @@ export default function JobsPageEnhancedV2() {
             </TableBody>
           </Table>
         </TableContainer>
-        </SurfacePanel>
+      </SurfacePanel>}
 
+        <Dialog className="jobs-dialog" open={inspectedJobId !== null} onClose={() => setInspectedJobId(null)} fullWidth maxWidth="md" scroll="paper">
+          <DialogTitle>Job details</DialogTitle>
+          <DialogContent>
         <SurfacePanel data-testid="jobs-inspector" variant="command" sx={{ p: 0, minWidth: 0, overflow: 'hidden' }}>
           {focusedJob ? (
             <Stack spacing={1.25}>
               <Stack direction="row" justifyContent="space-between" alignItems="flex-start" sx={{ px: 1.2, pt: 1.2 }}>
                 <Box sx={{ minWidth: 0 }}>
                   <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
-                    <Typography variant="h5" sx={{ fontWeight: 800, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {focusedJob.id?.slice(0, 8) || 'Job'}
+                    <Typography variant="h5" sx={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {focusedJob.id || 'Job'}
                     </Typography>
                     <StatusPill label={String(focusedJob.status || 'pending').replace(/_/g, ' ')} tone={jobStatusTone(focusedJob.status)} />
                     <StatusPill label={readinessLabel(focusedJob)} tone={readinessTone(focusedJob)} />
@@ -1475,6 +1565,10 @@ export default function JobsPageEnhancedV2() {
 
               <Box sx={{ px: 1.2 }}>
                 <JobMiniMap job={focusedJob} />
+              </Box>
+              <Box sx={{ px: 1.2, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2 }}>
+                <Box><Typography variant="caption" color="text.secondary">Route</Typography><Typography variant="body2">{focusedRoute?.label || focusedRoute?.id || focusedJob.assignedRouteId || 'Unassigned'}</Typography></Box>
+                <Box><Typography variant="caption" color="text.secondary">ETA</Typography><Typography variant="body2">{formatJobEta(focusedRoute, focusedJob, routeStops)}</Typography></Box>
               </Box>
 
               <Stack spacing={1.1} sx={{ px: 1.2, pb: 1.2 }}>
@@ -1490,7 +1584,7 @@ export default function JobsPageEnhancedV2() {
                       View customer
                     </Button>
                   </Stack>
-                  <Typography variant="body2" sx={{ fontWeight: 800 }}>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>
                     {focusedCustomer?.name || focusedJob.customerName || 'Unassigned customer'}
                   </Typography>
                   <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
@@ -1505,7 +1599,7 @@ export default function JobsPageEnhancedV2() {
 
                 <Box>
                   <Typography variant="subtitle2">Address</Typography>
-                  <Typography variant="body2" sx={{ mt: 0.25, fontWeight: 700 }}>
+                  <Typography variant="body2" sx={{ mt: 0.25, fontWeight: 500 }}>
                     {focusedJob.deliveryAddress || 'Delivery address pending'}
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
@@ -1568,7 +1662,7 @@ export default function JobsPageEnhancedV2() {
                         }}
                       >
                         <Box>
-                          <Typography variant="body2" sx={{ fontWeight: 800 }}>{formatVehicleName(vehicle)}</Typography>
+                          <Typography variant="body2" sx={{ fontWeight: 600 }}>{formatVehicleName(vehicle)}</Typography>
                           <Typography variant="caption" color="text.secondary">
                             {driver ? formatPersonName(driver) : 'Driver not assigned'}
                           </Typography>
@@ -1633,6 +1727,9 @@ export default function JobsPageEnhancedV2() {
             </Stack>
           )}
         </SurfacePanel>
+          </DialogContent>
+          <DialogActions><Button onClick={() => setInspectedJobId(null)}>Close details</Button></DialogActions>
+        </Dialog>
       </Box>
 
       {selectedJobIds.length > 0 ? (
@@ -1650,7 +1747,7 @@ export default function JobsPageEnhancedV2() {
         >
           <Stack direction={{ xs: 'column', lg: 'row' }} justifyContent="space-between" spacing={1} alignItems={{ lg: 'center' }}>
             <Box>
-              <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
+              <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
                 {selectedJobIds.length} jobs selected
               </Typography>
               <Button size="small" variant="text" onClick={() => setSelectedJobIds([])}>
@@ -1675,10 +1772,12 @@ export default function JobsPageEnhancedV2() {
         </SurfacePanel>
       ) : null}
 
-      <Dialog open={dialogOpen} onClose={() => updateUrl({ create: null })} fullWidth maxWidth="md">
+      <Dialog className="jobs-dialog" open={dialogOpen} onClose={() => { if (!createInFlight.current) updateUrl({ create: null }); }} fullWidth maxWidth="md">
         <DialogTitle>Create Job</DialogTitle>
         <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }}>
+          {createError ? <Alert severity="error">{createError} Your entered details have been kept.</Alert> : null}
           <TextField
+            SelectProps={{ MenuProps: { className: "jobs-menu" } }}
             select
             label="Customer"
             value={formData.customerId}
@@ -1806,6 +1905,7 @@ export default function JobsPageEnhancedV2() {
             <TextField label="Required equipment" value={formData.requiredEquipment} placeholder="liftgate, reefer" onChange={(event) => setFormData((current) => ({ ...current, requiredEquipment: event.target.value }))} fullWidth />
             <TextField label="Required vehicle features" value={formData.requiredVehicleFeatures} placeholder="side door, dock height" onChange={(event) => setFormData((current) => ({ ...current, requiredVehicleFeatures: event.target.value }))} fullWidth />
             <TextField
+              SelectProps={{ MenuProps: { className: "jobs-menu" } }}
               select
               label="Required driver"
               value={formData.requiredDriverId}
@@ -1829,22 +1929,22 @@ export default function JobsPageEnhancedV2() {
           </Stack>
           <Grid container spacing={1.5}>
             <Grid item xs={12} md={6}>
-              <TextField select label="Only these vehicles" value={formData.allowedVehicleIds} onChange={(event) => setFormData((current) => ({ ...current, allowedVehicleIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))} SelectProps={{ multiple: true }} fullWidth>
+              <TextField select label="Only these vehicles" value={formData.allowedVehicleIds} onChange={(event) => setFormData((current) => ({ ...current, allowedVehicleIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))} SelectProps={{ multiple: true, MenuProps: { className: "jobs-menu" } }} fullWidth>
                 {vehicles.map((vehicle) => <MenuItem key={vehicle.id} value={vehicle.id}>{formatVehicleName(vehicle)}</MenuItem>)}
               </TextField>
             </Grid>
             <Grid item xs={12} md={6}>
-              <TextField select label="Never use these vehicles" value={formData.prohibitedVehicleIds} onChange={(event) => setFormData((current) => ({ ...current, prohibitedVehicleIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))} SelectProps={{ multiple: true }} fullWidth>
+              <TextField select label="Never use these vehicles" value={formData.prohibitedVehicleIds} onChange={(event) => setFormData((current) => ({ ...current, prohibitedVehicleIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))} SelectProps={{ multiple: true, MenuProps: { className: "jobs-menu" } }} fullWidth>
                 {vehicles.map((vehicle) => <MenuItem key={vehicle.id} value={vehicle.id}>{formatVehicleName(vehicle)}</MenuItem>)}
               </TextField>
             </Grid>
             <Grid item xs={12} md={6}>
-              <TextField select label="Only these drivers" value={formData.allowedDriverIds} onChange={(event) => setFormData((current) => ({ ...current, allowedDriverIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))} SelectProps={{ multiple: true }} fullWidth>
+              <TextField select label="Only these drivers" value={formData.allowedDriverIds} onChange={(event) => setFormData((current) => ({ ...current, allowedDriverIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))} SelectProps={{ multiple: true, MenuProps: { className: "jobs-menu" } }} fullWidth>
                 {drivers.map((driver) => <MenuItem key={driver.id} value={driver.id}>{formatPersonName(driver)}</MenuItem>)}
               </TextField>
             </Grid>
             <Grid item xs={12} md={6}>
-              <TextField select label="Never assign these drivers" value={formData.prohibitedDriverIds} onChange={(event) => setFormData((current) => ({ ...current, prohibitedDriverIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))} SelectProps={{ multiple: true }} fullWidth>
+              <TextField select label="Never assign these drivers" value={formData.prohibitedDriverIds} onChange={(event) => setFormData((current) => ({ ...current, prohibitedDriverIds: typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value }))} SelectProps={{ multiple: true, MenuProps: { className: "jobs-menu" } }} fullWidth>
                 {drivers.map((driver) => <MenuItem key={driver.id} value={driver.id}>{formatPersonName(driver)}</MenuItem>)}
               </TextField>
             </Grid>
@@ -1855,7 +1955,7 @@ export default function JobsPageEnhancedV2() {
           <Stack direction={{ xs: 'column', md: 'row' }} spacing={1.5}>
             <TextField label="Gate / driveway access code" type="password" value={formData.accessCode} onChange={(event) => setFormData((current) => ({ ...current, accessCode: event.target.value }))} helperText="Visible only inside the authenticated route workflow." fullWidth />
             <TextField label="Gate instructions" value={formData.gateInstructions} placeholder="Keypad on the left after the cattle guard" onChange={(event) => setFormData((current) => ({ ...current, gateInstructions: event.target.value }))} fullWidth />
-            <TextField select label="Stop position" value={formData.stopPosition} onChange={(event) => setFormData((current) => ({ ...current, stopPosition: event.target.value as JobFormData['stopPosition'] }))} fullWidth>
+            <TextField SelectProps={{ MenuProps: { className: "jobs-menu" } }} select label="Stop position" value={formData.stopPosition} onChange={(event) => setFormData((current) => ({ ...current, stopPosition: event.target.value as JobFormData['stopPosition'] }))} fullWidth>
               <MenuItem value="any">Optimizer decides</MenuItem>
               <MenuItem value="first">Must be first</MenuItem>
               <MenuItem value="last">Must be last</MenuItem>
@@ -1884,40 +1984,56 @@ export default function JobsPageEnhancedV2() {
             <TextField label="Hazmat class" value={formData.hazmatClass} onChange={(event) => setFormData((current) => ({ ...current, hazmatClass: event.target.value }))} fullWidth />
             <TextField label="Handling" value={formData.handlingRequirement} placeholder="non-stackable, fragile" onChange={(event) => setFormData((current) => ({ ...current, handlingRequirement: event.target.value }))} fullWidth />
           </Stack>
-          <TextField select label="Priority" value={formData.priority} onChange={(event) => setFormData((current) => ({ ...current, priority: event.target.value }))}>
+          <TextField SelectProps={{ MenuProps: { className: "jobs-menu" } }} select label="Priority" value={formData.priority} onChange={(event) => setFormData((current) => ({ ...current, priority: event.target.value }))}>
             <MenuItem value="normal">Normal</MenuItem>
             <MenuItem value="high">High</MenuItem>
             <MenuItem value="urgent">Urgent</MenuItem>
           </TextField>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => updateUrl({ create: null })}>Cancel</Button>
-          <Button variant="contained" onClick={() => void handleSubmit()}>Create Job</Button>
+          <Button disabled={createJobMutation.isPending} onClick={() => updateUrl({ create: null })}>Cancel</Button>
+          <Button variant="contained" disabled={createJobMutation.isPending} onClick={() => void handleSubmit()}>
+            {createJobMutation.isPending ? 'Creating job…' : 'Create Job'}
+          </Button>
         </DialogActions>
       </Dialog>
 
-      <Dialog open={importDialogOpen} onClose={() => updateUrl({ import: null })} fullWidth maxWidth="md">
+      <Dialog className="jobs-dialog" open={importDialogOpen} onClose={closeImportDialog} fullWidth maxWidth={importReview ? 'sm' : 'md'}>
         <DialogTitle>Import Jobs</DialogTitle>
-        <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }}>
-          <Alert severity="info">
-            Import JSON arrays or CSV files with customerName, deliveryAddress, time windows, serviceDuration, pallet dimensions/weight, fragile, stack limits, required equipment/features/certifications, vehicle or driver allow/block lists, accessCode, gateInstructions, stopPosition, temperature, hazmat, and handling columns.
-          </Alert>
+        {importReview ? (
+          <DialogContent>
+            <Alert severity="warning">
+              <Typography variant="subtitle2" sx={{ mb: 0.5 }}>Review before importing again</Typography>
+              {importReview} Check Jobs and upload only rows you confirm are missing.
+            </Alert>
+          </DialogContent>
+        ) : <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }} aria-busy={importing}>
+          <Stack spacing={0.75} alignItems="flex-start">
+            <Typography variant="body1">Use one row per job. Include customerName and deliveryAddress, then review the preview before you import.</Typography>
+            <Button component="a" href="/downloads/trovan-job-import-template.csv" download size="small">Download CSV template</Button>
+            <Typography variant="body2" color="text.secondary">Replace the example row with your own stops. Up to {MAX_JOBS_PER_IMPORT} jobs per file, 512 KB maximum.</Typography>
+          </Stack>
+          <Box component="details">
+            <Typography component="summary" sx={{ cursor: 'pointer' }}>Optional columns and JSON format</Typography>
+            <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>You can include time windows, service duration, load dimensions, equipment and handling requirements. Supply deliveryLat and deliveryLng together, or pickupLat and pickupLng together. For JSON, use an array of jobs; deliveryLocation and pickupLocation each take lat and lng.</Typography>
+          </Box>
           <Stack direction={{ xs: 'column', md: 'row' }} spacing={1.5} alignItems={{ md: 'center' }}>
-            <Button variant="outlined" onClick={() => fileInputRef.current?.click()}>Choose file</Button>
+            <Button variant="outlined" disabled={importing} onClick={() => fileInputRef.current?.click()}>Choose file</Button>
             <Typography variant="body2" color="text.secondary">
-              {importFileName ? `${importFileName} • ${importCandidates.length} rows ready` : 'No file selected yet.'}
+              {importFileName ? `${importFileName} • ${importCandidates.length} ${importCandidates.length === 1 ? 'row' : 'rows'} ready` : 'No file selected yet.'}
             </Typography>
           </Stack>
           {importError ? <Alert severity="error">{importError}</Alert> : null}
           {importCandidates.length > 0 ? (
-            <SurfacePanel sx={{ bgcolor: 'rgba(30, 26, 23, 1)' }}>
+            <SurfacePanel variant="muted" data-testid="jobs-import-preview">
               <Typography variant="subtitle1" sx={{ mb: 1 }}>Preview</Typography>
               <Stack spacing={1}>
                 {importCandidates.slice(0, 5).map((candidate, index) => (
                   <Box key={`${candidate.customerName}-${candidate.deliveryAddress}-${index}`}>
-                    <Typography variant="body2" sx={{ fontWeight: 700 }}>{candidate.customerName}</Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 500 }}>{candidate.customerName}</Typography>
                     <Typography variant="caption" color="text.secondary">
                       {candidate.deliveryAddress} • {candidate.priority} • {candidate.status} • {candidate.routingRequirements?.load?.palletCount || 0} pallets
+                      {candidate.deliveryLocation || candidate.pickupLocation ? ' • Coordinates supplied' : ''}
                     </Typography>
                   </Box>
                 ))}
@@ -1927,72 +2043,129 @@ export default function JobsPageEnhancedV2() {
               </Stack>
             </SurfacePanel>
           ) : null}
-        </DialogContent>
+        </DialogContent>}
         <DialogActions>
-          <Button onClick={() => updateUrl({ import: null })}>Cancel</Button>
-          <Button variant="contained" onClick={() => void handleImportJobs()} disabled={importing || !importCandidates.length}>
-            {importing ? 'Importing...' : 'Import jobs'}
-          </Button>
+          {importReview ? (
+            <Button
+              ref={importReviewButton}
+              variant="contained"
+              disableRipple
+              sx={{ '&:focus': { outline: '2px solid', outlineColor: 'text.primary', outlineOffset: 2 } }}
+              onClick={handleReviewImport}
+            >
+              Review Jobs
+            </Button>
+          ) : <>
+            <Button disabled={importing} onClick={closeImportDialog}>Cancel</Button>
+            <Button variant="contained" onClick={() => void handleImportJobs()} disabled={importing || !importCandidates.length}>
+              {importing ? 'Importing…' : 'Import jobs'}
+            </Button>
+          </>}
         </DialogActions>
       </Dialog>
 
-      <Dialog open={moreFiltersOpen} onClose={() => setMoreFiltersOpen(false)} fullWidth maxWidth="sm">
-        <DialogTitle>More Filters</DialogTitle>
-        <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }}>
+      <Dialog className="jobs-dialog" open={moreFiltersOpen} onClose={() => setMoreFiltersOpen(false)} fullWidth maxWidth="sm">
+        <DialogTitle>Filter jobs</DialogTitle>
+        <DialogContent className="jobs-filter-fields" sx={{ display: 'grid', gap: 2, pt: 2 }}>
           <TextField
+            SelectProps={{ MenuProps: { className: "jobs-menu" } }}
             select
+            size="small"
+            label="Status"
+            value={statusFilter}
+            onChange={(event) => updateQueueParams({ status: event.target.value as StatusFilter })}
+            sx={{ width: { xs: '100%', md: 150 } }}
+          >
+            <MenuItem value="all">Status ({queueCounts.all})</MenuItem>
+            <MenuItem value="pending">Pending</MenuItem>
+            <MenuItem value="assigned">Assigned</MenuItem>
+            <MenuItem value="in_progress">In progress</MenuItem>
+            <MenuItem value="completed">Completed</MenuItem>
+          </TextField>
+          <TextField
+            SelectProps={{ MenuProps: { className: "jobs-menu" } }}
+            select
+            size="small"
+            label="Priority"
+            value={priorityFilter}
+            onChange={(event) => updateQueueParams({ priority: event.target.value as PriorityFilter })}
+            sx={{ width: { xs: '100%', md: 150 } }}
+          >
+            <MenuItem value="all">Priority (All)</MenuItem>
+            <MenuItem value="low">Low</MenuItem>
+            <MenuItem value="normal">Normal</MenuItem>
+            <MenuItem value="high">High</MenuItem>
+            <MenuItem value="urgent">Urgent</MenuItem>
+          </TextField>
+          <TextField
+            SelectProps={{ MenuProps: { className: "jobs-menu" } }}
+            select
+            size="small"
+            label="Date"
+            value={activeFilter === 'today' ? 'today' : 'all'}
+            onChange={(event) => updateQueueParams({ filter: event.target.value === 'today' ? 'today' : 'all' })}
+            sx={{ width: { xs: '100%', md: 180 } }}
+          >
+            <MenuItem value="all">All dates</MenuItem>
+            <MenuItem value="today">Today</MenuItem>
+          </TextField>
+          <TextField
+            SelectProps={{ MenuProps: { className: "jobs-menu" } }}
+            select
+            size="small"
             label="Service Type"
             value={serviceTypeFilter}
             onChange={(event) => setServiceTypeFilter(event.target.value as ServiceTypeFilter)}
-            fullWidth
+            sx={{ width: { xs: '100%', md: 170 } }}
           >
-            <MenuItem value="all">All service types</MenuItem>
+            <MenuItem value="all">Service Type (All)</MenuItem>
             <MenuItem value="delivery">Delivery</MenuItem>
             <MenuItem value="special">Special handling</MenuItem>
           </TextField>
           <TextField
+            SelectProps={{ MenuProps: { className: "jobs-menu" } }}
             select
+            size="small"
             label="Time Window"
             value={timeWindowFilter}
             onChange={(event) => setTimeWindowFilter(event.target.value as TimeWindowFilter)}
-            fullWidth
+            sx={{ width: { xs: '100%', md: 170 } }}
           >
-            <MenuItem value="all">All time windows</MenuItem>
+            <MenuItem value="all">Time Window (All)</MenuItem>
             <MenuItem value="set">Window set</MenuItem>
             <MenuItem value="missing">Missing window</MenuItem>
           </TextField>
           <TextField
+            SelectProps={{ MenuProps: { className: "jobs-menu" } }}
             select
+            size="small"
             label="Assignment"
             value={assignmentFilter}
             onChange={(event) => updateQueueParams({ assignment: event.target.value as AssignmentFilter })}
-            fullWidth
+            sx={{ width: { xs: '100%', md: 160 } }}
           >
             <MenuItem value="all">All jobs</MenuItem>
             <MenuItem value="assigned">Assigned</MenuItem>
             <MenuItem value="unassigned">Unassigned</MenuItem>
           </TextField>
-          <Alert severity="info">
-            These filters operate on the live jobs query and route-derived assignment data. They do not create a separate static queue.
-          </Alert>
         </DialogContent>
         <DialogActions>
           <Button
             onClick={() => {
               setServiceTypeFilter('all');
               setTimeWindowFilter('all');
-              updateQueueParams({ assignment: 'all' });
+              updateUrl({ filter: 'all', q: null, status: null, priority: null, assignment: null, view: null });
             }}
           >
-            Clear advanced filters
+            Clear filters
           </Button>
           <Button variant="contained" onClick={() => setMoreFiltersOpen(false)}>
-            Apply
+            Show jobs
           </Button>
         </DialogActions>
       </Dialog>
 
-      <Dialog open={savedViewsOpen} onClose={() => updateUrl({ views: null })} fullWidth maxWidth="sm">
+      <Dialog className="jobs-dialog" open={savedViewsOpen} onClose={() => updateUrl({ views: null })} fullWidth maxWidth="sm">
         <DialogTitle>Saved Views</DialogTitle>
         <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }}>
           <Stack direction={{ xs: 'column', md: 'row' }} spacing={1.5}>

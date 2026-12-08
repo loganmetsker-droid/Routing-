@@ -1,5 +1,6 @@
 import { isIP } from 'net';
 import { promises as dns } from 'dns';
+import * as ipaddr from 'ipaddr.js';
 
 export type WebhookDnsLookup = (
   hostname: string,
@@ -11,34 +12,12 @@ export function isStrictWebhookEnvironment(env: NodeJS.ProcessEnv): boolean {
   return !['development', 'test'].includes(nodeEnv);
 }
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((value) => Number(value));
-  if (parts.length !== 4 || parts.some((value) => Number.isNaN(value))) return false;
-
-  const [a, b] = parts;
-  if (a === 10) return true;
-  if (a === 127) return true;
-  if (a === 0) return true;
-  if (a === 169 && b === 254) return true; // link-local
-  if (a === 192 && b === 168) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  return false;
-}
-
-function isPrivateIpv6(ip: string): boolean {
-  const normalized = ip.toLowerCase();
-  if (normalized === '::1') return true;
-  if (normalized.startsWith('fe80:')) return true; // link-local
-  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // unique local
-  return false;
-}
-
 export function isPrivateNetworkAddress(address: string): boolean {
-  const ipVersion = isIP(address);
-  if (ipVersion === 4) return isPrivateIpv4(address);
-  if (ipVersion === 6) return isPrivateIpv6(address);
-  return false;
+  if (!isIP(address)) return true; // Invalid DNS answers fail closed.
+  const parsed = ipaddr.parse(address);
+  // Mapped/transition encodings are never valid webhook destinations.
+  if (parsed.kind() === 'ipv6' && !parsed.match(ipaddr.parse('2000::'), 3)) return true;
+  return parsed.range() !== 'unicast';
 }
 
 function getAllowedHostPatterns(env: NodeJS.ProcessEnv) {
@@ -65,7 +44,7 @@ function isAllowedListedHost(hostname: string, env: NodeJS.ProcessEnv) {
 }
 
 export type OutboundWebhookUrlCheck =
-  | { allowed: true; normalizedUrl: string }
+  | { allowed: true; normalizedUrl: string; addresses?: Array<{ address: string; family: number }> }
   | { allowed: false; reason: string };
 
 export function checkOutboundWebhookUrl(
@@ -96,6 +75,8 @@ export function checkOutboundWebhookUrl(
     return { allowed: true, normalizedUrl: parsed.toString() };
   }
 
+  if (protocol !== 'https:') return { allowed: false, reason: 'Webhook URL must use HTTPS in this environment' };
+
   if (parsed.username || parsed.password) {
     return {
       allowed: false,
@@ -117,8 +98,7 @@ export function checkOutboundWebhookUrl(
     };
   }
 
-  const ipVersion = isIP(hostname);
-  if (isPrivateNetworkAddress(hostname)) {
+  if (isIP(hostname) && isPrivateNetworkAddress(hostname)) {
     return {
       allowed: false,
       reason: 'Webhook URL cannot target private IP ranges in this environment',
@@ -138,14 +118,20 @@ export async function checkOutboundWebhookResolvedUrl(
     return urlCheck;
   }
 
-  const hostname = new URL(urlCheck.normalizedUrl).hostname.toLowerCase();
+  const hostname = new URL(urlCheck.normalizedUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (isIP(hostname)) {
-    return urlCheck;
+    return { ...urlCheck, addresses: [{ address: hostname, family: isIP(hostname) }] };
   }
 
   let addresses: Array<{ address: string; family: number }>;
   try {
-    addresses = await lookup(hostname, { all: true });
+    let timer: ReturnType<typeof setTimeout>;
+    try {
+      addresses = await Promise.race([
+        lookup(hostname, { all: true }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('DNS timeout')), 2000); }),
+      ]);
+    } finally { clearTimeout(timer); }
   } catch {
     return {
       allowed: false,
@@ -161,7 +147,7 @@ export async function checkOutboundWebhookResolvedUrl(
   }
 
   const privateAddress = addresses.find((item) =>
-    isPrivateNetworkAddress(item.address),
+    isPrivateNetworkAddress(item.address) || isIP(item.address) !== item.family,
   );
   if (privateAddress) {
     return {
@@ -170,5 +156,5 @@ export async function checkOutboundWebhookResolvedUrl(
     };
   }
 
-  return urlCheck;
+  return { ...urlCheck, addresses };
 }

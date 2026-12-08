@@ -466,6 +466,17 @@ export async function replayWebhookDelivery(deliveryId: string) {
   return data.delivery ? normalizeWebhookDelivery(data.delivery) : null;
 }
 
+export function webhookReplayFeedback(result: PlatformWebhookDeliveryRecord | null) {
+  if (result?.status === 'DELIVERED') return { notice: 'Webhook delivery replayed.', error: null };
+  if (result?.status === 'PENDING') return {
+    notice: 'Webhook replay queued. Refresh deliveries to see the result.', error: null,
+  };
+  return {
+    notice: null,
+    error: result?.failureReason || 'Webhook replay did not complete. Refresh deliveries to see the result.',
+  };
+}
+
 export function usePlatformOverviewQuery() {
   return useQuery({
     queryKey: queryKeys.platformOverview,

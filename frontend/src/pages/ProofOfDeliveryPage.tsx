@@ -1,17 +1,20 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import { Link as RouterLink } from '../router';
 import {
   Alert,
   Box,
   Button,
-  Checkbox,
   Dialog,
   DialogContent,
+  DialogTitle,
   Divider,
+  FormControl,
   IconButton,
+  InputLabel,
   MenuItem,
   Select,
   Stack,
+  Switch,
   Table,
   TableBody,
   TableCell,
@@ -19,8 +22,9 @@ import {
   TableHead,
   TableRow,
   Typography,
+  useMediaQuery,
 } from '@mui/material';
-import { alpha } from '@mui/material/styles';
+import { alpha, useTheme } from '@mui/material/styles';
 import {
   CalendarMonthOutlined,
   CloseOutlined,
@@ -29,116 +33,28 @@ import {
   GpsFixedOutlined,
   IosShareOutlined,
   MapOutlined,
-  MoreVertOutlined,
   OpenInFullOutlined,
   RefreshOutlined,
   ScheduleOutlined,
-  SettingsOutlined,
 } from '@mui/icons-material';
-import { StatusPill, type StatusPillTone } from '../components/StatusPill';
+import { StatusPill } from '../components/StatusPill';
 import LoadingState from '../components/ui/LoadingState';
 import {
-  type RouteRunRecord,
-  type RouteRunStopRecord,
   useDispatchBoardQuery,
   useRouteRunDetailQuery,
 } from '../features/dispatch/api/routeRunsApi';
+import {
+  isValidSignatureProofMetadata,
+  parseSignatureStrokes,
+  selectValidSignatureArtifact,
+  type SignaturePoint,
+} from '../features/dispatch/signatureProof';
 import LiveRouteMapPanel from '../components/maps/LiveRouteMapPanel';
 import { useDriversQuery, useVehiclesQuery } from '../services/fleetApi';
 import { trovanColors } from '../theme/designTokens';
-
-type PodStatus = 'Delivered' | 'Failed POD' | 'Missing POD';
-
-type PodRow = {
-  id: string;
-  status: PodStatus;
-  tone: StatusPillTone;
-  deliveredAt: string;
-  deliveredDate: string;
-  deliveredTime: string;
-  customerName: string;
-  customerLocation: string;
-  driverName: string;
-  driverMeta: string;
-  routeLabel: string;
-  stopNumber: number;
-  jobLabel: string;
-  route: RouteRunRecord | null;
-  stop: RouteRunStopRecord;
-  validation: string;
-  recipientName: string;
-  recipientTitle: string;
-};
-
-function formatDateParts(value?: string | null) {
-  if (!value) {
-    return { date: '—', time: '—' };
-  }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return { date: value, time: '-' };
-  }
-  return {
-    date: date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }),
-    time: date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-  };
-}
-
-function rowStatus(stop: RouteRunStopRecord): { label: PodStatus; tone: StatusPillTone; validation: string } {
-  const proof = stop.proofStatus;
-  if (proof?.requiredProofComplete) {
-    return { label: 'Delivered', tone: 'success', validation: 'Valid POD' };
-  }
-  if (proof?.proofCaptured || Number(proof?.capturedCount || 0) > 0) {
-    return { label: 'Failed POD', tone: 'warning', validation: 'Signature Missing' };
-  }
-  return { label: 'Missing POD', tone: 'danger', validation: 'Missing' };
-}
-
-function buildPodRows(routes: RouteRunRecord[], stops: RouteRunStopRecord[], drivers: { id: string; firstName?: string; lastName?: string }[] = [], vehicles: { id: string; make?: string; model?: string }[] = []): PodRow[] {
-  const routesById = new Map(routes.map((route) => [route.id, route]));
-  const driversById = new Map(drivers.map((driver) => [driver.id, driver]));
-  const vehiclesById = new Map(vehicles.map((vehicle) => [vehicle.id, vehicle]));
-  const podStops = stops.length ? stops : [];
-  return podStops
-    .slice()
-    .sort((a, b) => {
-      const routeCompare = String(a.routeId).localeCompare(String(b.routeId));
-      if (routeCompare !== 0) return routeCompare;
-      return Number(a.stopSequence || 0) - Number(b.stopSequence || 0);
-    })
-    .map((stop, index) => {
-      const route = routesById.get(stop.routeId) || null;
-      const driver = route?.driverId ? driversById.get(route.driverId) : null;
-      const vehicle = route?.vehicleId ? vehiclesById.get(route.vehicleId) : null;
-      const status = rowStatus(stop);
-      const timestamp = stop.actualDeparture || stop.actualArrival || stop.plannedArrival;
-      const dateParts = formatDateParts(timestamp);
-      const customerName = stop.presentation?.customerName || `Customer ${index + 1}`;
-      const city = stop.presentation?.address?.split(',').slice(-2, -1)[0]?.trim() || 'Denver';
-      const state = stop.presentation?.address?.split(',').slice(-1)[0]?.trim()?.split(' ')[0] || 'CO';
-      return {
-        id: stop.id,
-        status: status.label,
-        tone: status.tone,
-        deliveredAt: `${dateParts.date} ${dateParts.time}`,
-        deliveredDate: dateParts.date,
-        deliveredTime: dateParts.time,
-        customerName,
-        customerLocation: `${city}, ${state}`,
-        driverName: driver ? `${driver.firstName || ''} ${driver.lastName || ''}`.trim() || driver.id : route?.driverId || 'Driver pending',
-        driverMeta: vehicle ? `${vehicle.make || ''} ${vehicle.model || ''}`.trim() || vehicle.id : route?.vehicleId || 'Vehicle pending',
-        routeLabel: route?.id || stop.routeId,
-        stopNumber: Number(stop.stopSequence || index + 1),
-        jobLabel: stop.jobId,
-        route,
-        stop,
-        validation: status.validation,
-        recipientName: stop.presentation?.customerName || 'Not captured',
-        recipientTitle: 'Recipient',
-      };
-    });
-}
+import { isAccessDeniedError } from '../services/apiClient';
+import { useCurrentOrganizationQuery } from '../services/organizationsApi';
+import { buildPodRows, formatDateParts, resolvePodTimezone, serializePodCsvCell } from './podPresentation';
 
 function FilterSelect({
   label,
@@ -153,21 +69,20 @@ function FilterSelect({
   onChange: (value: string) => void;
   minWidth?: number;
 }) {
+  const labelId = useId();
   return (
-    <Stack spacing={0.65} sx={{ minWidth }}>
-      <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 850, textTransform: 'uppercase' }}>
-        {label}
-      </Typography>
-      <Select size="small" value={value} displayEmpty onChange={(event) => onChange(event.target.value)}>
+    <FormControl size="small" sx={{ minWidth }}>
+      <InputLabel id={labelId}>{label}</InputLabel>
+      <Select labelId={labelId} label={label} value={value} onChange={(event) => onChange(event.target.value)}>
         {options.map((option) => (
           <MenuItem key={option} value={option}>{option}</MenuItem>
         ))}
       </Select>
-    </Stack>
+    </FormControl>
   );
 }
 
-function SignatureBox({ uri }: { uri?: string | null }) {
+function SignatureBox({ strokes }: { strokes: SignaturePoint[][] | null }) {
   return (
     <Box
       sx={{
@@ -183,8 +98,27 @@ function SignatureBox({ uri }: { uri?: string | null }) {
           'linear-gradient(135deg, rgba(255,255,255,0.035), rgba(255,255,255,0.005))',
       }}
     >
-      {uri ? (
-        <Box component="img" src={uri} alt="Captured signature" sx={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+      {strokes ? (
+        <Box
+          component="svg"
+          role="img"
+          aria-label="Captured signature"
+          viewBox="0 0 600 220"
+          preserveAspectRatio="xMidYMid meet"
+          sx={{ width: '100%', height: '100%', color: 'text.primary' }}
+        >
+          {strokes.map((stroke, index) => (
+            <polyline
+              key={index}
+              points={stroke.map((point) => `${point.x * 600},${point.y * 220}`).join(' ')}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="3.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          ))}
+        </Box>
       ) : (
         <Typography variant="body2" color="text.secondary">
           No signature artifact captured.
@@ -253,24 +187,62 @@ function DeliveryPhoto({ uri }: { uri?: string | null }) {
   );
 }
 
+function ProofDetailSurface({ children, compact, open, onClose }: {
+  children: ReactNode;
+  compact: boolean;
+  open: boolean;
+  onClose: () => void;
+}) {
+  if (compact) return (
+    <Dialog fullScreen open={open} onClose={onClose} aria-labelledby="pod-detail-title">
+      <DialogTitle id="pod-detail-heading" sx={{ borderBottom: '1px solid', borderColor: 'divider' }}>
+        <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+          <Typography id="pod-detail-title" component="span" variant="h6">Proof details</Typography>
+          <Button autoFocus onClick={onClose}>Back to proof queue</Button>
+        </Stack>
+      </DialogTitle>
+      <DialogContent sx={{ '&.MuiDialogContent-root': { p: 0 } }}>{children}</DialogContent>
+    </Dialog>
+  );
+  return (
+    <Box component="aside" sx={{ border: '1px solid', borderColor: 'divider', borderRadius: { xs: '13px', xl: '0 13px 13px 0' }, bgcolor: 'background.paper', overflow: 'hidden', minHeight: 0 }}>
+      {children}
+    </Box>
+  );
+}
+
 export default function ProofOfDeliveryPage() {
-  const boardQuery = useDispatchBoardQuery();
+  const theme = useTheme();
+  const compactDetails = useMediaQuery(theme.breakpoints.down('md'));
+  const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const boardQuery = useDispatchBoardQuery(autoRefresh ? 30_000 : false);
   const driversQuery = useDriversQuery();
   const vehiclesQuery = useVehiclesQuery();
+  const organizationQuery = useCurrentOrganizationQuery();
   const board = boardQuery.data;
   const drivers = driversQuery.data ?? [];
   const vehicles = vehiclesQuery.data ?? [];
+  const timezone = resolvePodTimezone(organizationQuery.data?.serviceTimezone);
   const rows = useMemo(
-    () => buildPodRows(board?.routeRuns ?? [], board?.routeRunStops ?? [], drivers, vehicles),
-    [board?.routeRuns, board?.routeRunStops, drivers, vehicles],
+    () => buildPodRows(board?.routeRuns ?? [], board?.routeRunStops ?? [], drivers, vehicles, timezone.timeZone),
+    [board?.routeRuns, board?.routeRunStops, drivers, vehicles, timezone.timeZone],
   );
   const [statusFilter, setStatusFilter] = useState('All');
   const [driverFilter, setDriverFilter] = useState('All Drivers');
   const [customerFilter, setCustomerFilter] = useState('All Customers');
   const [routeFilter, setRouteFilter] = useState('All Routes');
-  const [autoRefresh, setAutoRefresh] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectProof = (id: string) => {
+    setSelectedId(id);
+    setMobileDetailsOpen(true);
+  };
+  const clearSelection = () => {
+    setMobileDetailsOpen(false);
+    setSelectedId(null);
+  };
   const filteredRows = useMemo(() => rows.filter((row) => {
     if (statusFilter !== 'All' && row.status !== statusFilter) return false;
     if (driverFilter !== 'All Drivers' && row.driverName !== driverFilter) return false;
@@ -278,39 +250,84 @@ export default function ProofOfDeliveryPage() {
     if (routeFilter !== 'All Routes' && row.routeLabel !== routeFilter) return false;
     return true;
   }), [customerFilter, driverFilter, routeFilter, rows, statusFilter]);
-  const selected = filteredRows.find((row) => row.id === selectedId) || filteredRows[0];
+  const selected = selectedId ? filteredRows.find((row) => row.id === selectedId) || null : null;
   const detailQuery = useRouteRunDetailQuery(selected?.stop.routeId || '');
+  const detailStop = detailQuery.data?.stops.find((stop) => stop.id === selected?.stop.id);
   const proofArtifacts = (detailQuery.data?.proofArtifacts ?? []).filter((artifact) =>
     artifact.routeRunStopId === selected?.stop.id,
   );
-  const signatureArtifact = proofArtifacts.find((artifact) =>
-    String(artifact.type).toUpperCase() === 'SIGNATURE',
-  );
+  const signatureProofId = detailStop
+    ? detailStop.proofStatus?.signatureProofId
+    : selected?.stop.proofStatus?.signatureProofId;
+  const signatureArtifact = selectValidSignatureArtifact(proofArtifacts, signatureProofId);
+  const signatureStrokes = parseSignatureStrokes(signatureArtifact?.metadata?.strokes);
   const photoArtifact = proofArtifacts.find((artifact) =>
     ['PHOTO', 'IMAGE', 'DOCUMENT', 'BOL'].includes(String(artifact.type).toUpperCase()),
   );
+  const evidenceArtifact = proofArtifacts
+    .filter((artifact) => artifact.type.toUpperCase() !== 'SIGNATURE' ||
+      isValidSignatureProofMetadata(artifact.metadata))
+    .slice()
+    .sort((left, right) => {
+      const leftAt = typeof left.metadata?.capturedAt === 'string' ? left.metadata.capturedAt : left.createdAt;
+      const rightAt = typeof right.metadata?.capturedAt === 'string' ? right.metadata.capturedAt : right.createdAt;
+      return String(rightAt || '').localeCompare(String(leftAt || ''));
+    })[0];
+  const evidenceCapturedAt = typeof evidenceArtifact?.metadata?.capturedAt === 'string'
+    ? evidenceArtifact.metadata.capturedAt
+    : evidenceArtifact?.createdAt;
+  const evidenceDateParts = formatDateParts(evidenceCapturedAt, timezone.timeZone);
+  const signerName = typeof signatureArtifact?.metadata?.signerName === 'string' && signatureArtifact.metadata.signerName.trim()
+    ? signatureArtifact.metadata.signerName.trim()
+    : 'Unknown';
+  const signerTitle = typeof signatureArtifact?.metadata?.signerTitle === 'string' && signatureArtifact.metadata.signerTitle.trim()
+    ? signatureArtifact.metadata.signerTitle.trim()
+    : 'Unknown';
   const stopLocation = selected?.stop.presentation?.location;
-  const statusOptions = ['All', 'Delivered', 'Failed POD', 'Missing POD'];
+  const statusOptions = ['All', 'Evidence complete', 'Evidence incomplete', 'Evidence missing', 'Not required', 'Unknown'];
   const driverOptions = ['All Drivers', ...Array.from(new Set(rows.map((row) => row.driverName))).sort()];
   const customerOptions = ['All Customers', ...Array.from(new Set(rows.map((row) => row.customerName))).sort()];
   const routeOptions = ['All Routes', ...Array.from(new Set(rows.map((row) => row.routeLabel))).sort()];
+  const sources = [
+    { label: 'Proof queue', query: boardQuery },
+    { label: 'Drivers', query: driversQuery },
+    { label: 'Vehicles', query: vehiclesQuery },
+  ];
+  const failedSources = sources.filter(({ query }) => query.isError);
+  const accessDenied = sources.some(({ query }) => isAccessDeniedError(query.error))
+    || Boolean(selected && isAccessDeniedError(detailQuery.error));
+  const refreshing = sources.some(({ query }) => query.isFetching) || Boolean(selected && detailQuery.isFetching);
+
+  const handleRefresh = async () => {
+    setRefreshError(null);
+    setNotice(null);
+    const results = await Promise.all([
+      boardQuery.refetch(), driversQuery.refetch(), vehiclesQuery.refetch(), organizationQuery.refetch(),
+      ...(selected ? [detailQuery.refetch()] : []),
+    ]);
+    if (results.some((result) => result.error)) {
+      setRefreshError('Proof refresh incomplete. One or more sources could not be loaded; retry before relying on these results.');
+      return;
+    }
+    setNotice('POD records refreshed.');
+  };
 
   const handleExport = () => {
-    const headers = ['POD ID', 'Status', 'Delivered', 'Customer', 'Driver', 'Route', 'Stop', 'Job'];
-    const escapeCell = (value: unknown) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    if (accessDenied || failedSources.length || refreshing) return;
+    const headers = ['POD ID', 'Evidence status', 'Operational time', 'Customer', 'Driver', 'Route', 'Stop', 'Job'];
     const csv = [
-      headers.map(escapeCell).join(','),
+      headers.map(serializePodCsvCell).join(','),
       ...filteredRows.map((row) =>
         [
           row.id,
           row.status,
-          row.deliveredAt,
+          row.operationalAt,
           row.customerName,
           row.driverName,
           row.routeLabel,
           row.stopNumber,
           row.jobLabel,
-        ].map(escapeCell).join(','),
+        ].map(serializePodCsvCell).join(','),
       ),
     ].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -327,21 +344,47 @@ export default function ProofOfDeliveryPage() {
     return <LoadingState label="Loading proof of delivery..." minHeight="50vh" />;
   }
 
+  if (accessDenied || failedSources.some(({ query }) => !query.data)) {
+    return (
+      <Stack spacing={2}>
+        <Typography variant="h5" component="h2">Proof records unavailable</Typography>
+        <Alert severity="error">
+          The proof workspace could not be loaded. This does not mean there are no proof records.
+          {failedSources.length ? ` Affected sources: ${failedSources.map(({ label }) => label).join(', ')}.` : ''}
+        </Alert>
+        <Button disabled={refreshing} onClick={() => void handleRefresh()}>Retry proof data</Button>
+      </Stack>
+    );
+  }
+
   return (
     <Box
       data-testid="proof-of-delivery-page"
       sx={{
         display: 'grid',
         gridTemplateColumns: { xs: '1fr', xl: 'minmax(0, 1fr) 420px' },
-        gap: 0,
+        gap: 2,
         alignItems: 'stretch',
         minHeight: { xl: 'calc(100vh - 106px)' },
       }}
     >
       <Box sx={{ minWidth: 0 }}>
-        {notice ? (
+        {notice && !failedSources.length && !refreshError && !(selected && detailQuery.isError) ? (
           <Alert severity="success" onClose={() => setNotice(null)} sx={{ mb: 1.2 }}>
             {notice}
+          </Alert>
+        ) : null}
+        {timezone.fallback ? (
+          <Alert severity="info" sx={{ mb: 1.2 }}>
+            Times are shown in UTC because a valid organization service timezone is unavailable.
+          </Alert>
+        ) : null}
+        {failedSources.length || refreshError ? (
+          <Alert severity="warning" sx={{ mb: 1.2 }} action={<Button disabled={refreshing} onClick={() => void handleRefresh()}>Retry proof data</Button>}>
+            {refreshError || 'Proof refresh incomplete. Showing previously loaded records; values may not be current.'}
+            {failedSources.map(({ label, query }) => (
+              <Typography key={label} variant="body2">{label}: last loaded {query.dataUpdatedAt ? new Date(query.dataUpdatedAt).toLocaleString() : 'unavailable'}.</Typography>
+            ))}
           </Alert>
         ) : null}
         <Box
@@ -353,21 +396,16 @@ export default function ProofOfDeliveryPage() {
             borderRadius: '13px 0 0 0',
             bgcolor: 'background.paper',
             display: 'grid',
-            gridTemplateColumns: { xs: '1fr', lg: 'repeat(4, minmax(150px, 1fr))' },
+            gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))', lg: 'repeat(3, minmax(0, 1fr))' },
             gap: 1.25,
           }}
         >
           <FilterSelect label="Status" value={statusFilter} options={statusOptions} onChange={setStatusFilter} />
-          <FilterSelect label="Date delivered" value="All dates" options={['All dates']} onChange={() => setNotice('Date filtering will activate when route-run stop history includes delivery dates.')} minWidth={220} />
           <FilterSelect label="Driver" value={driverFilter} options={driverOptions} onChange={setDriverFilter} />
           <FilterSelect label="Customer" value={customerFilter} options={customerOptions} onChange={setCustomerFilter} />
           <FilterSelect label="Route" value={routeFilter} options={routeOptions} onChange={setRouteFilter} />
-          <FilterSelect label="Exception state" value="All" options={['All']} onChange={() => setNotice('Exception-state filtering will activate when POD exceptions are stored on proof records.')} />
-          <Button variant="outlined" sx={{ alignSelf: 'end' }} startIcon={<MoreVertOutlined />} onClick={() => setNotice('Use the visible POD filters above; additional proof fields are not available yet.')}>
-            Filters
-          </Button>
           <Stack direction="row" spacing={1.25} sx={{ alignSelf: 'end', justifySelf: 'end' }}>
-            <Button variant="outlined" startIcon={<DownloadOutlined />} onClick={handleExport}>
+            <Button variant="outlined" startIcon={<DownloadOutlined />} onClick={handleExport} disabled={Boolean(failedSources.length) || refreshing}>
               Export
             </Button>
             <Button
@@ -382,7 +420,6 @@ export default function ProofOfDeliveryPage() {
             >
               Reset
             </Button>
-            <Button variant="contained" onClick={() => setNotice(`${filteredRows.length} POD record${filteredRows.length === 1 ? '' : 's'} match the current filters.`)}>Apply Filters</Button>
           </Stack>
         </Box>
 
@@ -403,27 +440,24 @@ export default function ProofOfDeliveryPage() {
             sx={{ px: 1.6, py: 1.35, borderBottom: '1px solid', borderColor: 'divider' }}
           >
             <Typography variant="body2" color="text.secondary">
-              1 - {Math.max(filteredRows.length, 1)} of {Math.max(rows.length, 1)} PODs
+              {filteredRows.length ? `1 - ${filteredRows.length} of ${rows.length}` : `0 of ${rows.length}`} proof records
             </Typography>
             <Stack direction="row" alignItems="center" spacing={1.2}>
-              <Typography variant="caption" color="text.secondary" fontWeight={800}>
-                Auto refresh
-              </Typography>
-              <Box
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  setAutoRefresh((current) => !current);
-                  setNotice(`POD auto refresh ${autoRefresh ? 'paused' : 'enabled'}.`);
-                }}
-                sx={{ width: 34, height: 18, borderRadius: 999, bgcolor: autoRefresh ? trovanColors.copper[500] : 'divider', position: 'relative', cursor: 'pointer' }}
-              >
-                <Box sx={{ position: 'absolute', right: autoRefresh ? 2 : 18, top: 2, width: 14, height: 14, borderRadius: '50%', bgcolor: '#fff' }} />
-              </Box>
+              <Stack direction="row" spacing={0.3} alignItems="center">
+                <Typography component="label" htmlFor="pod-auto-refresh" variant="caption" color="text.secondary" fontWeight={800}>Auto refresh</Typography>
+                <Switch
+                  id="pod-auto-refresh"
+                  size="small"
+                  checked={autoRefresh}
+                  onChange={(_, checked) => {
+                    setAutoRefresh(checked);
+                    setNotice(`POD auto refresh ${checked ? 'enabled' : 'paused'}.`);
+                  }}
+                  inputProps={{ 'aria-label': 'Auto refresh proof records' }}
+                />
+              </Stack>
               <Divider flexItem orientation="vertical" />
-              <IconButton size="small" aria-label="Refresh POD records" onClick={() => { void boardQuery.refetch(); setNotice('POD records refreshed.'); }}><RefreshOutlined fontSize="small" /></IconButton>
-              <Divider flexItem orientation="vertical" />
-              <IconButton size="small" aria-label="POD table settings" onClick={() => setNotice('POD table settings are limited to the visible filters in this release.')}><SettingsOutlined fontSize="small" /></IconButton>
+              <IconButton size="small" aria-label="Refresh POD records" disabled={refreshing} onClick={() => void handleRefresh()}><RefreshOutlined fontSize="small" /></IconButton>
             </Stack>
           </Stack>
 
@@ -431,9 +465,8 @@ export default function ProofOfDeliveryPage() {
             <Table stickyHeader size="small" aria-label="Proof of delivery queue">
               <TableHead>
                 <TableRow>
-                  <TableCell padding="checkbox"><Checkbox size="small" disabled /></TableCell>
                   <TableCell>Status</TableCell>
-                  <TableCell>Delivered</TableCell>
+                  <TableCell>Stop time</TableCell>
                   <TableCell>Customer</TableCell>
                   <TableCell>Driver</TableCell>
                   <TableCell>Route</TableCell>
@@ -445,11 +478,13 @@ export default function ProofOfDeliveryPage() {
               <TableBody>
                 {filteredRows.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={9}>
+                    <TableCell colSpan={8}>
                       <Stack spacing={0.75} sx={{ py: 3, textAlign: 'center' }}>
                         <Typography variant="subtitle1">No proof records found</Typography>
                         <Typography variant="body2" color="text.secondary">
-                          Route runs are loaded, but no stops match the current POD filters.
+                          {rows.length
+                            ? 'No loaded proof records match the current filters.'
+                            : 'The loaded route data does not contain any proof records.'}
                         </Typography>
                       </Stack>
                     </TableCell>
@@ -464,11 +499,12 @@ export default function ProofOfDeliveryPage() {
                       selected={selectedRow}
                       tabIndex={0}
                       aria-label={`Select proof record ${row.id}`}
-                      onClick={() => setSelectedId(row.id)}
+                      onClick={() => selectProof(row.id)}
                       onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget) return;
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault();
-                          setSelectedId(row.id);
+                          selectProof(row.id);
                         }
                       }}
                       sx={{
@@ -478,13 +514,11 @@ export default function ProofOfDeliveryPage() {
                         },
                       }}
                     >
-                      <TableCell padding="checkbox">
-                        <Checkbox size="small" checked={selectedRow} onChange={() => setSelectedId(row.id)} />
-                      </TableCell>
                       <TableCell><StatusPill label={row.status} tone={row.tone} /></TableCell>
                       <TableCell>
-                        <Typography variant="body2">{row.deliveredDate}</Typography>
-                        <Typography variant="caption" color="text.secondary">{row.deliveredTime}</Typography>
+                        <Typography variant="body2">{row.operationalDate}</Typography>
+                        <Typography variant="caption" color="text.secondary">{row.operationalTime}</Typography>
+                        <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>{row.timestampLabel}</Typography>
                       </TableCell>
                       <TableCell>
                         <Typography variant="body2" fontWeight={700}>{row.customerName}</Typography>
@@ -494,9 +528,9 @@ export default function ProofOfDeliveryPage() {
                         <Typography variant="body2">{row.driverName}</Typography>
                         <Typography variant="caption" color="text.secondary">{row.driverMeta}</Typography>
                       </TableCell>
-                      <TableCell sx={{ color: trovanColors.copper[400], fontWeight: 800 }}>{row.routeLabel}</TableCell>
+                      <TableCell sx={{ color: 'text.primary', fontWeight: 600 }}>{row.routeLabel}</TableCell>
                       <TableCell>{row.stopNumber}</TableCell>
-                      <TableCell sx={{ color: trovanColors.copper[400], fontWeight: 800 }}>{row.jobLabel}</TableCell>
+                      <TableCell sx={{ color: 'text.primary', fontWeight: 600 }}>{row.jobLabel}</TableCell>
                       <TableCell align="right">›</TableCell>
                     </TableRow>
                   );
@@ -505,31 +539,22 @@ export default function ProofOfDeliveryPage() {
             </Table>
           </TableContainer>
 
-          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ px: 1.6, py: 1.4, borderTop: '1px solid', borderColor: 'divider' }}>
-            <Stack direction="row" spacing={0.75}>
-              <Button size="small" variant="contained" sx={{ minWidth: 31, width: 31, px: 0 }} onClick={() => setNotice('Already on the first POD page.')}>
-                1
-              </Button>
-            </Stack>
-            <Select size="small" value="25 per page" sx={{ minWidth: 132 }} onChange={() => setNotice('POD page size is fixed until server pagination is connected.')}>
-              <MenuItem value="25 per page">25 per page</MenuItem>
-            </Select>
+          <Stack direction="row" justifyContent="flex-end" alignItems="center" sx={{ px: 1.6, py: 1.4, borderTop: '1px solid', borderColor: 'divider' }}>
+            <Typography variant="caption" color="text.secondary">All matching proof records are shown.</Typography>
           </Stack>
         </Box>
       </Box>
 
-      <Box
-        component="aside"
-        sx={{
-          border: '1px solid',
-          borderColor: 'divider',
-          borderRadius: { xs: '13px', xl: '0 13px 13px 0' },
-          bgcolor: 'background.paper',
-          overflow: 'hidden',
-          minHeight: 0,
-        }}
-      >
-        {selected ? (
+      <ProofDetailSurface compact={compactDetails} open={mobileDetailsOpen && Boolean(selected)} onClose={() => setMobileDetailsOpen(false)}>
+        {selected && detailQuery.isLoading ? (
+          <LoadingState label="Loading selected proof details..." />
+        ) : selected && detailQuery.isError ? (
+          <Stack spacing={1.5} sx={{ p: 2 }}>
+            <Alert severity="error">Selected proof details could not be loaded. Missing artifacts cannot be determined from this failed request.</Alert>
+            <Button disabled={detailQuery.isFetching} onClick={() => void detailQuery.refetch()}>Retry proof details</Button>
+            <Button onClick={clearSelection}>Clear POD selection</Button>
+          </Stack>
+        ) : selected ? (
           <>
             <Stack direction="row" justifyContent="space-between" alignItems="flex-start" sx={{ p: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
               <Box>
@@ -537,7 +562,7 @@ export default function ProofOfDeliveryPage() {
                   <Typography variant="h3">{selected.id.replace(/-stop-.*/, '').replace('route-', 'POD-')}</Typography>
                   <StatusPill label={selected.status} tone={selected.tone} />
                 </Stack>
-                <Typography variant="caption" sx={{ color: trovanColors.copper[400], fontWeight: 800 }}>
+                <Typography variant="caption" sx={{ color: 'text.primary', fontWeight: 600 }}>
                   Job {selected.jobLabel} • Customer {selected.customerName} • Route {selected.routeLabel}
                 </Typography>
               </Box>
@@ -550,7 +575,7 @@ export default function ProofOfDeliveryPage() {
                 >
                   <IosShareOutlined fontSize="small" />
                 </IconButton>
-                <IconButton size="small" aria-label="Clear POD selection" onClick={() => { setSelectedId(null); setNotice('POD selection cleared.'); }}><CloseOutlined fontSize="small" /></IconButton>
+                <IconButton size="small" aria-label="Clear POD selection" onClick={() => { clearSelection(); setNotice('POD selection cleared.'); }}><CloseOutlined fontSize="small" /></IconButton>
               </Stack>
             </Stack>
 
@@ -562,15 +587,15 @@ export default function ProofOfDeliveryPage() {
                 </Box>
                 <Box>
                   <Typography variant="caption" color="text.secondary" fontWeight={800}>Signature</Typography>
-                  <SignatureBox uri={signatureArtifact?.uri} />
+                  <SignatureBox strokes={signatureStrokes} />
                   <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1, mt: 1.5 }}>
                     <Box>
                       <Typography variant="caption" color="text.secondary">Recipient Name</Typography>
-                      <Typography variant="body2" fontWeight={700}>{selected.recipientName}</Typography>
+                      <Typography variant="body2" fontWeight={700}>{signerName}</Typography>
                     </Box>
                     <Box>
                       <Typography variant="caption" color="text.secondary">Title</Typography>
-                      <Typography variant="body2" fontWeight={700}>{selected.recipientTitle}</Typography>
+                      <Typography variant="body2" fontWeight={700}>{signerTitle}</Typography>
                     </Box>
                   </Box>
                 </Box>
@@ -580,20 +605,21 @@ export default function ProofOfDeliveryPage() {
             <Box sx={{ p: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
               <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.25 }}>
                 {[
-                  [ScheduleOutlined, 'Delivered', `${selected.deliveredDate} CDT`],
-                  [FmdGoodOutlined, 'Location', selected.stop.presentation?.address || 'Address pending'],
+                  [ScheduleOutlined, 'Evidence captured', evidenceCapturedAt ? `${evidenceDateParts.date} ${evidenceDateParts.time}` : 'Unknown'],
+                  [ScheduleOutlined, selected.timestampLabel, `${selected.operationalDate} ${selected.operationalTime}`],
+                  [FmdGoodOutlined, 'Stop location', selected.stop.presentation?.address || 'Unknown'],
                   [CalendarMonthOutlined, 'Driver', `${selected.driverName} (${selected.driverMeta})`],
                   [
                     GpsFixedOutlined,
-                    'GPS Coordinates',
+                    'Stop GPS coordinates',
                     stopLocation
                       ? `${stopLocation.latitude.toFixed(5)}, ${stopLocation.longitude.toFixed(5)}`
-                      : 'Not captured',
+                      : 'Unknown',
                   ],
                   [MapOutlined, 'Route', selected.routeLabel],
-                  [ScheduleOutlined, 'Captured At', `${selected.deliveredDate} CDT`],
+                  [ScheduleOutlined, 'Evidence status', selected.status],
                   [MapOutlined, 'Stop', `${selected.stopNumber} of ${Math.max(filteredRows.length, selected.stopNumber)}`],
-                  [GpsFixedOutlined, 'Accuracy', 'Not tracked'],
+                  [GpsFixedOutlined, 'Evidence accuracy', 'Unknown'],
                 ].map(([Icon, label, value]) => {
                   const DetailIcon = Icon as typeof ScheduleOutlined;
                   return (
@@ -667,17 +693,19 @@ export default function ProofOfDeliveryPage() {
             <Box sx={{ p: 2, borderTop: '1px solid', borderColor: 'divider' }}>
               <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
                 <Typography variant="subtitle2">Validation Status</Typography>
-                <StatusPill label={selected.validation} tone={selected.validation === 'Valid POD' ? 'success' : selected.tone} />
+                <StatusPill label={selected.validation} tone={selected.validation === 'Required evidence complete' ? 'success' : selected.tone} />
               </Stack>
               <Typography variant="body2" color="text.secondary">
-                {selected.validation === 'Valid POD'
+                {selected.validation === 'Required evidence complete'
                   ? 'Required proof artifacts are complete for this stop.'
-                  : 'Review the captured artifacts and stop timeline before accepting this proof.'}
+                  : selected.validation === 'No proof required'
+                    ? 'This stop does not require proof artifacts.'
+                    : 'Review the captured artifacts and stop timeline before accepting this proof.'}
               </Typography>
             </Box>
           </>
-        ) : null}
-      </Box>
+        ) : <Stack spacing={0.75} sx={{ p: 2 }}><Typography variant="subtitle1">No proof record selected</Typography><Typography variant="body2" color="text.secondary">Select a row to review its evidence and route context.</Typography></Stack>}
+      </ProofDetailSurface>
     </Box>
   );
 }

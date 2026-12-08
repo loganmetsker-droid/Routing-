@@ -1,11 +1,12 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { MoreThan, Repository } from 'typeorm';
+import { EntityManager, In, MoreThan, Repository } from 'typeorm';
 import { NotificationDelivery } from './entities/notification-delivery.entity';
 import { Job } from '../jobs/entities/job.entity';
 import { Customer } from '../customers/entities/customer.entity';
 import { Organization } from '../organizations/entities/organization.entity';
+import { OrganizationServiceAccess } from '../organizations/entities/organization-service-access.entity';
 
 type NotificationEventType =
   | 'assignment'
@@ -26,6 +27,7 @@ type NotifyCustomerInput = {
   trackingUrl?: string | null;
   eta?: string | null;
   reason?: string | null;
+  expectedServiceAccessVersion?: number;
 };
 
 export type CustomerNotificationPolicy = {
@@ -262,6 +264,7 @@ export class NotificationsService {
     try {
       const response = await fetch('https://api.postmarkapp.com/email', {
         method: 'POST',
+        signal: AbortSignal.timeout(8_000),
         headers: {
           accept: 'application/json',
           'content-type': 'application/json',
@@ -282,7 +285,7 @@ export class NotificationsService {
       if (!response.ok) {
         return {
           provider: 'postmark',
-          status: 'FAILED' as const,
+          status: response.status >= 500 ? 'UNKNOWN' as const : 'FAILED' as const,
           failureReason:
             typeof payload.Message === 'string'
               ? payload.Message
@@ -291,15 +294,16 @@ export class NotificationsService {
       }
       return {
         provider: 'postmark',
-        status: 'SENT' as const,
+        status: typeof payload.MessageID === 'string' ? 'SENT' as const : 'UNKNOWN' as const,
         providerMessageId:
           typeof payload.MessageID === 'string' ? payload.MessageID : null,
+        failureReason: typeof payload.MessageID === 'string' ? null : 'Postmark acceptance could not be confirmed',
       };
-    } catch (error) {
+    } catch {
       return {
         provider: 'postmark',
-        status: 'FAILED' as const,
-        failureReason: error instanceof Error ? error.message : String(error),
+        status: 'UNKNOWN' as const,
+        failureReason: 'Postmark response unavailable; acceptance must be reconciled manually',
       };
     }
   }
@@ -327,6 +331,7 @@ export class NotificationsService {
         `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`,
         {
           method: 'POST',
+          signal: AbortSignal.timeout(8_000),
           headers: {
             authorization: `Basic ${Buffer.from(
               `${accountSid}:${authToken}`,
@@ -343,7 +348,7 @@ export class NotificationsService {
       if (!response.ok) {
         return {
           provider: 'twilio',
-          status: 'FAILED' as const,
+          status: response.status >= 500 ? 'UNKNOWN' as const : 'FAILED' as const,
           failureReason:
             typeof payload.message === 'string'
               ? payload.message
@@ -352,22 +357,24 @@ export class NotificationsService {
       }
       return {
         provider: 'twilio',
-        status: 'SENT' as const,
+        status: typeof payload.sid === 'string' ? 'SENT' as const : 'UNKNOWN' as const,
         providerMessageId:
           typeof payload.sid === 'string' ? payload.sid : null,
+        failureReason: typeof payload.sid === 'string' ? null : 'Twilio acceptance could not be confirmed',
       };
-    } catch (error) {
+    } catch {
       return {
         provider: 'twilio',
-        status: 'FAILED' as const,
-        failureReason: error instanceof Error ? error.message : String(error),
+        status: 'UNKNOWN' as const,
+        failureReason: 'Twilio response unavailable; acceptance must be reconciled manually',
       };
     }
   }
 
-  async getOverview(organizationId?: string) {
+  async getOverview(organizationId: string) {
+    if (!organizationId?.trim()) throw new ForbiddenException('Organization scope is required');
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const [sent24h, failed24h, recent] = await Promise.all([
+    const [sent24h, failed24h, unconfirmed24h, recent] = await Promise.all([
       this.deliveries.count({
         where: {
           ...(organizationId ? { organizationId } : {}),
@@ -382,6 +389,9 @@ export class NotificationsService {
           createdAt: MoreThan(since),
         },
       }),
+      this.deliveries.count({
+        where: { organizationId, status: In(['UNKNOWN', 'PENDING']), createdAt: MoreThan(since) },
+      }),
       this.deliveries.find({
         where: organizationId ? { organizationId } : {},
         order: { createdAt: 'DESC' },
@@ -395,6 +405,7 @@ export class NotificationsService {
       smsProvider: this.getSmsProvider(),
       sentLast24Hours: sent24h,
       failedLast24Hours: failed24h,
+      unconfirmedLast24Hours: unconfirmed24h,
       recentDeliveries: recent,
       controls: {
         emailReady:
@@ -408,8 +419,8 @@ export class NotificationsService {
     };
   }
 
-  async list(organizationId?: string, routeId?: string) {
-    return this.deliveries.find({
+  async list(organizationId?: string, routeId?: string, manager?: EntityManager) {
+    return (manager?.getRepository(NotificationDelivery) || this.deliveries).find({
       where: {
         ...(organizationId ? { organizationId } : {}),
         ...(routeId ? { routeId } : {}),
@@ -420,6 +431,10 @@ export class NotificationsService {
   }
 
   async notifyCustomer(input: NotifyCustomerInput) {
+    if (!input.organizationId?.trim()) {
+      throw new ForbiddenException('Organization scope is required for customer notifications');
+    }
+    const organizationId = input.organizationId;
     const [job, organization] = await Promise.all([
       input.jobId
         ? this.jobs.findOne({
@@ -432,6 +447,9 @@ export class NotificationsService {
         ? this.organizations.findOne({ where: { id: input.organizationId } })
         : null,
     ]);
+    if (!organization) {
+      throw new ForbiddenException('Organization is unavailable for customer notifications');
+    }
     const customer = input.customerId
       ? await this.customers.findOne({
           where: input.organizationId
@@ -470,23 +488,45 @@ export class NotificationsService {
       },
     ];
 
-    const saved = await Promise.all(
-      recipients.map(async ({ channel, enabled, recipient }) => {
+    // Reserve every provider attempt before network I/O. The organization lock
+    // serializes this reservation (and one-time dedupe) with staff suspension.
+    const { saved, claimedIds } = await this.deliveries.manager.transaction(async (manager) => {
+      const lockedOrganization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedOrganization) throw new ForbiddenException('Organization is unavailable for customer notifications');
+      const access = await manager.getRepository(OrganizationServiceAccess).findOne({
+        where: { organizationId },
+      });
+      const deliveryRepo = manager.getRepository(NotificationDelivery);
+      const saved: NotificationDelivery[] = [];
+      const claimedIds: string[] = [];
+      for (const { channel, enabled, recipient } of recipients) {
         const shouldDedupe = input.eventType !== 'eta_updated';
-        if (shouldDedupe && input.organizationId && input.routeId && input.jobId) {
-          const existing = await this.deliveries.findOne({
-            where: {
-              organizationId: input.organizationId,
-              routeId: input.routeId,
-              jobId: input.jobId,
-              eventType: input.eventType,
-              channel,
-            },
+        if (shouldDedupe && input.routeId && input.jobId) {
+          const existing = await deliveryRepo.findOne({
+            where: { organizationId, routeId: input.routeId, jobId: input.jobId,
+              eventType: input.eventType, channel },
           });
-          if (existing) return existing;
+          if (existing) {
+            saved.push(existing);
+            continue;
+          }
         }
-        const delivery = this.deliveries.create({
-          organizationId: input.organizationId || null,
+        const skipReason = access?.status === 'suspended'
+          ? 'Customer service is suspended'
+          : input.expectedServiceAccessVersion !== undefined &&
+              input.expectedServiceAccessVersion !== (access?.version ?? 0)
+            ? 'Customer service state changed before notification reservation'
+          : !this.isEventEnabled(input.eventType, notificationConfig)
+            ? `${input.eventType} notifications are disabled`
+            : !enabled
+              ? `${channel} notifications are disabled`
+              : !recipient
+                ? `Missing ${channel.toLowerCase()} recipient`
+                : null;
+        const delivery = deliveryRepo.create({
+          organizationId,
           routeId: input.routeId || null,
           routeRunStopId: input.routeRunStopId || null,
           jobId: input.jobId || null,
@@ -498,7 +538,7 @@ export class NotificationsService {
             channel === 'EMAIL'
               ? this.getEmailProvider()
               : this.getSmsProvider(),
-          status: 'PENDING',
+          status: skipReason ? 'SKIPPED' : 'UNKNOWN',
           subject: channel === 'EMAIL' ? composed.subject : null,
           message: composed.message,
           trackingUrl: input.trackingUrl || null,
@@ -506,53 +546,54 @@ export class NotificationsService {
             brandName,
             supportEmail: branding.supportEmail,
             supportPhone: branding.supportPhone,
+            serviceAccessVersion: access?.version ?? 0,
           },
+          failureReason: skipReason || 'Provider outcome not yet confirmed',
         });
+        const persisted = await deliveryRepo.save(delivery);
+        saved.push(persisted);
+        if (!skipReason) claimedIds.push(persisted.id);
+      }
+      return { saved, claimedIds };
+    });
 
-        if (!this.isEventEnabled(input.eventType, notificationConfig)) {
+    for (const id of claimedIds) {
+      const completed = await this.deliveries.manager.transaction(async (manager) => {
+        // A read lock lasts through the bounded provider call. Suspension takes
+        // the write lock, so no send can start after suspension commits.
+        const lockedOrganization = await manager.getRepository(Organization).findOne({
+          where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+        });
+        const access = lockedOrganization
+          ? await manager.getRepository(OrganizationServiceAccess).findOne({ where: { organizationId } })
+          : null;
+        const deliveryRepo = manager.getRepository(NotificationDelivery);
+        const delivery = await deliveryRepo.findOne({ where: { id, organizationId } });
+        if (!delivery) throw new ForbiddenException('Notification attempt is unavailable');
+        if (delivery.status !== 'UNKNOWN') return delivery;
+        if (!lockedOrganization || access?.status === 'suspended' ||
+          (access?.version ?? 0) !== delivery.metadata.serviceAccessVersion) {
           delivery.status = 'SKIPPED';
-          delivery.failureReason = `${input.eventType} notifications are disabled`;
-          return this.deliveries.save(delivery);
+          delivery.failureReason = 'Customer service state changed before provider send';
+          return deliveryRepo.save(delivery);
         }
-
-        if (!enabled) {
-          delivery.status = 'SKIPPED';
-          delivery.failureReason = `${channel} notifications are disabled`;
-          return this.deliveries.save(delivery);
-        }
-
-        if (!recipient) {
-          delivery.status = 'SKIPPED';
-          delivery.failureReason = `Missing ${channel.toLowerCase()} recipient`;
-          return this.deliveries.save(delivery);
-        }
-
-        const result =
-          channel === 'EMAIL'
-            ? await this.deliverEmail(
-                recipient,
-                composed.subject,
-                composed.message,
-                branding,
-                notificationConfig,
-              )
-            : await this.deliverSms(recipient, composed.message);
-
+        const result = delivery.channel === 'EMAIL'
+          ? await this.deliverEmail(delivery.recipient, composed.subject, composed.message,
+            branding, notificationConfig)
+          : await this.deliverSms(delivery.recipient, composed.message);
         delivery.provider = result.provider;
         delivery.status = result.status;
-        delivery.providerMessageId =
-          'providerMessageId' in result ? result.providerMessageId || null : null;
-        delivery.failureReason =
-          'failureReason' in result ? result.failureReason || null : null;
-        if (result.status === 'SENT') {
-          delivery.sentAt = new Date();
-        }
-        return this.deliveries.save(delivery);
-      }),
-    );
+        delivery.providerMessageId = 'providerMessageId' in result ? result.providerMessageId || null : null;
+        delivery.failureReason = 'failureReason' in result ? result.failureReason || null : null;
+        if (result.status === 'SENT') delivery.sentAt = new Date();
+        return deliveryRepo.save(delivery);
+      });
+      const index = saved.findIndex((delivery) => delivery.id === id);
+      saved[index] = completed;
+    }
 
     this.logger.log(
-      `Notification event ${input.eventType} created ${saved.length} delivery records`,
+      `Notification event ${input.eventType} returned ${saved.length} delivery records`,
     );
     return saved;
   }

@@ -59,6 +59,7 @@ export type JobRecord = Omit<
   timeWindow?: { start: string; end: string };
   assignedVehicleId?: string | null;
   stopSequence?: number | null;
+  revision?: number;
 };
 
 export type RouteStopLocation = {
@@ -568,12 +569,12 @@ export type DriverManifestStopRecord = {
     timeWindowEnd?: string | null;
   };
   proofRequirements?: {
-    signature: 'required' | 'optional' | 'not_required';
-    bol: 'required' | 'optional' | 'not_required';
-    documents: 'required' | 'optional' | 'not_required';
+    signature: 'required' | 'optional' | 'not_required' | 'unknown';
+    bol: 'required' | 'optional' | 'not_required' | 'unknown';
+    documents: 'required' | 'optional' | 'not_required' | 'unknown';
   };
   proofStatus?: {
-    proofRequired: boolean;
+    proofRequired?: boolean | null;
     proofCaptured: boolean;
     signatureCaptured: boolean;
     bolCaptured?: boolean;
@@ -643,6 +644,7 @@ export type DriverManifestRecord = {
 };
 
 export type PublicTrackingRecord = {
+  locationSharing?: { state: 'active' | 'pending' | 'summary'; reason: string | null };
   organization: {
     id: string;
     name: string;

@@ -57,12 +57,13 @@ import {
   useRouteRunMessagesQuery,
   useRouteRunStopMutation,
 } from '../features/dispatch/api/routeRunsApi';
+import { appendSignaturePoint, isValidSignatureProofMetadata, parseSignatureStrokes, startSignatureStroke } from '../features/dispatch/signatureProof';
 import { sendDriverTelemetry } from '../services/trackingApi';
 import { trovanColors } from '../theme/designTokens';
 
 type SignaturePoint = { x: number; y: number };
 type SignatureStroke = SignaturePoint[];
-type ProofRequirement = 'required' | 'optional' | 'not_required';
+type ProofRequirement = 'required' | 'optional' | 'not_required' | 'unknown';
 
 function statusTone(status: string): 'default' | 'success' | 'warning' | 'danger' | 'info' {
   const normalized = String(status || '').toLowerCase();
@@ -111,6 +112,7 @@ function buildMapUrl(stop?: RouteRunStopRecord | null) {
 function getRequirementLabel(requirement: ProofRequirement) {
   if (requirement === 'required') return 'Required';
   if (requirement === 'optional') return 'Ask driver';
+  if (requirement === 'unknown') return 'Unknown';
   return 'Not needed';
 }
 
@@ -162,6 +164,7 @@ function SignatureCapture({
   const drawingRef = useRef(false);
   const [strokes, setStrokes] = useState<SignatureStroke[]>([]);
   const [signerName, setSignerName] = useState('');
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
 
   const getPoint = (event: PointerEvent<HTMLCanvasElement>): SignaturePoint => {
     const canvas = canvasRef.current;
@@ -190,13 +193,19 @@ function SignatureCapture({
     const canvas = canvasRef.current;
     canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
     setStrokes([]);
+    setCaptureNotice(null);
   };
 
   const start = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (strokes.length >= 64) {
+      setCaptureNotice('Maximum stroke count reached. Accept this signature or clear it and sign again.');
+      return;
+    }
     event.currentTarget.setPointerCapture(event.pointerId);
     drawingRef.current = true;
     const point = getPoint(event);
-    setStrokes((current) => [...current, [point]]);
+    setCaptureNotice(null);
+    setStrokes((current) => startSignatureStroke(current, point));
   };
 
   const move = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -207,8 +216,7 @@ function SignatureCapture({
       const active = next[next.length - 1] || [];
       const previous = active[active.length - 1];
       if (previous) drawLine(previous, point);
-      next[next.length - 1] = [...active, point];
-      return next;
+      return appendSignaturePoint(next, point);
     });
   };
 
@@ -216,15 +224,19 @@ function SignatureCapture({
     drawingRef.current = false;
   };
 
+  const normalizedStrokes = strokes.map((stroke) =>
+    stroke.map((point) => ({
+      x: Number(Math.min(1, Math.max(0, point.x / 600)).toFixed(4)),
+      y: Number(Math.min(1, Math.max(0, point.y / 220)).toFixed(4)),
+    })),
+  );
+  const validStrokes = parseSignatureStrokes(normalizedStrokes);
+
   const accept = () => {
+    if (!validStrokes) return;
     onAccept({
       signerName: signerName.trim(),
-      strokes: strokes.map((stroke) =>
-        stroke.map((point) => ({
-          x: Number((point.x / 600).toFixed(4)),
-          y: Number((point.y / 220).toFixed(4)),
-        })),
-      ),
+      strokes: validStrokes,
     });
   };
 
@@ -234,6 +246,7 @@ function SignatureCapture({
         label="Signer name"
         value={signerName}
         onChange={(event) => setSignerName(event.target.value)}
+        inputProps={{ maxLength: 200 }}
         fullWidth
         autoFocus
       />
@@ -256,6 +269,12 @@ function SignatureCapture({
           touchAction: 'none',
         }}
       />
+      {captureNotice && <Typography variant="caption" color="error">{captureNotice}</Typography>}
+      {strokes.length > 0 && !validStrokes && !captureNotice && (
+        <Typography variant="caption" color="text.secondary">
+          Draw a continuous signature before accepting it.
+        </Typography>
+      )}
       <Stack direction="row" spacing={1}>
         <Button variant="outlined" onClick={clear} fullWidth sx={driverSecondaryButtonSx}>
           Clear
@@ -264,7 +283,7 @@ function SignatureCapture({
           variant="contained"
           onClick={accept}
           fullWidth
-          disabled={!signerName.trim() || strokes.length === 0}
+          disabled={!signerName.trim() || signerName.trim().length > 200 || !validStrokes}
           sx={driverSecondaryButtonSx}
         >
           Accept signature
@@ -320,13 +339,14 @@ export default function DriverRouteRunPage() {
   const unreadCount = messagesQuery.data?.unreadCount || 0;
   const nextStopProofs = nextStop ? proofsByStop[nextStop.id] || [] : [];
   const proofRequirements = nextStop?.proofRequirements || {
-    signature: nextStop?.proofRequired ? 'required' : 'not_required',
-    bol: 'optional',
-    documents: 'optional',
+    signature: nextStop?.proofRequired === true ? 'required' : nextStop?.proofRequired === false ? 'not_required' : 'unknown',
+    bol: 'unknown',
+    documents: 'unknown',
   };
   const signatureCaptured =
     Boolean(nextStop?.proofStatus?.signatureCaptured) ||
-    nextStopProofs.some((proof) => String(proof.type).toUpperCase() === 'SIGNATURE');
+    nextStopProofs.some((proof) => String(proof.type).toUpperCase() === 'SIGNATURE' &&
+      isValidSignatureProofMetadata(proof.metadata));
   const bolCaptured =
     Boolean(nextStop?.proofStatus?.bolCaptured) ||
     nextStopProofs.some((proof) => String(proof.type).toUpperCase() === 'BOL');
@@ -341,13 +361,16 @@ export default function DriverRouteRunPage() {
     nextStopProofs.some((proof) => String(proof.type).toUpperCase() === 'DOCUMENTS_DECISION');
   const arrived = hasStopArrived(nextStop);
   const signatureComplete =
-    proofRequirements.signature !== 'required' || signatureCaptured;
+    proofRequirements.signature !== 'unknown' &&
+    (proofRequirements.signature !== 'required' || signatureCaptured);
   const bolComplete =
-    proofRequirements.bol === 'not_required' || bolCaptured || bolSkipped;
+    proofRequirements.bol !== 'unknown' &&
+    (proofRequirements.bol === 'not_required' || bolCaptured || bolSkipped);
   const documentsComplete =
-    proofRequirements.documents === 'not_required' ||
-    documentsCaptured ||
-    documentsSkipped;
+    proofRequirements.documents !== 'unknown' &&
+    (proofRequirements.documents === 'not_required' ||
+      documentsCaptured ||
+      documentsSkipped);
   const proofPromptsComplete = signatureComplete && bolComplete && documentsComplete;
   const canDepart = Boolean(nextStop && arrived && proofPromptsComplete);
 
@@ -800,6 +823,8 @@ export default function DriverRouteRunPage() {
                 <StatusPill label={routeRun.status.replace(/_/g, ' ')} tone={statusTone(routeRun.status)} />
               </Stack>
               <LinearProgress
+                aria-label="Route stop completion"
+                aria-valuetext={`${completedStops} of ${orderedStops.length} stops completed`}
                 variant="determinate"
                 value={progress}
                 sx={{

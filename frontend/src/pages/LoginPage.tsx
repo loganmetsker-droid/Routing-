@@ -1,21 +1,14 @@
 import { type FormEvent, useState } from 'react';
-import { useNavigate } from '../router';
+import { useNavigate, useSearchParams } from '../router';
 import {
   Box,
   Button,
-  Card,
-  CardContent,
-  Divider,
   CircularProgress,
   Typography,
   Alert,
   Stack,
   TextField,
 } from '@mui/material';
-import { alpha } from '@mui/material/styles';
-import StatusPill from '../components/ui/StatusPill';
-import { moduleAccents } from '../theme/tokens';
-import { TopoShellBackground } from '../components/TopoShellBackground';
 import { trovanBrandAssets, trovanColors } from '../theme/designTokens';
 import {
   beginWorkosLogin,
@@ -36,6 +29,7 @@ function getFriendlyLoginError(error: unknown) {
 }
 
 export default function LoginPage() {
+  const [searchParams] = useSearchParams();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -44,15 +38,26 @@ export default function LoginPage() {
   const authBypassed = isAuthBypassed();
   const authConfigQuery = useAuthConfigQuery();
   const authConfig = authConfigQuery.data;
-  const providerReady =
+  const checkingSignIn = authConfigQuery.isLoading || authConfigQuery.isFetching;
+  const backendUnavailable = !authBypassed && authConfigQuery.isError;
+  const workosConfigured =
     authConfig?.preferredProvider === 'workos' &&
     authConfig.enabled &&
-    authConfig.workos.clientIdConfigured;
-  const backendUnavailable = !authBypassed && authConfigQuery.isError;
-  const checkingSignIn = authConfigQuery.isLoading || authConfigQuery.isFetching;
+    authConfig.configured &&
+    authConfig.workos.clientIdConfigured &&
+    authConfig.workos.apiKeyConfigured;
+  const localLoginAllowed = authConfig?.localLoginAllowed === true;
+  const noSignInMethod = !workosConfigured && !localLoginAllowed;
+  const showSignInUnavailable = !authBypassed && (
+    backendUnavailable || (noSignInMethod && (!checkingSignIn || authConfig !== undefined))
+  );
+  const showSignInMethods = !authBypassed && !backendUnavailable && !checkingSignIn;
+  const providerReady = showSignInMethods && workosConfigured;
+  const canUsePassword = showSignInMethods && localLoginAllowed;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canUsePassword || loading) return;
     setError('');
 
     try {
@@ -80,6 +85,7 @@ export default function LoginPage() {
   };
 
   const handleWorkosLogin = async () => {
+    if (!providerReady || loading) return;
     setError('');
     try {
       setLoading(true);
@@ -93,50 +99,61 @@ export default function LoginPage() {
   return (
     <Box
       sx={{
-        minHeight: '100vh',
-        display: 'grid',
-        placeItems: 'center',
-        p: 2.5,
-        position: 'relative',
-        overflow: 'hidden',
-        bgcolor: trovanColors.black[950],
-        background:
-          `radial-gradient(circle at 24% 12%, ${alpha(trovanColors.copper[500], 0.16)}, transparent 28%), linear-gradient(145deg, ${trovanColors.brand.navy950} 0%, ${trovanColors.brand.navy850} 48%, ${trovanColors.brand.navy950} 100%)`,
+        minHeight: '100svh',
+        bgcolor: 'background.paper',
+        color: 'text.primary',
+        '& .MuiButton-root': { minHeight: 44, fontSize: '0.9375rem' },
+        '& .MuiButton-contained:not(.Mui-disabled)': {
+          background: trovanColors.copper[700],
+          color: trovanColors.stone[0],
+          boxShadow: 'none',
+          '&:hover': { background: trovanColors.copper[800] },
+        },
+        '& :is(a, button):focus-visible': {
+          outlineStyle: 'solid',
+          outlineWidth: 2,
+          outlineColor: (theme) => theme.palette.mode === 'dark' ? trovanColors.copper[200] : trovanColors.copper[700],
+          outlineOffset: 3,
+        },
       }}
     >
-      <TopoShellBackground active tone="black" />
-      <Card
+      <Box
+        component="header"
         sx={{
-          maxWidth: 440,
-          width: '100%',
-          borderRadius: 2,
-          position: 'relative',
-          zIndex: 1,
-          bgcolor: alpha(trovanColors.utility.panel, 0.96),
-          borderColor: alpha(trovanColors.copper[500], 0.2),
-          color: '#FFF8ED',
+          bgcolor: trovanColors.brand.navy900,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 2,
+          '& a:focus-visible': { outlineColor: trovanColors.copper[200] },
+          px: { xs: 2.5, sm: 5 },
+          py: 1.5,
         }}
       >
-        <CardContent sx={{ p: 3, '&:last-child': { pb: 3 } }}>
           <Box
             component="img"
             src={trovanBrandAssets.primaryLockupCrop}
-            alt="Trovan Dispatch"
-            sx={{ width: 320, maxWidth: '84%', height: 'auto', display: 'block', mb: 2.2 }}
+            alt="Trovan"
+            width={1000}
+            height={261}
+            sx={{ width: { xs: 144, sm: 168 }, maxWidth: '50%', height: 'auto', display: 'block', mixBlendMode: 'lighten' }}
           />
-          <Typography variant="h4" sx={{ mt: 0.75 }}>
+          <Box component="a" href="/" sx={{ display: 'inline-flex', alignItems: 'center', minHeight: 44,
+            color: trovanColors.stone[100], fontSize: '0.9375rem', textDecoration: 'underline', textUnderlineOffset: '0.22em' }}>
+            Back to website
+          </Box>
+      </Box>
+      <Box component="main" aria-labelledby="workspace-sign-in-title" sx={{
+        maxWidth: 480, mx: 'auto', px: { xs: 2.5, sm: 3 }, pt: { xs: 6, sm: 'clamp(64px, 13vh, 140px)' }, pb: 6,
+      }}>
+          <Typography component="h1" id="workspace-sign-in-title" variant="h4" sx={{
+            fontSize: { xs: '2.25rem', sm: '2.75rem' }, lineHeight: 1.1, letterSpacing: '-0.035em',
+          }}>
             Welcome back
           </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75, mb: 1.5 }}>
-            Secure access to dispatch, tracking, and route operations.
+          <Typography sx={{ color: 'text.secondary', fontSize: '1rem', lineHeight: 1.55, mt: 1, mb: 3.5 }}>
+            Sign in to your team’s route workspace.
           </Typography>
-          <Stack direction="row" spacing={0.8} sx={{ mb: 2 }}>
-            <StatusPill compact label="Dispatch" color={moduleAccents.dispatch} />
-            <StatusPill compact label="Tracking" color={moduleAccents.tracking} />
-            <StatusPill compact label="Jobs" color={moduleAccents.jobs} />
-          </Stack>
-
-          <Divider sx={{ mb: 2 }} />
 
           {authBypassed && (
             <Alert severity="info" sx={{ mb: 2 }}>
@@ -145,21 +162,23 @@ export default function LoginPage() {
           )}
 
           {checkingSignIn ? (
-            <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 2 }} data-testid="login-loading">
-              <CircularProgress size={16} />
-              <Typography variant="body2" color="text.secondary">
+            <Stack role="status" direction="row" spacing={1} alignItems="center" sx={{ mb: 2 }} data-testid="login-loading">
+              <CircularProgress size={16} aria-hidden="true" />
+              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                 Checking sign-in availability...
               </Typography>
             </Stack>
           ) : null}
 
-          {backendUnavailable ? (
-            <Alert severity="warning" sx={{ mb: 2 }} data-testid="login-unavailable">
+          {showSignInUnavailable ? (
+            <Alert severity="warning" sx={{ mb: 2, '& .MuiAlert-message': { minWidth: 0, flex: 1 } }} data-testid="login-unavailable">
               <Typography sx={{ fontWeight: 800, mb: 0.5 }}>
                 Sign-in is temporarily unavailable.
               </Typography>
               <Typography variant="body2" sx={{ mb: 1.5 }}>
-                Trovan could not reach the authentication service. Your route workspace is safe; try again or request access/support.
+                {backendUnavailable
+                  ? 'We couldn’t reach the sign-in service. Try again in a moment, or email our support team.'
+                  : 'No sign-in method is available right now. Try again in a moment, or email our support team.'}
               </Typography>
               <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
                 <Button
@@ -177,13 +196,18 @@ export default function LoginPage() {
             </Alert>
           ) : null}
 
+          {searchParams.get('logout') === 'incomplete' && (
+            <Alert severity="warning" sx={{ mb: 2 }}>
+              This browser was signed out, but server session revocation could not be confirmed. Sign in again to review and revoke your sessions.
+            </Alert>
+          )}
           {error && (
             <Alert severity="error" sx={{ mb: 2 }}>
               {error}
             </Alert>
           )}
 
-          {providerReady && !backendUnavailable ? (
+          {providerReady ? (
             <Button
               variant="contained"
               fullWidth
@@ -198,10 +222,10 @@ export default function LoginPage() {
             </Button>
           ) : null}
 
-          {authConfig?.workos.mfaManagedByProvider && !backendUnavailable ? (
-            <Alert severity="success" sx={{ mb: authConfig?.localLoginAllowed ? 2 : 0 }}>
-              MFA and SSO policy are handled by WorkOS when provider sign-in is enabled.
-            </Alert>
+          {providerReady && authConfig?.workos.mfaManagedByProvider ? (
+            <Typography variant="body2" sx={{ color: 'text.secondary', mt: 1.5 }}>
+              Your organization’s sign-in policy applies in WorkOS.
+            </Typography>
           ) : null}
 
           {authBypassed ? (
@@ -218,12 +242,14 @@ export default function LoginPage() {
             </Button>
           ) : null}
 
-          {!backendUnavailable && !authBypassed && (authConfig?.localLoginAllowed || !providerReady) ? (
+          {canUsePassword ? (
             <form onSubmit={handleSubmit} data-testid="login-form">
               <TextField
                 fullWidth
                 label="Email"
                 type="email"
+                autoComplete="username"
+                name="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 margin="normal"
@@ -234,6 +260,8 @@ export default function LoginPage() {
                 fullWidth
                 label="Password"
                 type="password"
+                autoComplete="current-password"
+                name="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 margin="normal"
@@ -242,7 +270,7 @@ export default function LoginPage() {
               />
               <Button
                 type="submit"
-                variant="outlined"
+                variant={providerReady ? 'outlined' : 'contained'}
                 fullWidth
                 size="large"
                 sx={{
@@ -259,13 +287,12 @@ export default function LoginPage() {
               </Button>
             </form>
           ) : null}
-          {!authBypassed && !backendUnavailable ? (
-            <Button component="a" href={supportHref} variant="text" fullWidth sx={{ mt: 1.5 }}>
+          {!authBypassed && !showSignInUnavailable ? (
+            <Button component="a" href={supportHref} variant="text" sx={{ mt: 1.5, px: 0.5 }}>
               Request access/support
             </Button>
           ) : null}
-        </CardContent>
-      </Card>
+      </Box>
     </Box>
   );
 }

@@ -21,7 +21,7 @@ type OpsJobRecord = {
 export type OpsMapRoute = {
   id: string;
   color: string;
-  polyline?: { coordinates?: [number, number][] } | null;
+  polyline?: { coordinates?: [number, number][]; kind?: 'road' | 'sequence' } | null;
   hasException?: boolean;
   vehicle?: {
     id: string;
@@ -213,6 +213,7 @@ export const buildPlannerMapRoutes = ({
       polyline: pathPoints.length
         ? {
             coordinates: pathPoints.map((point) => [point.lng, point.lat] as [number, number]),
+            kind: 'sequence',
           }
         : null,
       vehicle: vehicle

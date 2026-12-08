@@ -1,6 +1,28 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 
-export type OverrideActorRole = 'admin' | 'dispatcher' | 'viewer' | 'unknown';
+export type OverrideActorRole = 'owner' | 'admin' | 'dispatcher' | 'viewer' | 'unknown';
+
+export const resolveAuthenticatedOverrideIdentity = (actor?: {
+  userId?: string | null;
+  email?: string | null;
+  roles?: string[];
+}) => {
+  const roles = (actor?.roles || []).map((role) => String(role).trim().toUpperCase());
+  const role: OverrideActorRole = roles.includes('OWNER')
+    ? 'owner'
+    : roles.includes('ADMIN')
+      ? 'admin'
+      : roles.includes('DISPATCHER')
+        ? 'dispatcher'
+        : roles.includes('VIEWER')
+          ? 'viewer'
+          : 'unknown';
+  return {
+    role,
+    actor: actor?.email || actor?.userId || 'unknown',
+    actorUserId: actor?.userId || null,
+  };
+};
 
 const DISALLOWED_OVERRIDE_REASON_CODES = new Set([
   'WORKFLOW_INCOMPATIBLE',
@@ -41,7 +63,7 @@ export const validateRerouteOverride = (params: {
   }
 
   const actorRole = (params.overrideActorRole || 'unknown') as OverrideActorRole;
-  if (actorRole === 'viewer' || actorRole === 'unknown') {
+  if (!['owner', 'admin', 'dispatcher'].includes(actorRole)) {
     throw new ForbiddenException(
       'Override denied by policy: actor role is not permitted',
     );

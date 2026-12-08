@@ -22,13 +22,29 @@ import {
 import { WorkosService } from '../../common/integrations/workos.service';
 import { ProofStorageService } from '../dispatch/services/proof-storage.service';
 
-const READINESS_PROBE_TIMEOUT_MS = 4_000;
-const HOSTED_PROVIDER_TIMEOUT_MS = 3_000;
-
 type HostedProviderProbe = {
   workos: 'up' | 'down' | 'missing' | 'optional';
   postmark: 'up' | 'down' | 'missing' | 'optional';
   storage: 'up' | 'down' | 'missing' | 'optional';
+};
+
+const QUEUE_PROBE_TIMEOUT_MS = 3_000;
+const READINESS_PROBE_TIMEOUT_MS = 4_000;
+const HOSTED_PROVIDER_TIMEOUT_MS = 3_000;
+const READINESS_SNAPSHOT_TTL_MS = 2_000;
+
+type ReadinessSnapshot = {
+  httpStatus: HttpStatus;
+  body: {
+    status: 'ok' | 'error';
+    dependencies: Record<string, {
+      configured: boolean;
+      required: boolean;
+      status: string;
+    }>;
+    missingCritical: string[];
+    launchWarnings: string[];
+  };
 };
 
 @ApiTags('health')
@@ -37,29 +53,10 @@ export class HealthController {
   private providerProbeCache:
     | { expiresAt: number; value: HostedProviderProbe }
     | null = null;
-
-  private providerProbeInFlight: Promise<HostedProviderProbe> | null = null;
-
-  // Bound response waits even if a dependency does not settle after cancellation.
-  private async withProbeTimeout<T>(
-    probe: () => Promise<T>,
-    fallback: T,
-    timeoutMs = READINESS_PROBE_TIMEOUT_MS,
-  ): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        Promise.resolve().then(probe),
-        new Promise<T>((resolve) => {
-          timer = setTimeout(() => resolve(fallback), timeoutMs);
-        }),
-      ]);
-    } catch {
-      return fallback;
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
+  private readinessSnapshotCache:
+    | { expiresAt: number; value: ReadinessSnapshot }
+    | null = null;
+  private readinessProbeInFlight: Promise<ReadinessSnapshot> | null = null;
 
   constructor(
     private health: HealthCheckService,
@@ -74,6 +71,33 @@ export class HealthController {
     @Optional() private readonly workosService?: WorkosService,
     @Optional() private readonly proofStorageService?: ProofStorageService,
   ) {}
+
+  private async withProbeDeadline<T>(
+    probe: (signal: AbortSignal) => PromiseLike<T>,
+    timeoutMs: number,
+  ): Promise<T> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => probe(controller.signal)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('Health probe timed out'));
+            controller.abort();
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async getQueueStatusWithDeadline() {
+    const jobsService = this.jobsService;
+    if (!jobsService) throw new Error('Queue service is unavailable');
+    return this.withProbeDeadline(() => jobsService.getQueueStatus(), QUEUE_PROBE_TIMEOUT_MS);
+  }
 
   private async probeHostedProviders(
     hostedEnvironment: boolean,
@@ -90,52 +114,43 @@ export class HealthController {
       return this.providerProbeCache.value;
     }
 
-    if (this.providerProbeInFlight) return this.providerProbeInFlight;
-
-    const probe = Promise.all([
-      !runtime.integrations.workos.configured
-        ? Promise.resolve<HostedProviderProbe['workos']>('missing')
-        : this.withProbeTimeout<HostedProviderProbe['workos']>(
-            async () => (await this.workosService?.checkAvailability()) ? 'up' : 'down',
-            'down',
-            HOSTED_PROVIDER_TIMEOUT_MS,
-          ),
-      !runtime.integrations.postmark.configured
-        ? Promise.resolve<HostedProviderProbe['postmark']>('missing')
-        : this.withProbeTimeout<HostedProviderProbe['postmark']>(
-            async () => {
-              const response = await fetch('https://api.postmarkapp.com/server', {
-                headers: {
-                  Accept: 'application/json',
-                  'X-Postmark-Server-Token': String(
-                    this.configService.get('POSTMARK_SERVER_TOKEN', ''),
-                  ),
-                },
-                signal: AbortSignal.timeout(HOSTED_PROVIDER_TIMEOUT_MS),
-              });
-              return response.ok ? 'up' : 'down';
-            },
-            'down',
-            HOSTED_PROVIDER_TIMEOUT_MS,
-          ),
-      !runtime.integrations.storage.configured
-        ? Promise.resolve<HostedProviderProbe['storage']>('missing')
-        : this.withProbeTimeout<HostedProviderProbe['storage']>(
-            async () => (await this.proofStorageService?.checkR2Availability()) ? 'up' : 'down',
-            'down',
-            HOSTED_PROVIDER_TIMEOUT_MS,
-          ),
-    ]).then(([workos, postmark, storage]) => {
-      const value = { workos, postmark, storage };
-      this.providerProbeCache = { expiresAt: Date.now() + 30_000, value };
-      return value;
-    });
-    this.providerProbeInFlight = probe;
-    try {
-      return await probe;
-    } finally {
-      this.providerProbeInFlight = null;
-    }
+    // The outer readiness snapshot already coalesces callers. Probe each
+    // independent provider within the same window rather than serially.
+    const probeProvider = async (
+      configured: boolean,
+      probe: (signal: AbortSignal) => Promise<boolean | undefined>,
+    ): Promise<'up' | 'down' | 'missing'> => {
+      if (!configured) return 'missing';
+      try {
+        return await this.withProbeDeadline(probe, HOSTED_PROVIDER_TIMEOUT_MS) ? 'up' : 'down';
+      } catch {
+        return 'down';
+      }
+    };
+    const [workos, postmark, storage] = await Promise.all([
+      probeProvider(runtime.integrations.workos.configured, async () =>
+        this.workosService?.checkAvailability(HOSTED_PROVIDER_TIMEOUT_MS)),
+      probeProvider(runtime.integrations.postmark.configured, async (signal) => {
+        const response = await fetch('https://api.postmarkapp.com/server', {
+          headers: {
+            Accept: 'application/json',
+            'X-Postmark-Server-Token': String(
+              this.configService.get('POSTMARK_SERVER_TOKEN', ''),
+            ),
+          },
+          signal,
+        });
+        return response.ok;
+      }),
+      probeProvider(runtime.integrations.storage.configured, async () =>
+        this.proofStorageService?.checkR2Availability()),
+    ]);
+    const value: HostedProviderProbe = { workos, postmark, storage };
+    this.providerProbeCache = {
+      expiresAt: Date.now() + 30_000,
+      value,
+    };
+    return value;
   }
 
   private getDiskThresholdPercent() {
@@ -213,8 +228,8 @@ export class HealthController {
   @Get('runtime')
   @Public()
   @SkipThrottle()
-  @ApiOperation({ summary: 'Runtime dependency and worker status' })
-  @ApiResponse({ status: 200, description: 'Runtime dependency summary' })
+  @ApiOperation({ summary: 'Public runtime status and release identity' })
+  @ApiResponse({ status: 200, description: 'Redacted runtime status summary' })
   async runtime() {
     const runtime = this.runtimeStatusService.getSummary();
     const queueRequired = String(this.configService.get('QUEUE_REQUIRED', 'false')) === 'true';
@@ -238,7 +253,7 @@ export class HealthController {
 
     if (this.jobsService) {
       try {
-        const queueStatus = await this.jobsService.getQueueStatus();
+        const queueStatus = await this.getQueueStatusWithDeadline();
         const waiting = queueStatus.waiting || [];
         queue = {
           configured: queueStatus.queueEnabled,
@@ -273,24 +288,11 @@ export class HealthController {
 
     return {
       status: hardFailure ? 'error' : degraded ? 'degraded' : 'ok',
-      runtime,
-      queue,
-      worker: {
-        mode: runtime.worker.mode,
-        state: runtime.worker.state,
-        status: workerStatus,
-        registeredAt: runtime.worker.registeredAt,
-        heartbeatAt: runtime.worker.heartbeatAt,
-        heartbeatAgeMs: workerHeartbeatAgeMs,
-        lastRunStartedAt: runtime.worker.lastRunStartedAt,
-        lastRunCompletedAt: runtime.worker.lastRunCompletedAt,
-        lastRunDurationMs: runtime.worker.lastRunDurationMs,
-        lastFailure: runtime.worker.lastFailure,
-      },
-      optimization: runtime.optimization,
-      auth: {
-        mode: runtime.authMode,
-      },
+      // Keep the SHA for immutable-release verification, but expose no
+      // topology, configuration sources, tenant-wide volume, or raw failures.
+      runtime: { release: { sha: runtime.release.sha } },
+      queue: { status: queue.status },
+      worker: { status: workerStatus },
     };
   }
 
@@ -300,6 +302,37 @@ export class HealthController {
   @ApiOperation({ summary: 'Readiness truth for launch-critical dependencies' })
   @ApiResponse({ status: 200, description: 'Readiness details' })
   async readiness(@Res({ passthrough: true }) response: Response) {
+    const snapshot = await this.getReadinessSnapshot();
+    response.status(snapshot.httpStatus);
+    return snapshot.body;
+  }
+
+  private async getReadinessSnapshot(): Promise<ReadinessSnapshot> {
+    if (this.readinessSnapshotCache?.expiresAt > Date.now()) {
+      return this.readinessSnapshotCache.value;
+    }
+    if (this.readinessProbeInFlight) {
+      return this.readinessProbeInFlight;
+    }
+
+    const probe = this.calculateReadiness().then((value) => {
+      this.readinessSnapshotCache = {
+        expiresAt: Date.now() + READINESS_SNAPSHOT_TTL_MS,
+        value,
+      };
+      return value;
+    });
+    this.readinessProbeInFlight = probe;
+    try {
+      return await probe;
+    } finally {
+      if (this.readinessProbeInFlight === probe) {
+        this.readinessProbeInFlight = null;
+      }
+    }
+  }
+
+  private async calculateReadiness(): Promise<ReadinessSnapshot> {
     const runtime = this.runtimeStatusService.getSummary();
     const nodeEnv = this.configService.get('NODE_ENV', 'development');
     const hostedEnvironment = ['staging', 'production'].includes(nodeEnv);
@@ -309,15 +342,13 @@ export class HealthController {
         this.configService.get('ROUTING_SERVICE_HOSTPORT'),
     );
 
-    const databaseProbe = this.withProbeTimeout(
-      async () => {
-        await this.db.pingCheck('database');
-        return { configured: true, required: true, status: 'up' };
-      },
-      { configured: true, required: true, status: 'down' },
-    );
+    const databaseProbe = this.withProbeDeadline(
+      () => this.db.pingCheck('database'), READINESS_PROBE_TIMEOUT_MS,
+    )
+      .then(() => ({ configured: true, required: true, status: 'up' }))
+      .catch(() => ({ configured: true, required: true, status: 'down' }));
 
-    const routingProbe = this.withProbeTimeout(async () => {
+    const routingProbe = (async () => {
       if (!routingConfigured && !hostedEnvironment) {
         return {
           configured: false,
@@ -332,18 +363,22 @@ export class HealthController {
           status: 'missing',
         };
       }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), READINESS_PROBE_TIMEOUT_MS);
       try {
-        const routingUrl = resolveRoutingServiceUrl(this.configService);
-        const routingResponse = await fetch(`${routingUrl}/health`, {
-          headers: routingServiceAuthHeaders(this.configService),
-          signal: controller.signal,
-        });
+        const ready = await this.withProbeDeadline(async (signal) => {
+          const routingUrl = resolveRoutingServiceUrl(this.configService);
+          const routingResponse = await fetch(`${routingUrl}${hostedEnvironment ? '/health/readiness' : '/health'}`, {
+            headers: routingServiceAuthHeaders(this.configService),
+            signal,
+          });
+          if (!routingResponse.ok) return false;
+          if (!hostedEnvironment) return true;
+          const routingHealth = await routingResponse.json() as { matrixMode?: unknown };
+          return routingHealth?.matrixMode === 'road_network';
+        }, READINESS_PROBE_TIMEOUT_MS);
         return {
           configured: true,
           required: hostedEnvironment,
-          status: routingResponse.ok ? 'up' : 'down',
+          status: ready ? 'up' : 'down',
         };
       } catch {
         return {
@@ -351,48 +386,35 @@ export class HealthController {
           required: hostedEnvironment,
           status: 'down',
         };
-      } finally {
-        clearTimeout(timer);
       }
-    }, { configured: routingConfigured, required: hostedEnvironment, status: 'down' });
+    })();
 
+    const queueRequired = String(this.configService.get('QUEUE_REQUIRED', 'false')) === 'true';
     const queueConfigured = Boolean(
       this.configService.get('REDIS_URL') || this.configService.get('REDIS_HOST'),
     );
-    const queueRequired = String(this.configService.get('QUEUE_REQUIRED', 'false')) === 'true';
-    const queueProbe = this.jobsService
-      ? this.withProbeTimeout(
-          async () => {
-            const queue = await this.jobsService.getQueueStatus();
-            return {
-              configured: queue.queueEnabled,
-              required: queueRequired,
-              status: queue.queueEnabled ? 'up' : 'disabled',
-            };
-          },
-          { configured: queueConfigured, required: queueRequired, status: 'down' },
-        )
-      : Promise.resolve({
-          configured: queueConfigured,
+    const queueProbe = (async () => {
+      if (!this.jobsService) {
+        return { configured: queueConfigured, required: queueRequired, status: 'unknown' };
+      }
+      try {
+        const queue = await this.getQueueStatusWithDeadline();
+        return {
+          configured: queue.queueEnabled,
           required: queueRequired,
-          status: 'unknown',
-        });
+          status: queue.queueEnabled ? 'up' : 'disabled',
+        };
+      } catch {
+        return { configured: queueConfigured, required: queueRequired, status: 'down' };
+      }
+    })();
 
     const [
-      notificationsOverview,
-      platformOverview,
       database,
       redis,
       routingService,
       providerProbe,
     ] = await Promise.all([
-      this.withProbeTimeout(async () => this.notificationsService?.getOverview() ?? null, null),
-      this.withProbeTimeout(
-        async () => this.platformService?.getOverview(
-          this.configService.get('DEFAULT_ORGANIZATION_ID', 'default'),
-        ) ?? null,
-        null,
-      ),
       databaseProbe,
       queueProbe,
       routingProbe,
@@ -462,22 +484,21 @@ export class HealthController {
     const launchWarnings = Object.entries(dependencies)
       .filter(([, state]) => !state.configured)
       .map(([name]) => `${name} is not configured`);
-    const status = missingCritical.length > 0 ? 'error' : 'ok';
-
-    response.status(
-      missingCritical.length > 0
+    const status: 'ok' | 'error' = missingCritical.length > 0 ? 'error' : 'ok';
+    return {
+      httpStatus: missingCritical.length > 0
         ? HttpStatus.SERVICE_UNAVAILABLE
         : HttpStatus.OK,
-    );
-
-    return {
-      status,
-      runtime,
-      dependencies,
-      notifications: notificationsOverview,
-      platform: platformOverview,
-      missingCritical,
-      launchWarnings,
+      body: {
+        status,
+        dependencies: Object.fromEntries(Object.entries(dependencies).map(([name, dependency]) => [name, {
+          configured: Boolean(dependency.configured),
+          required: Boolean(dependency.required),
+          status: String(dependency.status),
+        }])),
+        missingCritical,
+        launchWarnings,
+      },
     };
   }
 }

@@ -26,6 +26,8 @@ import {
   SchoolOutlined,
 } from '@mui/icons-material';
 import type { TrainingModule, TrainingProgress } from '@shared/contracts';
+import { currentTrainingChapter } from '@shared/contracts';
+import { useGuideVideoTarget } from '../services/useGuideVideoTarget';
 import { Link as RouterLink, useParams } from '../router';
 import { PageHeader } from '../components/PageHeader';
 import { SurfacePanel } from '../components/SurfacePanel';
@@ -71,9 +73,8 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
   return (
     <Box data-testid="academy-overview-page">
       <PageHeader
-        eyebrow="TROVAN ACADEMY"
-        title="Launch one route day at a time"
-        subtitle="Short lessons, exact workspace tasks, and persisted readiness evidence for a customer-led implementation."
+        title="Academy"
+        subtitle="Short lessons and practical guides for your team."
         actions={<Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
           <Button component={RouterLink} to="/academy/guide" startIcon={<MenuBookOutlined />} variant="contained">Open written guide</Button>
           <Button component="a" href="/downloads/trovan-customer-launch-docket-v1.zip" startIcon={<DownloadOutlined />} variant="outlined">Download launch docket</Button>
@@ -100,11 +101,11 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
                       color: complete ? 'success.dark' : trovanColors.copper[600],
                     }}
                   >
-                    {complete ? <CheckCircleOutlined /> : <Typography sx={{ fontWeight: 950 }}>{index + 1}</Typography>}
+                    {complete ? <CheckCircleOutlined /> : <Typography sx={{ fontWeight: 600 }}>{index + 1}</Typography>}
                   </Box>
                   <Box sx={{ flex: 1, minWidth: 0 }}>
                     <Stack direction="row" spacing={0.7} useFlexGap flexWrap="wrap" alignItems="center">
-                      <Typography variant="h6" sx={{ fontWeight: 900 }}>{module.title}</Typography>
+                      <Typography variant="h6" sx={{ fontWeight: 600 }}>{module.title}</Typography>
                       <Chip size="small" label={trackLabels[module.track]} variant="outlined" />
                       {module.required ? <Chip size="small" label="Required" color="warning" /> : <Chip size="small" label="Optional" />}
                     </Stack>
@@ -137,9 +138,9 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
             <Stack spacing={1.2}>
               <Box>
                 <Typography variant="overline" color="text.secondary">Launch readiness</Typography>
-                <Typography variant="h4" sx={{ fontWeight: 950 }}>{percent}%</Typography>
+                <Typography variant="h4" sx={{ fontWeight: 600 }}>{percent}%</Typography>
               </Box>
-              <LinearProgress variant="determinate" value={percent} sx={{ height: 8, borderRadius: 99 }} />
+              <LinearProgress aria-label="Training and workspace readiness" variant={readiness ? 'determinate' : 'indeterminate'} value={percent} sx={{ height: 8, borderRadius: 99 }} />
               <Typography variant="body2" color="text.secondary">
                 {readiness ? `${readiness.completedSteps} of ${readiness.totalSteps} training and workspace steps complete.` : 'Checking persisted readiness evidence…'}
               </Typography>
@@ -164,7 +165,7 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
 
           {canManage ? (
             <SurfacePanel variant="panel" padding={1.6}>
-              <Typography variant="h6" sx={{ fontWeight: 900 }}>Customer Champion</Typography>
+              <Typography variant="h6" sx={{ fontWeight: 600 }}>Customer Champion</Typography>
               <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, mb: 1.2 }}>
                 Assign one Owner or Admin to own preparation, internal training, and the practice route.
               </Typography>
@@ -187,7 +188,7 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
           ) : null}
 
           <SurfacePanel variant="panel" padding={1.6}>
-            <Typography variant="h6" sx={{ fontWeight: 900 }}>Standard support boundary</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 600 }}>Standard support boundary</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.65 }}>
               Academy, docket, best-effort support, and one readiness review are included. Data cleanup, custom integrations, onsite work, and live team training are separately scoped.
             </Typography>
@@ -204,10 +205,12 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
 function AcademyLesson({ module, progress }: { module: TrainingModule; progress?: TrainingProgress }) {
   const updateMutation = useUpdateOnboardingProgressMutation();
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  useGuideVideoTarget(videoRef, module);
   const [answers, setAnswers] = useState<Record<string, number>>({});
   const [signoff, setSignoff] = useState(false);
   const [result, setResult] = useState<{ score: number; passed: boolean } | null>(null);
-  const [activeChapterStart, setActiveChapterStart] = useState<number | null>(null);
+  const [activeChapterStart, setActiveChapterStart] = useState<number | null>(0);
+  const [playbackHint, setPlaybackHint] = useState('');
 
   useEffect(() => {
     if (!progress && !updateMutation.isPending && !updateMutation.isSuccess) {
@@ -234,7 +237,8 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
     if (!video) return;
     setActiveChapterStart(startSeconds);
     video.currentTime = startSeconds;
-    void video.play();
+    setPlaybackHint('');
+    void video.play().catch(() => setPlaybackHint('Use the video play control to continue, or follow the written steps.'));
   };
 
   return (
@@ -267,6 +271,8 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
               controls
               playsInline
               preload="metadata"
+              onTimeUpdate={(event) => setActiveChapterStart(currentTrainingChapter(module.videoChapters, event.currentTarget.currentTime))}
+              onPlay={() => setPlaybackHint('')}
               poster={module.posterSrc}
               aria-label={`${module.title} training video`}
               sx={{ display: 'block', width: '100%', aspectRatio: '16 / 9', bgcolor: '#050505' }}
@@ -277,6 +283,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
             </Box>
             <Box sx={{ p: 1.2, bgcolor: '#111f2c' }}>
               <Typography variant="overline" sx={{ color: 'rgba(255,248,237,.68)' }}>Video chapters</Typography>
+              {playbackHint && <Typography role="status" sx={{ color: '#FFF8ED' }}>{playbackHint}</Typography>}
               <Stack direction="row" spacing={0.7} useFlexGap flexWrap="wrap" sx={{ mt: 0.45 }}>
                 {module.videoChapters.map((chapter) => (
                   <Button
@@ -296,7 +303,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
 
           {module.article.map((section) => (
             <SurfacePanel key={section.heading} variant="panel" padding={1.7}>
-              <Typography variant="h5" sx={{ fontWeight: 900 }}>{section.heading}</Typography>
+              <Typography variant="h5" sx={{ fontWeight: 600 }}>{section.heading}</Typography>
               <Typography color="text.secondary" sx={{ mt: 0.8, lineHeight: 1.7 }}>{section.body}</Typography>
               {section.steps?.length ? (
                 <Box component="ol" sx={{ pl: 2.5, mb: 0, '& li': { mb: 0.7, pl: 0.4 } }}>
@@ -312,7 +319,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
           <SurfacePanel variant="panel" padding={1.6}>
             <Stack direction="row" spacing={1} alignItems="center">
               <PlayCircleOutline sx={{ color: trovanColors.copper[600] }} />
-              <Typography variant="h6" sx={{ fontWeight: 900 }}>Do this now</Typography>
+              <Typography variant="h6" sx={{ fontWeight: 600 }}>Do this now</Typography>
             </Stack>
             <Typography sx={{ mt: 0.8 }}>{module.task.completionHint}</Typography>
             <Button component={RouterLink} to={module.task.href} variant="contained" fullWidth endIcon={<ArrowForwardOutlined />} sx={{ mt: 1.3 }}>
@@ -323,7 +330,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
           <SurfacePanel variant="panel" padding={1.6}>
             <Stack direction="row" spacing={1} alignItems="center">
               <SchoolOutlined sx={{ color: trovanColors.copper[600] }} />
-              <Typography variant="h6" sx={{ fontWeight: 900 }}>Knowledge check</Typography>
+              <Typography variant="h6" sx={{ fontWeight: 600 }}>Knowledge check</Typography>
             </Stack>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
               Score {module.knowledgeCheck.passingScore}% or better to complete this lesson.
@@ -332,7 +339,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
             <Stack spacing={1.5}>
               {module.knowledgeCheck.questions.map((question, index) => (
                 <Box key={question.id}>
-                  <Typography sx={{ fontWeight: 850 }}>{index + 1}. {question.prompt}</Typography>
+                  <Typography sx={{ fontWeight: 600 }}>{index + 1}. {question.prompt}</Typography>
                   <RadioGroup
                     value={answers[question.id] ?? ''}
                     onChange={(event) => setAnswers((current) => ({ ...current, [question.id]: Number(event.target.value) }))}
@@ -383,5 +390,5 @@ export default function AcademyPage() {
   if (moduleKey === 'guide') return <AcademyGuidePage modules={modules} />;
   const module = modules.find((item) => item.key === moduleKey);
   if (!module) return <Alert severity="warning">This lesson is not available for your current role. <Button component={RouterLink} to="/academy">Return to Academy</Button></Alert>;
-  return <AcademyLesson module={module} progress={currentProgress(progress, module)} />;
+  return <AcademyLesson key={module.key} module={module} progress={currentProgress(progress, module)} />;
 }

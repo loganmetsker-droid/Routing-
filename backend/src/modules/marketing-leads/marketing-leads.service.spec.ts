@@ -30,15 +30,22 @@ function createHarness(existing: MarketingLead | null = null) {
     save,
     find: vi.fn(async () => []),
   } as unknown as Repository<MarketingLead>;
+  const manager = {
+    query: vi.fn(async () => []),
+    getRepository: vi.fn(() => repository),
+    transaction: vi.fn(),
+  };
+  manager.transaction.mockImplementation(async (operation: (tx: typeof manager) => Promise<unknown>) => operation(manager));
+  Object.defineProperty(repository, 'manager', { value: manager });
   const config = {
     get: vi.fn(() => undefined),
   } as unknown as ConfigService;
-  return { service: new MarketingLeadsService(repository, config), repository, save };
+  return { service: new MarketingLeadsService(repository, config), repository, save, manager };
 }
 
 describe('MarketingLeadsService', () => {
   it('persists a validated lead before marking unconfigured notification delivery as skipped', async () => {
-    const { service, repository, save } = createHarness();
+    const { service, repository, save, manager } = createHarness();
 
     const result = await service.create(validLead);
 
@@ -48,6 +55,11 @@ describe('MarketingLeadsService', () => {
       status: 'new',
       notificationStatus: 'pending',
     }));
+    expect(manager.transaction).toHaveBeenCalledTimes(1);
+    expect(manager.query).toHaveBeenCalledWith(
+      'SELECT pg_advisory_xact_lock($1::integer, $2::integer)',
+      [expect.any(Number), expect.any(Number)],
+    );
     expect(save).toHaveBeenCalledTimes(2);
     expect(result).toEqual({
       id: 'lead-1',
@@ -56,7 +68,7 @@ describe('MarketingLeadsService', () => {
     });
   });
 
-  it('deduplicates repeated submissions from the same email during the safety window', async () => {
+  it('deduplicates only an exact repeat of a new lead during the safety window', async () => {
     const existing = {
       id: 'lead-existing',
       workEmail: validLead.workEmail,
@@ -66,6 +78,20 @@ describe('MarketingLeadsService', () => {
 
     const result = await service.create(validLead);
 
+    expect(repository.findOne).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        workEmail: validLead.workEmail,
+        name: validLead.name,
+        company: validLead.company,
+        fleetSize: validLead.fleetSize,
+        exactFleetSize: validLead.exactFleetSize,
+        requestType: validLead.requestType,
+        notes: validLead.notes,
+        source: validLead.source,
+        pagePath: validLead.pagePath,
+        status: 'new',
+      }),
+    }));
     expect(repository.create).not.toHaveBeenCalled();
     expect(save).not.toHaveBeenCalled();
     expect(result).toEqual({
@@ -73,6 +99,19 @@ describe('MarketingLeadsService', () => {
       duplicate: true,
       notificationStatus: 'sent',
     });
+  });
+
+  it('does not suppress a repeat when the earlier operator notification failed', async () => {
+    const { service, repository, save } = createHarness({
+      id: 'lead-failed',
+      notificationStatus: 'failed',
+    } as MarketingLead);
+
+    const result = await service.create(validLead);
+
+    expect(repository.create).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({ id: 'lead-1', duplicate: false, notificationStatus: 'skipped' });
   });
 
   it('quietly accepts honeypot submissions without writing them', async () => {

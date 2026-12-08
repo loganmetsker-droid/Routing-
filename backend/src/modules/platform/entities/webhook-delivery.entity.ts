@@ -38,6 +38,18 @@ export class WebhookDelivery {
   @Column({ type: 'int', default: 0 })
   attempts: number;
 
+  @Column({ name: 'service_access_version', type: 'int', default: 0 })
+  serviceAccessVersion: number;
+
+  @Column({ name: 'delivery_mode', type: 'varchar', length: 8, default: 'dispatch' })
+  deliveryMode: 'dispatch' | 'replay';
+
+  @Column({ name: 'lease_token', type: 'uuid', nullable: true })
+  leaseToken?: string | null;
+
+  @Column({ name: 'lease_expires_at', type: 'timestamptz', nullable: true })
+  leaseExpiresAt?: Date | null;
+
   @Column({ name: 'response_status', type: 'int', nullable: true })
   responseStatus?: number | null;
 

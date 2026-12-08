@@ -13,6 +13,14 @@ import {
 import { previewState } from '../../../services/api.preview';
 
 describe('routeRunsApi driver execution contracts', () => {
+  it.each([undefined, { id: 'another-route' }])('rejects a detail response without the requested identity: %j', async (routeRun) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ data: { routeRun } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )));
+    await expect(getRouteRunDetail('route-1')).rejects.toMatchObject({ status: 502 });
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -106,6 +114,28 @@ describe('routeRunsApi driver execution contracts', () => {
     expect(detail.proofArtifacts[0].metadata?.signerName).toBe('Jordan Receiver');
     expect(detail.messages?.[0].body).toBe('Check in at the dock.');
     expect(detail.vehicleOperatingRules?.[0].label).toBe('Glass securement');
+  });
+
+  it('preserves unknown proof requirements instead of inferring not-required success', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      data: {
+        routeRun: { id: 'route-unknown', status: 'planned' },
+        stops: [{
+          id: 'stop-unknown', routeId: 'route-unknown', jobId: 'job-1',
+          jobStopId: 'job-stop-1', stopSequence: 1, status: 'PENDING',
+        }],
+        exceptions: [], stopEvents: [], proofArtifacts: [], notificationDeliveries: [],
+      },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+
+    const detail = await getRouteRunDetail('route-unknown');
+
+    expect(detail.stops[0].proofRequired).toBeNull();
+    expect(detail.stops[0].proofStatus?.proofRequired).toBeNull();
+    expect(detail.stops[0].proofStatus?.requiredProofComplete).toBe(false);
+    expect(detail.stops[0].proofRequirements).toEqual({
+      signature: 'unknown', bol: 'unknown', documents: 'unknown',
+    });
   });
 
   it('calls the route message endpoints and read receipt endpoint', async () => {
@@ -262,6 +292,8 @@ describe('routeRunsApi driver execution contracts', () => {
       __TROVAN_LOCAL_DEMO_PREVIEW__: true,
     } as unknown as Window & typeof globalThis);
     const before = await getRouteRunDetail('route-alpha-001');
+    expect(before.stops.every((item) => item.proofRequirements?.bol === 'optional' &&
+      item.proofRequirements?.documents === 'optional')).toBe(true);
     const stop = before.stops[0];
 
     await markRouteRunStopServiced(stop.id);

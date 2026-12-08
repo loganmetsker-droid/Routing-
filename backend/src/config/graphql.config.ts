@@ -57,10 +57,9 @@ export const graphqlConfig = (
   // CORS
 
 
-  // This service has no GraphQL subscription resolvers. Keep both protocols
-  // disabled so enabling the compatibility API does not open an unused socket.
+  // This service has no GraphQL subscription resolvers. Keep the supported
+  // protocol disabled so enabling the compatibility API opens no socket.
   subscriptions: {
     'graphql-ws': false,
-    'subscriptions-transport-ws': false,
   },
 });

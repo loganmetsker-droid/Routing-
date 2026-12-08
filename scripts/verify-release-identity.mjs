@@ -1,48 +1,89 @@
 import { pathToFileURL } from 'node:url';
+import { makeReleaseFetch } from './protected-staging-fetch.mjs';
+import { readBackendReleaseSha } from './backend-health-contract.mjs';
+
+const shaPattern = /^[0-9a-f]{40}$/;
+const reportedSha = value => typeof value === 'string' && shaPattern.test(value) ? value : 'unknown';
 
 export function evaluateReleaseIdentity({
   expectedSha,
   backendRuntime,
   routingHealth,
   frontendHtml,
+  staffHtml,
 }) {
+  const releaseMeta = /<meta\s+name=["']trovan-release-sha["']\s+content=["']([0-9a-f]{40})["']/i;
   const frontendMatch = String(frontendHtml || '').match(
-    /<meta\s+name=["']trovan-release-sha["']\s+content=["']([0-9a-f]{40})["']/i,
+    releaseMeta,
   );
+  const staffMatch = String(staffHtml || '').match(releaseMeta);
   const observed = {
-    backend: backendRuntime?.runtime?.release?.sha || 'unknown',
-    routing: routingHealth?.releaseSha || 'unknown',
-    frontend: frontendMatch?.[1] || 'unknown',
+    backend: reportedSha(readBackendReleaseSha(backendRuntime)),
+    routing: reportedSha(routingHealth?.releaseSha),
+    frontend: reportedSha(frontendMatch?.[1]),
+    staff: reportedSha(staffMatch?.[1]),
   };
   return {
-    ok: Object.values(observed).every((sha) => sha === expectedSha),
+    ok: shaPattern.test(expectedSha) && Object.values(observed).every((sha) => sha === expectedSha),
     expectedSha,
     observed,
   };
 }
 
-async function fetchJson(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-  if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}`);
-  return response.json();
-}
-
-async function fetchText(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-  if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}`);
-  return response.text();
+async function fetchIdentity(surface, url, releaseFetch, mode) {
+  let response;
+  try {
+    response = await releaseFetch(url, {
+      signal: AbortSignal.timeout(10_000),
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache' },
+    });
+  } catch {
+    throw new Error(`${surface} release identity request failed`);
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`${surface} release identity returned HTTP ${response.status}`);
+  }
+  try {
+    return await (mode === 'json' ? response.json() : response.text());
+  } catch {
+    throw new Error(`${surface} release identity response was unreadable`);
+  }
 }
 
 async function main() {
+  const args = process.argv.slice(2);
+  const once = args.length === 1 && args[0] === '--once';
+  if (args.length && !once) throw new Error('Expected no arguments or --once');
   const expectedSha = String(process.env.RELEASE_SHA || '').trim();
   const backendUrl = String(process.env.BACKEND_URL || '').trim().replace(/\/+$/, '');
   const routingUrl = String(process.env.ROUTING_SERVICE_URL || '').trim().replace(/\/+$/, '');
   const frontendUrl = String(process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
-  if (!/^[0-9a-f]{40}$/.test(expectedSha)) {
+  const staffUrl = String(process.env.STAFF_FRONTEND_URL || '').trim().replace(/\/+$/, '');
+  if (!shaPattern.test(expectedSha)) {
     throw new Error('RELEASE_SHA must be a full lowercase 40-character commit SHA');
   }
-  if (!backendUrl || !routingUrl || !frontendUrl) {
-    throw new Error('BACKEND_URL, ROUTING_SERVICE_URL, and FRONTEND_URL are required');
+  if (!backendUrl || !routingUrl || !frontendUrl || !staffUrl) {
+    throw new Error('BACKEND_URL, ROUTING_SERVICE_URL, FRONTEND_URL, and STAFF_FRONTEND_URL are required');
+  }
+  const releaseFetch = makeReleaseFetch([backendUrl, routingUrl, frontendUrl, staffUrl]);
+  const observe = async () => {
+    const [backendRuntime, routingHealth, frontendHtml, staffHtml] = await Promise.all([
+      fetchIdentity('Backend', `${backendUrl}/api/health/runtime`, releaseFetch, 'json'),
+      fetchIdentity('Optimizer', `${routingUrl}/health`, releaseFetch, 'json'),
+      fetchIdentity('Customer frontend', frontendUrl, releaseFetch, 'text'),
+      fetchIdentity('Staff frontend', staffUrl, releaseFetch, 'text'),
+    ]);
+    return evaluateReleaseIdentity({ expectedSha, backendRuntime, routingHealth, frontendHtml, staffHtml });
+  };
+  if (once) {
+    const observation = await observe();
+    if (!observation.ok) {
+      throw new Error(`Release identity did not match during the final check: ${JSON.stringify(observation)}`);
+    }
+    console.log(JSON.stringify(observation, null, 2));
+    return;
   }
 
   const timeoutMs = Math.max(
@@ -53,17 +94,7 @@ async function main() {
   let last = null;
   while (Date.now() < deadline) {
     try {
-      const [backendRuntime, routingHealth, frontendHtml] = await Promise.all([
-        fetchJson(`${backendUrl}/health/runtime`),
-        fetchJson(`${routingUrl}/health`),
-        fetchText(frontendUrl),
-      ]);
-      last = evaluateReleaseIdentity({
-        expectedSha,
-        backendRuntime,
-        routingHealth,
-        frontendHtml,
-      });
+      last = await observe();
       if (last.ok) {
         console.log(JSON.stringify(last, null, 2));
         return;

@@ -1,10 +1,13 @@
 import { spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createPlaywrightPreviewPlan, writePlaywrightPreviewMetadata } from './playwright-preview-plan.mjs';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const host = process.env.PLAYWRIGHT_HOST || '127.0.0.1';
-const frontendPort = process.env.PLAYWRIGHT_FRONTEND_PORT || '5185';
+const previewPlan = createPlaywrightPreviewPlan(
+  rootDir, process.env.PLAYWRIGHT_FRONTEND_PORT || '5185', process.env.PLAYWRIGHT_HOST || '127.0.0.1',
+);
+const { host, port: frontendPort } = previewPlan;
 const mockApiPort = process.env.PLAYWRIGHT_MOCK_API_PORT || '3001';
 const mockApiUrl = `http://${host}:${mockApiPort}`;
 const frontendUrl = `http://${host}:${frontendPort}`;
@@ -127,27 +130,18 @@ if (!(await isReachable(frontendUrl))) {
   await run(
     'vite-build',
     process.execPath,
-    ['../node_modules/vite/bin/vite.js', 'build', '--mode', 'test'],
+    previewPlan.buildArgs,
     {
       cwd: resolve(rootDir, 'frontend'),
       env: frontendEnv,
     },
   );
+  writePlaywrightPreviewMetadata(previewPlan);
 
   start(
     'vite',
     process.execPath,
-    [
-      '../node_modules/vite/bin/vite.js',
-      'preview',
-      '--mode',
-      'test',
-      '--host',
-      host,
-      '--port',
-      frontendPort,
-      '--strictPort',
-    ],
+    previewPlan.previewArgs,
     {
       cwd: resolve(rootDir, 'frontend'),
       env: frontendEnv,

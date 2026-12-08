@@ -17,6 +17,8 @@ vi.mock('./api.session', () => ({ apiFetch }));
 import {
   batchMoveRoutePlanStops,
   buildPreviewDriverFamiliarityResponse,
+  getPlanner,
+  publishRoutePlan,
   getRoutePlanDriverFamiliarity,
   insertJobIntoRoutePlan,
 } from './plannerApi';
@@ -24,6 +26,33 @@ import {
 describe('plannerApi planning mutation contracts', () => {
   beforeEach(() => {
     apiFetch.mockReset();
+  });
+
+  it('normalizes a backend-published plan for the workspace', async () => {
+    apiFetch.mockResolvedValue(new Response(JSON.stringify({
+      routePlan: { id: 'plan-1', serviceDate: '2026-08-04', status: 'PUBLISHED', objective: 'balanced' },
+      groups: [],
+      stops: [],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    const result = await getPlanner('2026-08-04');
+
+    expect(result.plan?.status).toBe('published');
+  });
+
+  it('reads a confirmed publish from the production API response envelope', async () => {
+    apiFetch.mockResolvedValue(new Response(JSON.stringify({
+      data: {
+        ok: true,
+        routePlan: { id: 'plan-1', serviceDate: '2026-08-04', status: 'PUBLISHED', objective: 'balanced' },
+        items: [{ id: 'route-1' }],
+        total: 1,
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    const result = await publishRoutePlan('plan-1');
+
+    expect(result).toMatchObject({ ok: true, routePlan: { id: 'plan-1', status: 'PUBLISHED' }, routeRuns: [{ id: 'route-1' }] });
   });
 
   it('posts a job insertion to the selected route-plan group', async () => {
@@ -56,7 +85,7 @@ describe('plannerApi planning mutation contracts', () => {
         body: JSON.stringify({ jobId: 'job-1', targetSequence: 4 }),
       },
     );
-    expect(result.plan).toMatchObject({ id: 'plan-1', status: 'DRAFT' });
+    expect(result.plan).toMatchObject({ id: 'plan-1', status: 'draft' });
     expect(result.groups).toHaveLength(1);
   });
 
@@ -95,7 +124,7 @@ describe('plannerApi planning mutation contracts', () => {
         }),
       },
     );
-    expect(result.plan).toMatchObject({ id: 'plan-1', status: 'DRAFT' });
+    expect(result.plan).toMatchObject({ id: 'plan-1', status: 'draft' });
     expect(result.groups[0]?.id).toBe('group-2');
   });
 
