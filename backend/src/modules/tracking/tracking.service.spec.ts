@@ -1,6 +1,8 @@
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import { TrackingService } from './tracking.service';
+import { TelemetryAdmissionService } from './telemetry-admission.service';
+import type { Repository } from 'typeorm';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Telemetry } from './entities/telemetry.entity';
 import { Driver } from '../drivers/entities/driver.entity';
@@ -17,6 +19,12 @@ function repo(overrides: Record<string, unknown> = {}) {
     count: vi.fn(),
     ...overrides,
   } as any;
+}
+
+// These service fixtures share driver identifiers, not a Redis admission bucket.
+// Use the real limiter per fixture; the Redis suite covers cross-instance quotas.
+function trackingService(telemetry: Repository<Telemetry>, vehicles: Repository<Vehicle>, drivers: Repository<Driver>) {
+  return new TrackingService(telemetry, vehicles, drivers, new TelemetryAdmissionService({ production: false }));
 }
 
 function ingestFixture(existingTimestamps: string[] = []) {
@@ -73,7 +81,7 @@ function ingestFixture(existingTimestamps: string[] = []) {
   const driverRepository = repo({ findOne: vi.fn(async () => ({
     id: 'driver-1', organizationId: 'org-1', email: 'driver@example.test', currentVehicleId: 'vehicle-1',
   })) });
-  const service = new TrackingService(telemetryRepository, vehicleRepository, driverRepository);
+  const service = trackingService(telemetryRepository, vehicleRepository, driverRepository);
   const actor = { email: 'driver@example.test', organizationId: 'org-1', roles: ['DRIVER'] };
   return { service, actor, vehicle, telemetryRows, manager, transactionVehicleRepository,
     transactionOrganizationRepository, transactionAccessRepository,
@@ -90,7 +98,7 @@ describe('TrackingService telemetry ingest authorization', () => {
   ])('rejects impossible GPS coordinates before writing telemetry: %j', async ({ lat, lng }) => {
     const vehicleRepository = repo();
     const telemetryRepository = repo();
-    const service = new TrackingService(telemetryRepository, vehicleRepository, repo());
+    const service = trackingService(telemetryRepository, vehicleRepository, repo());
     await expect(service.ingestTelemetry({ vehicleId: 'vehicle-1', lat, lng, organizationId: 'org-1' }))
       .rejects.toBeInstanceOf(BadRequestException);
     expect(vehicleRepository.update).not.toHaveBeenCalled();
@@ -246,7 +254,7 @@ describe('TrackingService telemetry ingest authorization', () => {
   });
 
   it('denies a driver ingesting telemetry for an unassigned vehicle', async () => {
-    const service = new TrackingService(
+    const service = trackingService(
       repo(),
       repo({
         findOne: vi.fn(async () => ({ id: 'vehicle-2', organizationId: 'org-1' })),
@@ -279,7 +287,7 @@ describe('TrackingService telemetry ingest authorization', () => {
   });
 
   it('denies operator location spoofing unless explicitly enabled', async () => {
-    const service = new TrackingService(
+    const service = trackingService(
       repo(),
       repo({
         findOne: vi.fn(async () => ({ id: 'vehicle-1', organizationId: 'org-1' })),
@@ -338,7 +346,7 @@ describe('TrackingService vehicle history', () => {
     const vehicleRepository = repo({
       findOne: vi.fn(async () => ({ id: 'vehicle-1', organizationId: 'org-1' })),
     });
-    const service = new TrackingService(
+    const service = trackingService(
       repo({ createQueryBuilder: vi.fn(() => query) }),
       vehicleRepository,
       repo(),
@@ -371,7 +379,7 @@ describe('TrackingService vehicle history', () => {
 
   it('does not query telemetry when the scoped vehicle is unavailable', async () => {
     const telemetryRepository = repo({ createQueryBuilder: vi.fn() });
-    const service = new TrackingService(
+    const service = trackingService(
       telemetryRepository,
       repo({ findOne: vi.fn(async () => null) }),
       repo(),
@@ -394,7 +402,7 @@ describe('TrackingService vehicle history', () => {
       getRawMany: vi.fn(async () => []),
     };
     const telemetryRepository = repo({ createQueryBuilder: vi.fn(() => query) });
-    const service = new TrackingService(telemetryRepository, repo(), repo());
+    const service = trackingService(telemetryRepository, repo(), repo());
 
     await service.getLatestVehicleLocations();
 
