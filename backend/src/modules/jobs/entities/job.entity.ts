@@ -4,6 +4,7 @@ import {
   Column,
   CreateDateColumn,
   UpdateDateColumn,
+  VersionColumn,
   DeleteDateColumn,
   Index,
   JoinColumn,
@@ -216,6 +217,11 @@ export class Job {
   @Field({ nullable: true })
   assignedRouteId?: string;
 
+  // A service-state transition permanently removes existing work from the
+  // minute-based auto-dispatch queue. An explicit dispatch may still use it.
+  @Column({ name: 'auto_dispatch_held_at', type: 'timestamptz', nullable: true })
+  autoDispatchHeldAt?: Date | null;
+
   // Multi-day job support
   @Column({
     name: 'start_date',
@@ -291,6 +297,10 @@ export class Job {
   @UpdateDateColumn({ name: 'updated_at' })
   @Field()
   updatedAt: Date;
+
+  @VersionColumn({ type: 'int', default: 1 })
+  @Field(() => Int)
+  revision: number;
 
   @DeleteDateColumn({ name: 'deleted_at' })
   deletedAt?: Date;

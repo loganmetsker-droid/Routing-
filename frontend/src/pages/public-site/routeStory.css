@@ -1,0 +1,58 @@
+/* The public homepage's sample is a schematic, never a live fleet map. */
+.route-story { min-width: 0; margin: 0; background: #17232c; color: #f6f2eb; overflow: hidden; border-radius: 3px; }
+.route-story-title { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:.25rem .8rem; padding: 1rem clamp(1rem,2vw,1.65rem); border-bottom:1px solid #394951; }
+.route-story-title strong { font-size:1.1rem; font-weight:600; letter-spacing:-.02em; }
+.route-story-title > span { color:#bdc8c9; font-size:.81rem; }
+.route-story-drawing { display:block; width:100%; height:auto; background:#17232c; }
+#story-blocks rect {fill:#293640}
+.route-story-controls { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); padding:0; border:0; margin:0; min-width:0; background:#223039; }
+.route-story-controls legend {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);}
+.route-story-controls label {position:relative; display:grid; min-width:0; cursor:pointer;}
+.route-story-controls input {position:absolute; width:1px; height:1px; margin:0; opacity:0;}
+.route-story-controls label > span { min-height:46px; display:flex; align-items:center; justify-content:center; gap:.45rem; font-size:.95rem; font-weight:560; color:#d2dcdf; border-block:1px solid #4c585e; }
+.route-story-controls label + label > span {border-inline-start:1px solid #4c585e;}
+.route-story-controls small {font-size:.71rem; font-variant-numeric:tabular-nums;}
+.route-story-controls input:checked + span {background:#f5c49c; color:#25201c; border-color:#f5c49c;}
+.route-story-controls label:hover input:not(:checked) + span {background:#32414a;}
+.route-story-controls input:focus-visible + span {outline:2px solid #fff; outline-offset:-5px; box-shadow:inset 0 0 0 6px #354755;}
+.route-story-entry {display:grid; grid-template-columns:auto minmax(0,1fr); gap:1rem; align-items:baseline; padding:1.15rem clamp(1rem,2vw,1.65rem) 1.35rem; min-height:7.4rem;}
+.route-story-time {color:#ffc79b; font-variant-numeric:tabular-nums; font-weight:600; font-size:.94rem;}
+.route-story-entry strong {font-size:1.04rem; font-weight:620;}
+.route-story-entry p {font-size:.95rem; line-height:1.45; color:#c4d0d3; max-width:47ch; margin:.24rem 0 0;}
+.buyer-home .buyer-hero {background:#f6f1e8; border-color:#d6cbbc;}
+.buyer-home .buyer-hero-inner {grid-template-columns:minmax(0,.87fr) minmax(0,1.13fr); gap:clamp(2rem,4vw,4.8rem); padding-block:clamp(2.2rem,4.5vw,4.9rem);}
+.buyer-home .buyer-intro h1 {font-size:clamp(3.5rem,5.9vw,5.85rem); line-height:.98; max-width:11ch; font-weight:620; text-wrap:balance;}
+.buyer-home .buyer-intro h1 span {display:block; white-space:nowrap;}
+.buyer-home .buyer-note {font-size:.86rem;}
+.buyer-plan-index {padding:clamp(3rem,6vw,6rem) max(calc((100% - 76rem) / 2), 4vw); background:#f6f1e8; }
+.buyer-plan-index h2 {margin:0; font-size:clamp(2rem,3.4vw,3.05rem); line-height:1.08; letter-spacing:-.035em;}
+.buyer-plan-index > p {color:var(--buyer-muted); max-width:62ch; margin:1rem 0 2rem; line-height:1.55;}
+.buyer-plan-index ul {list-style:none; margin:0 0 1rem; padding:0; border-top:1px solid #bfb7ad;}
+.buyer-plan-index li {display:grid; grid-template-columns:minmax(7rem,.7fr) minmax(0,1.25fr) minmax(6rem,.5fr) minmax(10rem,.8fr); align-items:baseline; gap:1.25rem; border-bottom:1px solid #cfc6ba; padding:.95rem 0;}
+.buyer-plan-index h3 {font-size:1.35rem; letter-spacing:-.03em; margin:0;}
+.buyer-plan-index li p {margin:0; color:var(--buyer-muted); line-height:1.45;}
+.buyer-plan-index li strong {color:var(--buyer-ink); white-space:nowrap;}
+.buyer-plan-index li small {font-weight:450;}
+.buyer-plan-index li button {justify-self:end; text-align:right;}
+.buyer-plan-index :is(a,button) {font:inherit; font-weight:620; display:inline-flex; align-items:center; min-height:44px; color:#85451f; cursor:pointer; background:none; border:none; padding:0; text-decoration:underline; text-underline-offset:.24em;}
+@media(max-width:840px){
+  .buyer-home .buyer-hero-inner {grid-template-columns:minmax(0,1fr); gap:1.75rem;}
+  .buyer-home .buyer-intro h1 {font-size:clamp(2.95rem,7.6vw,4.7rem); max-width:15ch;}
+  .buyer-home .buyer-intro>p {margin-top:1rem;}
+  .buyer-home .buyer-actions {margin-top:1rem;}
+  .route-story-entry {min-height:6.3rem;}
+  .buyer-plan-index li {grid-template-columns:minmax(0,1fr) auto; gap:.35rem 1rem;}
+  .buyer-plan-index li h3 {grid-column:1; grid-row:1;}
+  .buyer-plan-index li strong {grid-column:2; grid-row:1;}
+  .buyer-plan-index li p {grid-column:1/-1;}
+  .buyer-plan-index li button {grid-column:1/-1; justify-self:start; text-align:left;}
+}
+@media(max-width:440px){
+  .buyer-home .buyer-intro h1 {max-width:12ch;}
+  .buyer-home .buyer-hero-inner {padding-block:1.8rem; gap:1.3rem;}
+  .buyer-home .buyer-actions {gap:.55rem;}
+  .buyer-home .buyer-actions a {padding-inline:.4rem;}
+  .route-story-entry {min-height:7.6rem; gap:.7rem;}
+  .route-story-controls label > span {gap:.25rem; font-size:.9rem;}
+}
+@media(forced-colors:active){.route-story-controls input:checked + span {outline:2px solid Highlight;outline-offset:-3px;}.route-story-controls input:focus-visible + span {outline-style:dashed;}}

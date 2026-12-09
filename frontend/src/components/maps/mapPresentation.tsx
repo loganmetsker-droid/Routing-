@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import './mapPresentation.css';
 import { Box, Button, type SxProps, type Theme } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import {
@@ -9,9 +10,11 @@ import {
 
 export const trovanRoutePalette = trovanMapTokens.routePalette;
 
-export type TrovanMapStyle = 'satellite' | 'streets';
+export type TrovanMapStyle = 'satellite' | 'streets' | 'clean';
 
-export const TROVAN_MAP_STYLE_STORAGE_KEY = 'trovan.map.baseStyle';
+// Version the preference so the former satellite default does not carry into
+// the unified Clean-map rollout. Subsequent explicit choices remain persisted.
+export const TROVAN_MAP_STYLE_STORAGE_KEY = 'trovan.map.baseStyle.v2';
 const TROVAN_MAP_STYLE_EVENT = 'trovan-map-style-change';
 
 export const trovanMapLayers: Record<TrovanMapStyle, {
@@ -22,6 +25,12 @@ export const trovanMapLayers: Record<TrovanMapStyle, {
   tileFilter: string;
   labelOpacity?: number;
 }> = {
+  clean: {
+    label: 'Clean',
+    url: trovanMapTokens.streetTileUrl,
+    attribution: trovanMapTokens.streetAttribution,
+    tileFilter: 'grayscale(1) brightness(1.06) contrast(0.88)',
+  },
   satellite: {
     label: 'Satellite',
     url: trovanMapTokens.tileUrl,
@@ -40,23 +49,36 @@ export const trovanMapLayers: Record<TrovanMapStyle, {
   },
 } as const;
 
-export const trovanMapLayer = trovanMapLayers.satellite;
+export const trovanMapLayer = trovanMapLayers.clean;
 
-const normalizeMapStyle = (value: unknown): TrovanMapStyle =>
-  value === 'streets' ? 'streets' : 'satellite';
-
-const readStoredMapStyle = (): TrovanMapStyle => {
-  if (typeof window === 'undefined') return 'satellite';
-  return normalizeMapStyle(window.localStorage.getItem(TROVAN_MAP_STYLE_STORAGE_KEY));
+// A low-detail overview for the dashboard; deliberately independent of the
+// user's detailed planner/tracking basemap preference.
+export const trovanOverviewMapLayer = {
+  url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+  attribution: 'Tiles &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors, and the GIS user community',
+  tileFilter: 'none',
+  labelUrl: undefined,
+  labelOpacity: undefined,
 };
 
-export function usePersistedTrovanMapStyle() {
-  const [mapStyle, setMapStyleState] = useState<TrovanMapStyle>(() => readStoredMapStyle());
+const normalizeMapStyle = (value: unknown): TrovanMapStyle =>
+  value === 'satellite' ? 'satellite' : value === 'streets' ? 'streets' : 'clean';
+
+const readStoredMapStyle = (fallback: TrovanMapStyle): TrovanMapStyle => {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const stored = window.localStorage.getItem(TROVAN_MAP_STYLE_STORAGE_KEY);
+    return stored ? normalizeMapStyle(stored) : fallback;
+  } catch { return fallback; }
+};
+
+export function usePersistedTrovanMapStyle(defaultStyle: TrovanMapStyle = 'clean') {
+  const [mapStyle, setMapStyleState] = useState<TrovanMapStyle>(() => readStoredMapStyle(defaultStyle));
 
   const setMapStyle = useCallback((nextStyle: TrovanMapStyle) => {
     setMapStyleState(nextStyle);
     if (typeof window === 'undefined') return;
-    window.localStorage.setItem(TROVAN_MAP_STYLE_STORAGE_KEY, nextStyle);
+    try { window.localStorage.setItem(TROVAN_MAP_STYLE_STORAGE_KEY, nextStyle); } catch { /* Keep the in-memory selection when storage is unavailable. */ }
     window.dispatchEvent(new CustomEvent(TROVAN_MAP_STYLE_EVENT, { detail: nextStyle }));
   }, []);
 
@@ -66,7 +88,7 @@ export function usePersistedTrovanMapStyle() {
       const nextStyle =
         event instanceof CustomEvent
           ? normalizeMapStyle(event.detail)
-          : readStoredMapStyle();
+          : readStoredMapStyle(defaultStyle);
       setMapStyleState(nextStyle);
     };
     window.addEventListener('storage', sync);
@@ -75,7 +97,7 @@ export function usePersistedTrovanMapStyle() {
       window.removeEventListener('storage', sync);
       window.removeEventListener(TROVAN_MAP_STYLE_EVENT, sync);
     };
-  }, []);
+  }, [defaultStyle]);
 
   return [mapStyle, setMapStyle] as const;
 }
@@ -97,14 +119,13 @@ export function MapStyleToggle({
         zIndex: 1000,
         display: 'inline-flex',
         overflow: 'hidden',
-        borderRadius: '10px',
-        border: '1px solid rgba(255,255,255,0.58)',
-        bgcolor: alpha('#FFFFFF', 0.92),
-        boxShadow: '0 8px 18px rgba(11,19,36,0.18)',
-        backdropFilter: 'blur(10px)',
+        borderRadius: '6px',
+        border: '1px solid #D8DDE3',
+        bgcolor: '#FFFFFF',
+        boxShadow: '0 1px 4px rgba(11,19,36,0.12)',
       }}
     >
-      {(['satellite', 'streets'] as const).map((style) => {
+      {(['clean', 'streets', 'satellite'] as const).map((style) => {
         const selected = value === style;
         return (
           <Button
@@ -115,13 +136,14 @@ export function MapStyleToggle({
             data-active={selected ? 'true' : 'false'}
             onClick={() => onChange(style)}
             sx={{
-              minWidth: 78,
+              minWidth: 62,
               height: 34,
               borderRadius: 0,
               color: selected ? '#FFFFFF !important' : trovanColors.black[800],
               bgcolor: selected ? trovanColors.copper[500] : 'transparent',
               fontSize: 12,
-              fontWeight: 850,
+              fontWeight: 600,
+              fontFamily: "'Instrument Sans', 'Avenir Next', 'Segoe UI', system-ui, -apple-system, sans-serif",
               textTransform: 'none',
               '&:hover': {
                 bgcolor: selected ? trovanColors.copper[600] : alpha(trovanColors.black[950], 0.06),
@@ -144,7 +166,8 @@ export const mapFloatingPanelSx: SxProps<Theme> = {
   color: '#FFF8ED',
 };
 
-export function MapFilmOverlay({ variant = 'satellite' }: { variant?: TrovanMapStyle }) {
+export function MapFilmOverlay({ variant = 'clean' }: { variant?: TrovanMapStyle }) {
+  if (variant === 'clean') return null;
   const satellite = variant === 'satellite';
   return (
     <Box

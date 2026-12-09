@@ -207,13 +207,14 @@ export default function VehicleMap() {
 
       {/* Map */}
       <MapContainer
-        attributionControl={false}
+        attributionControl
         center={center}
         zoom={12}
         style={{ height: '100%', width: '100%' }}
         className="trovan-map z-0"
       >
         <TileLayer
+          className="trovan-clean-tiles"
           attribution={trovanMapLayer.attribution}
           url={trovanMapLayer.url}
         />

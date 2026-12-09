@@ -125,12 +125,15 @@ test.describe('launch calculation and control proof', () => {
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
     await page.getByRole('button', { name: 'Notifications' }).click();
-    await expect(page.getByText('You are all caught up. There are no new operational alerts.')).toBeVisible();
-    await page.getByRole('link', { name: 'Open notification settings' }).click();
-    await expect(page).toHaveURL(/\/settings$/);
+    await expect(page.getByText('18 sent, 2 failed, and 1 unconfirmed in the last 24 hours.')).toBeVisible();
+    await expect(page.getByText(/Unconfirmed sends need provider reconciliation/)).toBeVisible();
+    await expect(page.getByText('Email ready · SMS disabled')).toBeVisible();
+    await expect(page.getByText(/no notifications|all caught up/i)).toHaveCount(0);
+    await page.getByRole('link', { name: 'Open exceptions', exact: true }).click();
+    await expect(page).toHaveURL(/\/exceptions$/);
 
     await gotoReady(page, '/dashboard');
-    await page.getByRole('button', { name: 'Open full-screen map' }).click();
+    await page.getByRole('button', { name: 'Open map', exact: true }).click();
     await expect(page).toHaveURL(/\/tracking$/);
   });
 
@@ -185,13 +188,15 @@ test.describe('launch calculation and control proof', () => {
     await expect(calculator.getByText('Avoided failed-delivery cost', { exact: true }).locator('..')).toContainText(currency(monthlyFailed));
     await expect(calculator.getByText('Estimated savings per route', { exact: true }).locator('..')).toContainText(currency(perRoute));
     await expect(calculator).toContainText(`Based on ${(inputs.routesPerDay * inputs.stopsPerRoute * inputs.deliveryDaysPerWeek).toLocaleString()} weekly stops`);
-    await expect(calculator).toContainText(`Break-even estimate against the Scale package: ${breakEven} route days`);
+    await expect(calculator).toContainText(`Break-even estimate against the Scale package: ${breakEven} route runs`);
     await expect(calculator.getByRole('alert').filter({ hasText: 'capped at the average miles per route' })).toBeVisible();
     calculationProof.push({ area: 'public-pricing-roi', status: 'passed', inputs: valuesByLabel.length, outputs: 7 });
   });
 
   test('dashboard KPIs and status totals reconcile with the preview records', async ({ page }) => {
     await gotoReady(page, '/dashboard');
+    await expect(page.getByRole('heading', { name: 'Today', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Show operational reports & setup' }).click();
     const seed = await readPreviewState(page);
 
     const activeRoutes = seed.routes.filter((route) =>
@@ -248,10 +253,33 @@ test.describe('launch calculation and control proof', () => {
     await expect(page.getByText('ROI', { exact: true }).locator('..')).toContainText(`${roi}%`);
 
     for (const route of seed.routes) {
-      const row = page.getByText(route.id.replace(/^route-/, 'Route '), { exact: false }).first().locator('..');
+      const row = page.getByTestId('operations-dashboard-reports').getByText(route.id.replace(/^route-/, 'Route '), { exact: false }).first().locator('..');
       await expect(row).toContainText('0%');
     }
     calculationProof.push({ area: 'dashboard', status: 'passed', records: seed.jobs.length });
+  });
+
+  test('routing coverage is zero for an empty route day', async ({ page }) => {
+    await gotoReady(page, '/routing?serviceDate=2026-06-03&workspaceMode=test&scenario=empty-route-day');
+    await expect(page.getByTestId('routing-empty-route-day-state')).toBeVisible();
+    const kpis = page.getByTestId('routing-planning-kpis');
+    await expect(kpis).toContainText('Planned coverage');
+    await expect(kpis).toContainText('0 of 0 jobs routed');
+    await expect(kpis).toContainText('0%');
+    await expect(kpis).not.toContainText('SLA');
+  });
+
+  test('routing coverage does not subtract driver blockers from routed jobs', async ({ page }) => {
+    await gotoReady(page, '/routing?serviceDate=2026-06-03&workspaceMode=test&scenario=no-drivers');
+    await expect(page.getByTestId('routing-no-drivers-state')).toBeVisible();
+    const kpis = page.getByTestId('routing-planning-kpis');
+    await expect(kpis).toContainText('Planned coverage');
+    await expect(kpis).toContainText('100%');
+    const counts = (await kpis.innerText()).match(/(\d+) of (\d+) jobs routed/);
+    expect(counts).not.toBeNull();
+    expect(Number(counts?.[1])).toBeGreaterThan(0);
+    expect(counts?.[1]).toBe(counts?.[2]);
+    await expect(kpis).not.toContainText('SLA');
   });
 
   test('routing planning metrics reconcile with route groups and blockers', async ({ page }) => {
@@ -269,15 +297,21 @@ test.describe('launch calculation and control proof', () => {
     const maxDistanceSpreadKm = Math.max(...routeDistancesKm.map((value) => Math.abs(value - averageDistanceKm)));
     const balanceScore = Math.max(0, Math.round(100 - (maxDistanceSpreadKm / averageDistanceKm) * 100));
     const routedJobs = seed.routes.reduce((sum, route) => sum + route.jobIds.length, 0);
-    const unassignedJobs = seed.jobs.length - routedJobs;
     const openBlockers = seed.routes.filter((route) => !route.driverId).length;
-    const sla = Math.max(0, Math.round(100 - ((unassignedJobs + openBlockers) / seed.jobs.length) * 100));
+    const plannedCoverage = roundedPercent(routedJobs, seed.jobs.length);
 
     await expect(kpis).toContainText(`${totalDistanceMiles.toFixed(1)} mi`);
     await expect(kpis).toContainText(`$${(totalDistanceMiles * 0.68).toFixed(2)}`);
     await expect(kpis).toContainText('1h 26m');
     await expect(kpis).toContainText(`${balanceScore} / 100`);
-    await expect(kpis).toContainText(`${sla}%`);
+    await expect(kpis).toContainText('Planned coverage');
+    await expect(kpis).toContainText(`${plannedCoverage}%`);
+    await expect(kpis).toContainText(`${routedJobs} of ${seed.jobs.length} jobs routed`);
+    await expect(kpis).not.toContainText('SLA');
+    expect(routedJobs).toBe(4);
+    expect(seed.jobs).toHaveLength(54);
+    expect(plannedCoverage).toBe(7);
+    expect(openBlockers).toBeGreaterThan(0);
     expect(totalDurationMinutes).toBe(86);
     calculationProof.push({ area: 'routing', status: 'passed', routes: seed.routes.length });
   });
@@ -316,19 +350,19 @@ test.describe('launch calculation and control proof', () => {
     await gotoReady(page, '/drivers');
     const seed = await readPreviewState(page);
     const active = seed.drivers.filter((driver) => String(driver.status || '').toUpperCase() === 'ACTIVE');
-    const onRoute = active.filter((driver) => Boolean(driver.assignedVehicleId));
-    const available = active.filter((driver) => !driver.assignedVehicleId);
+    const assignedVehicles = active.filter((driver) => Boolean(driver.assignedVehicleId));
     const offShift = seed.drivers.filter((driver) =>
       ['OFF_DUTY', 'INACTIVE'].includes(String(driver.status || '').toUpperCase()),
     );
     const complianceIssues = seed.drivers.filter((driver) => !driver.phone || !driver.licenseNumber);
-    const utilization = active.length ? Math.round((onRoute.length / active.length) * 100) : 0;
-
-    await expect(page.getByText(`Available Drivers${available.length}`, { exact: true })).toBeVisible();
-    await expect(page.getByText(`On Route${onRoute.length}`, { exact: true })).toBeVisible();
+    await expect(page.getByText(`Active roster${active.length}`, { exact: true })).toBeVisible();
+    await expect(page.getByText(`Vehicle assignments${assignedVehicles.length}`, { exact: true })).toBeVisible();
     await expect(page.getByText(`Off Shift${offShift.length}`, { exact: true }).first()).toBeVisible();
     await expect(page.getByText(`Compliance Issues${complianceIssues.length}`, { exact: true })).toBeVisible();
-    await expect(page.getByText(`Utilization${utilization}%`, { exact: true })).toBeVisible();
+    await expect(page.getByText('Saved active driver records', { exact: true })).toBeVisible();
+    await expect(page.getByText('Active drivers with a vehicle', { exact: true })).toBeVisible();
+    await expect(page.getByText('On Route', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Utilization', { exact: true })).toHaveCount(0);
     await expect(page.getByText(`Showing 1 to ${seed.drivers.length} of ${seed.drivers.length} drivers`, { exact: true })).toBeVisible();
     calculationProof.push({ area: 'drivers', status: 'passed', records: seed.drivers.length });
   });
@@ -365,12 +399,14 @@ test.describe('launch calculation and control proof', () => {
 
   test('job queue totals reconcile with assignment and lifecycle state', async ({ page }) => {
     await gotoReady(page, '/jobs');
+    await page.getByRole('button', { name: 'List', exact: true }).click();
     const seed = await readPreviewState(page);
     const active = seed.jobs.filter((job) => String(job.status).toLowerCase() !== 'archived');
 
     await expect(page.getByText(`${active.length} active`, { exact: true })).toBeVisible();
     await expect(page.getByText(`Showing 1 - ${active.length} of ${active.length} jobs`, { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '0 selected', exact: true })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'Select all visible jobs', exact: true })).toBeVisible();
+    await expect(page.getByTestId('jobs-bulk-bar')).toHaveCount(0);
     await expect(page.getByTestId('jobs-table-panel').getByRole('row')).toHaveCount(active.length + 1);
     calculationProof.push({ area: 'jobs', status: 'passed', records: active.length });
   });
@@ -413,8 +449,8 @@ test.describe('launch calculation and control proof', () => {
       'data-execution-health',
       'delayed',
     );
-    await expect(page.getByText('Active Drivers', { exact: true }).locator('..')).toContainText(`${activeDrivers} / ${seed.drivers.length}`);
-    await expect(page.getByText('Jobs in Progress', { exact: true }).locator('..')).toContainText(String(jobsInProgress));
+    await expect(page.getByText('Active drivers', { exact: true }).locator('..')).toContainText(`${activeDrivers} / ${seed.drivers.length}`);
+    await expect(page.getByText('Jobs in progress', { exact: true }).locator('..')).toContainText(String(jobsInProgress));
     await expect(page.getByText(`Exceptions${openExceptions}`, { exact: true })).toBeVisible();
 
     await gotoReady(page, '/exceptions');
@@ -456,11 +492,11 @@ test.describe('launch calculation and control proof', () => {
     await gotoReady(page, '/pod');
     const podCount = seed.routes.reduce((sum, route) => sum + route.jobIds.length, 0);
     const missingPodCount = seed.routes.filter((route) => route.jobIds.length > 0).length;
-    const deliveredCount = podCount - missingPodCount;
+    const proofNotRequiredCount = podCount - missingPodCount;
     const podTable = page.getByRole('table', { name: 'Proof of delivery queue' });
-    await expect(page.getByText(`1 - ${podCount} of ${podCount} PODs`, { exact: true })).toBeVisible();
-    await expect(podTable.locator('tbody tr').filter({ hasText: 'Delivered' })).toHaveCount(deliveredCount);
-    await expect(podTable.locator('tbody tr').filter({ hasText: 'Missing POD' })).toHaveCount(missingPodCount);
+    await expect(page.getByText(`1 - ${podCount} of ${podCount} proof records`, { exact: true })).toBeVisible();
+    await expect(podTable.locator('tbody tr').filter({ hasText: 'Not required' })).toHaveCount(proofNotRequiredCount);
+    await expect(podTable.locator('tbody tr').filter({ hasText: 'Evidence missing' })).toHaveCount(missingPodCount);
     calculationProof.push({ area: 'tracking-and-pod', status: 'passed', records: podCount });
   });
 
@@ -483,6 +519,7 @@ test.describe('launch calculation and control proof', () => {
 
   test('job bulk actions enable from selection and produce the intended outcome', async ({ page }) => {
     const selectFirstJob = async () => {
+      await page.getByRole('button', { name: 'List', exact: true }).click();
       const checkbox = page.getByTestId('jobs-table-panel').locator('tbody input[type="checkbox"]').first();
       await checkbox.check();
       await expect(page.getByTestId('jobs-bulk-bar')).toBeVisible();
@@ -490,7 +527,7 @@ test.describe('launch calculation and control proof', () => {
 
     await gotoReady(page, '/jobs');
     await selectFirstJob();
-    const commandPanel = page.getByTestId('jobs-command-panel');
+    const commandPanel = page.getByTestId('jobs-bulk-bar');
     await expect(commandPanel.getByRole('button', { name: 'Batch Assign' })).toBeEnabled();
     await commandPanel.getByRole('button', { name: 'Batch Assign' }).click();
     await expect(page).toHaveURL(/\/routing\?jobId=/);
@@ -502,10 +539,12 @@ test.describe('launch calculation and control proof', () => {
 
     await gotoReady(page, '/jobs');
     await selectFirstJob();
-    await commandPanel.getByRole('button', { name: 'Cancel' }).click();
+    await commandPanel.getByRole('button', { name: 'Cancel Jobs' }).click();
     await expect(page.getByRole('alert').filter({ hasText: 'Selected jobs marked cancelled.' })).toBeVisible();
 
     await gotoReady(page, '/jobs');
+    await page.getByRole('button', { name: 'List', exact: true }).click();
+    await page.getByRole('row', { name: /^View job/ }).first().click();
     const viewCustomer = page.getByTestId('jobs-inspector').getByRole('button', { name: 'View customer' });
     await expect(viewCustomer).toBeEnabled();
     await viewCustomer.click();
@@ -523,6 +562,7 @@ test.describe('launch calculation and control proof', () => {
     await gotoReady(page, '/exceptions');
     const openFilter = page.getByRole('button', { name: /^Open \d+$/ });
     await openFilter.click();
+    await page.getByRole('button', { name: /Route is running behind planned arrival\./ }).click();
     const acknowledge = page.getByRole('button', { name: 'Acknowledge', exact: true });
     await expect(acknowledge).toBeEnabled();
     await acknowledge.click();
@@ -533,14 +573,16 @@ test.describe('launch calculation and control proof', () => {
 
   test('dispatch selection enables save, send, and a ready route dispatch with visible confirmation', async ({ page }) => {
     await gotoReady(page, '/dispatch');
-    const routeSelectors = page.locator('[role="button"][aria-label^="Select "]');
-    expect(await routeSelectors.count()).toBeGreaterThan(0);
+    const cards = page.locator('[data-testid^="dispatch-route-card-"]');
+    const routeSelectors = cards.getByRole('button', { name: /^Select / });
+    await expect(routeSelectors.first()).toBeVisible();
     const routeCount = await routeSelectors.count();
-    let selectedRoute = page.locator('[role="button"][aria-label^="Select "][aria-pressed="true"]');
+    let selectedRoute = cards.filter({ has: page.getByRole('button', { name: /^Select /, pressed: true }) });
     let saved = false;
     for (let index = 0; index < routeCount; index += 1) {
-      await routeSelectors.nth(index).click();
-      selectedRoute = page.locator('[role="button"][aria-label^="Select "][aria-pressed="true"]');
+      await routeSelectors.nth(index).focus();
+      await page.keyboard.press('Enter');
+      await expect(routeSelectors.nth(index)).toHaveAttribute('aria-pressed', 'true');
       const save = selectedRoute.getByRole('button', { name: 'Save', exact: true });
       if (await save.isEnabled()) {
         await save.click();
@@ -560,7 +602,7 @@ test.describe('launch calculation and control proof', () => {
     let dispatched = false;
     for (let index = 0; index < routeCount; index += 1) {
       await routeSelectors.nth(index).click();
-      selectedRoute = page.locator('[role="button"][aria-label^="Select "][aria-pressed="true"]');
+      selectedRoute = cards.filter({ has: page.getByRole('button', { name: /^Select /, pressed: true }) });
       const dispatch = selectedRoute.getByRole('button', { name: 'Dispatch', exact: true });
       if (await dispatch.isEnabled()) {
         await dispatch.click();
@@ -596,15 +638,14 @@ test.describe('launch calculation and control proof', () => {
     await page.getByTestId('route-run-start-button').click();
     await expect(page.getByTestId('route-run-status-chip')).toContainText('in_progress');
 
-    await openRoute();
     await page.getByTestId('route-run-complete-button').click();
-    await expect(page.getByTestId('route-run-status-chip')).toContainText('completed');
+    await expect(page.getByRole('alert').filter({ hasText: 'Route cannot be completed until every stop' }))
+      .toBeVisible();
+    await expect(page.getByTestId('route-run-status-chip')).toContainText('in_progress');
 
-    await openRoute();
     await page.getByTestId('route-run-stop-arrived-button-0').click();
     await expect(page.getByTestId('route-run-stop-card-0')).toContainText('ARRIVED');
 
-    await openRoute();
     await page.getByTestId('route-run-stop-serviced-button-0').click();
     await expect(page.getByTestId('route-run-stop-card-0')).toContainText('SERVICED');
     await expect(page.getByTestId('route-run-stop-location-evidence-0')).toContainText(
@@ -614,26 +655,21 @@ test.describe('launch calculation and control proof', () => {
       '82 m from the planned stop',
     );
 
-    await openRoute();
     await runModalAction('route-run-stop-reschedule-button-0', 'Reschedule Stop', 'Customer requested a later window');
     await expect(page.getByTestId('route-run-stop-card-0')).toContainText('RESCHEDULED');
 
-    await openRoute();
     await runModalAction('route-run-stop-fail-button-0', 'Fail Stop', 'Receiver was unavailable');
     await expect(page.getByTestId('route-run-stop-card-0')).toContainText('FAILED');
 
-    await openRoute();
     await runModalAction('route-run-stop-note-button-0', 'Add Stop Note', 'Gate code confirmed');
     await expect(page.getByTestId('route-run-stop-card-0')).toContainText('Latest note: Gate code confirmed');
 
-    await openRoute();
     await runModalAction('route-run-stop-proof-button-0', 'Attach Proof', 'https://example.com/proof/launch-audit');
     await expect(page.getByTestId('route-run-stop-card-0')).toContainText('https://example.com/proof/launch-audit');
     const proofDownload = page.waitForEvent('download');
     await page.getByTestId('route-run-stop-card-0').getByRole('button', { name: 'Download proof' }).click();
     expect((await proofDownload).suggestedFilename()).toBeTruthy();
 
-    await openRoute();
     await page.getByRole('button', { name: 'Copy tracking link', exact: true }).click();
     await expect(page.getByRole('alert').filter({ hasText: 'Tracking link copied:' })).toBeVisible();
     await page.getByLabel('Message driver').fill('Route detail launch proof message');
@@ -649,9 +685,13 @@ test.describe('launch calculation and control proof', () => {
     await expect(exceptionDialog).toBeHidden();
     await expect(page.getByText('Route detail exception persisted', { exact: true })).toBeVisible();
 
+    await runModalAction('route-run-stop-fail-button-1', 'Fail Stop', 'Receiver was unavailable');
+    await expect(page.getByTestId('route-run-stop-card-1')).toContainText('FAILED');
+    await expect(page.getByTestId('route-run-status-chip')).toContainText('completed');
+
     conditionalControlProof.push({
       area: 'route-run-detail',
-      controls: ['Start Route', 'Complete Route', 'Mark arrived', 'Mark serviced', 'Reschedule', 'Fail', 'Add note', 'Add proof', 'Download proof', 'Copy tracking link', 'Send message', 'Create exception'],
+      controls: ['Start Route', 'Complete Route blocked until terminal outcomes', 'Mark arrived', 'Mark serviced', 'Reschedule', 'Fail', 'Add note', 'Add proof', 'Download proof', 'Copy tracking link', 'Send message', 'Create exception'],
       status: 'passed',
     });
   });

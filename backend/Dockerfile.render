@@ -1,0 +1,47 @@
+# Build from the repository root so Nest can compile the shared contracts.
+ARG TROVAN_IMAGE_MODE=standard
+FROM node:24-bookworm-slim AS workspace
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY backend/package.json backend/package.json
+COPY frontend/package.json frontend/package.json
+
+FROM workspace AS build
+RUN npm ci --include=dev --workspace=backend --include-workspace-root
+COPY backend/src/ backend/src/
+COPY backend/tsconfig*.json backend/
+COPY shared/ shared/
+RUN npm run build --workspace=backend \
+    && test -f backend/dist/backend/src/main.js \
+    && test -f backend/dist/shared/contracts/index.js
+
+FROM workspace AS production-deps
+RUN npm ci --omit=dev --workspace=backend --include-workspace-root
+
+FROM node:24-bookworm-slim AS production-base
+ENV NODE_ENV=production
+WORKDIR /app/backend
+COPY --from=production-deps /app/node_modules /app/node_modules
+COPY backend/package.json backend/migration-runtime.js backend/run-migration.js ./
+COPY --from=build /app/backend/dist ./dist
+EXPOSE 3000
+USER node
+CMD ["node", "dist/backend/src/main.js"]
+
+# Deliberately opt-in. BuildKit skips this stage for the standard API image.
+FROM production-base AS runtime-staging
+ARG TARGETARCH
+ADD --chmod=0555 --checksum=sha256:97bb3b02d23a5980fc9c15a1a270e692da1923f103f920d5b16d4931d5ab55e7 \
+    https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-linux-amd64 /usr/local/bin/cloudflared
+RUN test "$TARGETARCH" = amd64 \
+    && echo '97bb3b02d23a5980fc9c15a1a270e692da1923f103f920d5b16d4931d5ab55e7  /usr/local/bin/cloudflared' | sha256sum -c -
+COPY backend/start-stage.cjs backend/staging-migration.cjs backend/stage-callbacks.cjs ./
+LABEL com.trovan.runtime=protected-staging
+ENV TROVAN_DEPLOYMENT_ENV=staging
+CMD ["node", "start-stage.cjs"]
+
+FROM production-base AS runtime-standard
+
+# Render forwards the nonsecret mode env value as a build argument, so the
+# staging service can build from the same reviewed Git SHA as production.
+FROM runtime-${TROVAN_IMAGE_MODE} AS release

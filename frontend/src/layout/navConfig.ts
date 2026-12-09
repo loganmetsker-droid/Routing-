@@ -29,19 +29,29 @@ export type NavSection = {
 
 export const navSections: NavSection[] = [
   {
-    label: 'Operations',
+    label: 'Daily work',
     items: [
-      { label: 'Dashboard', to: '/dashboard', icon: TrovanDashboardIcon },
+      { label: 'Today', to: '/dashboard', icon: TrovanDashboardIcon },
+      { label: 'Plan routes', to: '/routing', icon: TrovanRoutingIcon },
       { label: 'Dispatch', to: '/dispatch', icon: TrovanDispatchIcon },
-      { label: 'Routing', to: '/routing', icon: TrovanRoutingIcon },
       { label: 'Jobs', to: '/jobs', icon: TrovanJobsIcon },
+    ],
+  },
+  {
+    label: 'Manage',
+    items: [
       { label: 'Customers', to: '/customers', icon: TrovanCustomersIcon },
       { label: 'Drivers', to: '/drivers', icon: TrovanDriversIcon },
       { label: 'Vehicles', to: '/vehicles', icon: TrovanVehiclesIcon },
+      { label: 'Reports', to: '/analytics', icon: TrovanAnalyticsIcon },
+    ],
+  },
+  {
+    label: 'Monitor',
+    items: [
       { label: 'Tracking', to: '/tracking', icon: TrovanTrackingIcon },
       { label: 'Proof of Delivery', to: '/pod', icon: TrovanPodIcon },
       { label: 'Exceptions', to: '/exceptions', icon: TrovanExceptionsIcon },
-      { label: 'Reports', to: '/analytics', icon: TrovanAnalyticsIcon },
       { label: 'Settings', to: '/settings', icon: TrovanSettingsIcon },
       { label: 'Academy', to: '/academy', icon: SchoolOutlined },
     ],

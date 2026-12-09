@@ -1,3 +1,4 @@
+import { PROOF_UPLOAD_OPTIONS } from '../../common/files/proof-upload-options';
 import {
   Body,
   Controller,
@@ -103,8 +104,16 @@ export class RouteRunsController {
 
   @Public()
   @Get('public/tracking/:token')
+  @Header('Cache-Control', 'no-store, private')
+  @Header('Referrer-Policy', 'no-referrer')
   publicTracking(@Param('token') token: string) {
     return this.routeRuns.getPublicTracking(token);
+  }
+
+  @Post('route-runs/:id/share-link/revoke')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
+  revokeShareLinks(@Req() req: AuthenticatedRequest, @Param('id') routeId: string) {
+    return this.routeRuns.revokePublicTrackingLinks(routeId, req.user);
   }
 
   @Post('route-runs/:id/dispatch')
@@ -165,7 +174,7 @@ export class RouteRunsController {
 
   @Post('route-run-stops/:id/proof-file')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'DRIVER')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 15 * 1024 * 1024 } }))
+  @UseInterceptors(FileInterceptor('file', PROOF_UPLOAD_OPTIONS))
   proofFile(
     @Req() req: AuthenticatedRequest,
     @Param('id') stopId: string,
@@ -187,7 +196,7 @@ export class RouteRunsController {
 
   @Get('proof-artifacts/:id/download')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER', 'DRIVER')
-  @Header('Cache-Control', 'private, max-age=60')
+  @Header('Cache-Control', 'no-store, private')
   async downloadProof(
     @Req() req: AuthenticatedRequest,
     @Param('id') proofId: string,

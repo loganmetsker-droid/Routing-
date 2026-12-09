@@ -1,11 +1,12 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
 import { Route } from '../entities/route.entity';
 import { RouteVersion } from '../entities/route-version.entity';
 import { DispatchEventsService } from './dispatch-events.service';
 import { DispatchPresentationService } from './dispatch-presentation.service';
 import type { DispatchActorContext } from '../dispatch.types';
+import { assertRouteOperationallyVerified, hasVerifiedRoadNetworkRouteEvidence } from '../route-quality';
 
 @Injectable()
 export class RouteVersioningService {
@@ -40,8 +41,8 @@ export class RouteVersioningService {
     };
   }
 
-  async getNextRouteVersionNumber(routeId: string, organizationId?: string | null) {
-    const latest = await this.routeVersionRepository.findOne({
+  async getNextRouteVersionNumber(routeId: string, organizationId?: string | null, manager?: EntityManager) {
+    const latest = await (manager?.getRepository(RouteVersion) || this.routeVersionRepository).findOne({
       where: {
         routeId,
         ...(organizationId ? { organizationId } : {}),
@@ -54,8 +55,13 @@ export class RouteVersioningService {
   async seedPublishedRouteVersion(
     route: Route,
     actor?: DispatchActorContext,
+    manager?: EntityManager,
   ) {
-    const existingVersion = await this.routeVersionRepository.findOne({
+    assertRouteOperationallyVerified(route.routeData);
+    const routeRepository = manager?.getRepository(Route) || this.routeRepository;
+    const routeVersionRepository = manager?.getRepository(RouteVersion) || this.routeVersionRepository;
+
+    const existingVersion = await routeVersionRepository.findOne({
       where: {
         routeId: route.id,
         ...(route.organizationId ? { organizationId: route.organizationId } : {}),
@@ -67,7 +73,7 @@ export class RouteVersioningService {
       return existingVersion;
     }
 
-    const version = this.routeVersionRepository.create({
+    const version = routeVersionRepository.create({
       routeId: route.id,
       organizationId: route.organizationId || null,
       versionNumber: 1,
@@ -77,20 +83,23 @@ export class RouteVersioningService {
       publishedByUserId: this.getActorUserId(actor),
       publishedAt: new Date(),
     });
-    const saved = await this.routeVersionRepository.save(version);
+    const saved = await routeVersionRepository.save(version);
     route.routeData = {
       ...(route.routeData || {}),
       route_version: this.buildRouteVersionMetadata(saved),
     };
-    await this.routeRepository.save(route);
+    await routeRepository.save(route);
     return saved;
   }
 
   async ensureRouteVersionBackfill(
     route: Route,
     actor?: DispatchActorContext,
+    manager?: EntityManager,
   ): Promise<RouteVersion> {
-    const existingVersion = await this.routeVersionRepository.findOne({
+    const routeRepository = manager?.getRepository(Route) || this.routeRepository;
+    const routeVersionRepository = manager?.getRepository(RouteVersion) || this.routeVersionRepository;
+    const existingVersion = await routeVersionRepository.findOne({
       where: {
         routeId: route.id,
         ...(route.organizationId ? { organizationId: route.organizationId } : {}),
@@ -99,7 +108,7 @@ export class RouteVersioningService {
     });
 
     if (existingVersion) {
-      if (!route.routeData?.route_version) {
+      if (!route.routeData?.route_version && hasVerifiedRoadNetworkRouteEvidence(route.routeData)) {
         route.routeData = {
           ...(route.routeData || {}),
           route_version: this.buildRouteVersionMetadata(existingVersion, {
@@ -107,12 +116,12 @@ export class RouteVersioningService {
             lastPublishedVersionNumber: existingVersion.versionNumber,
           }),
         };
-        await this.routeRepository.save(route);
+        await routeRepository.save(route);
       }
       return existingVersion;
     }
 
-    const backfilled = await this.seedPublishedRouteVersion(route, actor);
+    const backfilled = await this.seedPublishedRouteVersion(route, actor, manager);
     await this.dispatchEvents.log({
       routeId: route.id,
       organizationId: route.organizationId || null,
@@ -130,7 +139,7 @@ export class RouteVersioningService {
         versionId: backfilled.id,
         versionNumber: backfilled.versionNumber,
       },
-    });
+    }, manager);
     return backfilled;
   }
 
@@ -138,8 +147,11 @@ export class RouteVersioningService {
     route: Route,
     actor?: DispatchActorContext,
     mutationType?: string,
+    manager?: EntityManager,
   ): Promise<RouteVersion> {
-    const latestVersion = await this.ensureRouteVersionBackfill(route, actor);
+    assertRouteOperationallyVerified(route.routeData);
+    const latestVersion = await this.ensureRouteVersionBackfill(route, actor, manager);
+    const routeVersionRepository = manager?.getRepository(RouteVersion) || this.routeVersionRepository;
 
     if (latestVersion.status !== 'PUBLISHED') {
       route.routeData = {
@@ -149,18 +161,19 @@ export class RouteVersioningService {
       return latestVersion;
     }
 
-    const draftVersion = this.routeVersionRepository.create({
+    const draftVersion = routeVersionRepository.create({
       routeId: route.id,
       organizationId: route.organizationId || null,
       versionNumber: await this.getNextRouteVersionNumber(
         route.id,
         route.organizationId,
+        manager,
       ),
       status: 'DRAFT',
       snapshot: this.routePresentation.buildRouteVersionSnapshot(route),
       createdByUserId: this.getActorUserId(actor),
     });
-    const savedDraft = await this.routeVersionRepository.save(draftVersion);
+    const savedDraft = await routeVersionRepository.save(draftVersion);
     route.routeData = {
       ...(route.routeData || {}),
       route_version: this.buildRouteVersionMetadata(savedDraft, {
@@ -189,7 +202,49 @@ export class RouteVersioningService {
         publishedVersionId: latestVersion.id,
         publishedVersionNumber: latestVersion.versionNumber,
       },
-    });
+    }, manager);
     return savedDraft;
+  }
+
+  // Generic edits are proposals, not operational changes. Unlike the legacy
+  // planning helper, this method never points the live Route at a DRAFT.
+  async getOrCreateEditableDraftVersion(
+    route: Route,
+    actor?: DispatchActorContext,
+    manager?: EntityManager,
+  ): Promise<RouteVersion> {
+    assertRouteOperationallyVerified(route.routeData);
+    const latest = await this.ensureRouteVersionBackfill(route, actor, manager);
+    if (latest.status === 'DRAFT') return latest;
+
+    const versions = manager?.getRepository(RouteVersion) || this.routeVersionRepository;
+    const draft = versions.create({
+      routeId: route.id,
+      organizationId: route.organizationId || null,
+      versionNumber: latest.versionNumber + 1,
+      status: 'DRAFT',
+      snapshot: this.routePresentation.buildRouteVersionSnapshot(route),
+      createdByUserId: this.getActorUserId(actor),
+    });
+    const saved = await versions.save(draft);
+    await this.dispatchEvents.log({
+      routeId: route.id,
+      organizationId: route.organizationId || null,
+      aggregateType: 'ROUTE_VERSION',
+      aggregateId: saved.id,
+      eventType: 'ROUTE_DRAFT_FORKED_FROM_PUBLISHED',
+      source: 'workflow',
+      code: 'ROUTE_DRAFT_FORKED_FROM_PUBLISHED',
+      message: 'Editable route draft created without changing the live route.',
+      actor: this.getActorLabel(actor),
+      actorUserId: this.getActorUserId(actor),
+      payload: {
+        routeId: route.id,
+        draftVersionId: saved.id,
+        draftVersionNumber: saved.versionNumber,
+        forkedFromVersionId: latest.id,
+      },
+    }, manager);
+    return saved;
   }
 }

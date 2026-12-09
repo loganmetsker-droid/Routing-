@@ -21,7 +21,9 @@ import {
 import { PageHeader } from '../components/PageHeader';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
+import RouteStopStatusSummary from '../components/dispatch/RouteStopStatusSummary';
 import LoadingState from '../components/ui/LoadingState';
+import { ApiError } from '../services/apiClient';
 import {
   useCreateExceptionMutation,
   NotificationDeliveryRecord,
@@ -39,6 +41,7 @@ import {
   useRouteRunStopMutation,
   useStartRouteRunMutation,
 } from '../features/dispatch/api/routeRunsApi';
+import { parseSignatureStrokes } from '../features/dispatch/signatureProof';
 
 function statusColor(status: string): 'default' | 'success' | 'warning' | 'error' | 'info' {
   const normalized = String(status || '').toLowerCase();
@@ -154,14 +157,12 @@ function CompletionLocationEvidencePanel({
 }
 
 function SignatureProofPreview({ proof }: { proof: ProofArtifactRecord }) {
-  const strokes = Array.isArray(proof.metadata?.strokes)
-    ? (proof.metadata?.strokes as Array<Array<{ x?: number; y?: number }>>)
-    : [];
+  const strokes = parseSignatureStrokes(proof.metadata?.strokes);
 
-  if (!strokes.length) {
+  if (!strokes) {
     return (
       <Typography variant="caption" color="text.secondary">
-        Signature strokes unavailable.
+        Signature strokes unavailable or invalid.
       </Typography>
     );
   }
@@ -169,8 +170,8 @@ function SignatureProofPreview({ proof }: { proof: ProofArtifactRecord }) {
   return (
     <Box
       component="svg"
-      viewBox="0 0 1 1"
-      preserveAspectRatio="none"
+      viewBox="0 0 600 220"
+      preserveAspectRatio="xMidYMid meet"
       sx={{
         width: '100%',
         height: 96,
@@ -183,7 +184,7 @@ function SignatureProofPreview({ proof }: { proof: ProofArtifactRecord }) {
     >
       {strokes.map((stroke, index) => {
         const points = stroke
-          .map((point) => `${Number(point.x || 0)},${Number(point.y || 0)}`)
+          .map((point) => `${point.x * 600},${point.y * 220}`)
           .join(' ');
         return (
           <polyline
@@ -191,7 +192,7 @@ function SignatureProofPreview({ proof }: { proof: ProofArtifactRecord }) {
             points={points}
             fill="none"
             stroke="currentColor"
-            strokeWidth="0.012"
+            strokeWidth="3.5"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
@@ -392,10 +393,32 @@ export default function RouteRunDetailPage() {
     return <LoadingState label="Loading route run detail..." minHeight="50vh" />;
   }
 
-  if (!detail?.routeRun) {
+  if (routeRunDetailQuery.isError || !detail?.routeRun) {
+    const status = routeRunDetailQuery.error instanceof ApiError
+      ? routeRunDetailQuery.error.status : undefined;
+    const title = status === 401 ? 'Sign in to view this route'
+      : status === 403 ? 'Route access denied'
+      : status === 404 || !routeRunDetailQuery.isError ? 'Route run not found'
+      : 'Route details unavailable';
+    const message = status === 401 ? 'Your session has ended. Sign in again to continue.'
+      : status === 403 ? 'Your current account cannot access this route.'
+      : status === 404 || !routeRunDetailQuery.isError ? 'This route could not be found in your workspace.'
+      : 'We could not load the latest route details. Try again to recover the current route state.';
     return (
       <Box>
-        <Alert severity="error">{error || 'Route run not found.'}</Alert>
+        <PageHeader title={title} subtitle="Route execution details" />
+        <Alert severity="error">{message}</Alert>
+        <Stack direction="row" spacing={1} sx={{ mt: 2 }}>
+          <Button component={RouterLink} to="/dispatch" variant="outlined">Back to board</Button>
+          {status === 401 ? (
+            <Button component={RouterLink} to="/login" variant="contained">Sign in</Button>
+          ) : (
+            <Button variant="contained" disabled={routeRunDetailQuery.isFetching}
+              onClick={() => void routeRunDetailQuery.refetch()}>
+              {routeRunDetailQuery.isFetching ? 'Retrying…' : 'Retry route details'}
+            </Button>
+          )}
+        </Stack>
       </Box>
     );
   }
@@ -407,7 +430,7 @@ export default function RouteRunDetailPage() {
         title={`Route Run ${detail.routeRun.id.slice(0, 8)}`}
         subtitle="Execution detail with live stop controls, proofs, notes, and exception context."
         actions={
-          <Stack direction="row" spacing={1}>
+          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ maxWidth: '100%', minWidth: 0 }}>
             <Button component={RouterLink} to="/dispatch" variant="outlined">Back to board</Button>
             <Button component={RouterLink} to="/exceptions" variant="outlined">Exceptions</Button>
             <Button variant="outlined" onClick={() => setExceptionDialogOpen(true)}>New exception</Button>
@@ -483,6 +506,16 @@ export default function RouteRunDetailPage() {
               <Typography variant="h6" sx={{ mb: 1 }}>
                 Driver Messages
               </Typography>
+              {routeMessagesQuery.isError ? (
+                <Alert severity="warning" sx={{ mb: 1 }} action={
+                  <Button color="inherit" disabled={routeMessagesQuery.isFetching}
+                    onClick={() => void routeMessagesQuery.refetch()}>Retry messages</Button>
+                }>
+                  Messages could not be refreshed. Any messages shown may be out of date.
+                </Alert>
+              ) : routeMessagesQuery.isLoading ? (
+                <Typography role="status" variant="body2">Loading messages…</Typography>
+              ) : null}
               <List disablePadding>
                 {routeMessages.map((message) => (
                   <ListItem
@@ -523,8 +556,8 @@ export default function RouteRunDetailPage() {
                     />
                   </ListItem>
                 ))}
-                {routeMessages.length === 0 ? (
-                  <Typography variant="body2" color="text.secondary">
+                {routeMessages.length === 0 && !routeMessagesQuery.isError && !routeMessagesQuery.isLoading ? (
+                  <Typography component="li" variant="body2" color="text.secondary" sx={{ listStyle: 'none' }}>
                     No driver-dispatch messages have been sent for this route yet.
                   </Typography>
                 ) : null}
@@ -557,16 +590,9 @@ export default function RouteRunDetailPage() {
                 {(detail.stops || []).map((stop: RouteRunStopRecord, index: number) => (
                   <SurfacePanel key={stop.id} sx={{ bgcolor: 'rgba(30,26,23,1)' }} data-testid={`route-run-stop-card-${index}`}>
                     <Stack spacing={1.25}>
-                      <Stack direction="row" justifyContent="space-between" alignItems="center">
-                        <Box>
-                          <Typography variant="h6">Stop {stop.stopSequence}</Typography>
-                          <Typography variant="body2" color="text.secondary">Job {stop.jobId.slice(0, 8)}</Typography>
-                        </Box>
-                        <Chip label={stop.status} color={statusColor(stop.status)} />
-                      </Stack>
-                      <Typography variant="body2" color="text.secondary">
-                        Planned: {stop.plannedArrival || '—'} • Arrived: {stop.actualArrival || '—'} • Departed: {stop.actualDeparture || '—'}
-                      </Typography>
+                      <RouteStopStatusSummary mode="customer" sequence={stop.stopSequence}
+                        jobLabel={`Job ${stop.jobId.slice(0, 8)}`} status={stop.status}
+                        planned={stop.plannedArrival} arrived={stop.actualArrival} departed={stop.actualDeparture} />
                       {stop.notes ? <Typography variant="body2">Latest note: {stop.notes}</Typography> : null}
                       {completionEvidenceByStop[stop.id] ? (
                         <CompletionLocationEvidencePanel

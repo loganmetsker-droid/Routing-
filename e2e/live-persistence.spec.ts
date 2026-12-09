@@ -11,7 +11,7 @@ async function login(page: Page) {
   await page.getByTestId('login-password').fill(auditPassword);
   await page.getByTestId('login-submit').click();
   await expect(page).toHaveURL(/\/dashboard$/);
-  await expect(page.getByText('Operations Dashboard', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Today', exact: true })).toBeVisible();
 }
 
 async function findCustomer(page: Page, customerName: string) {

@@ -176,7 +176,7 @@ describe('socket auth utilities', () => {
     } as any;
     const authSessions = {
       findOne: vi.fn(async () => session),
-      save: vi.fn(async (value) => value),
+      update: vi.fn(async () => ({ affected: 1 })),
     };
 
     await expect(
@@ -186,8 +186,11 @@ describe('socket auth utilities', () => {
         authSessions as any,
       ),
     ).resolves.toMatchObject({ sessionId: 'session-1' });
-    expect(session.lastSeenAt).toBeInstanceOf(Date);
-    expect(authSessions.save).toHaveBeenCalledWith(session);
+    expect(authSessions.update).toHaveBeenCalledWith(
+      expect.objectContaining({ id: session.id, userId: session.userId }),
+      { lastSeenAt: expect.any(Date) },
+    );
+    expect(session.revokedAt).toBeNull();
   });
 
   it('builds stable organization room names', () => {

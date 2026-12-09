@@ -19,16 +19,12 @@ services:
         value: production
       - key: STRICT_ENV_VALIDATION
         value: "true"
-      - key: REQUIRE_COMPLETE_PILOT_CONFIG
-        value: "true"
       - key: PORT
         value: "10000"
       - key: AUTH_PROVIDER
         value: workos
       - key: ALLOW_LOCAL_AUTH
         value: "false"
-      - key: AUTH_SESSION_ENFORCEMENT
-        value: "true"
       - key: SWAGGER_ENABLED
         value: "false"
       - key: QUEUE_REQUIRED
@@ -38,6 +34,16 @@ services:
       - key: LAUNCH_PROFILE
         value: assisted-pilot
       - key: SELF_SERVE_BILLING_ENABLED
+        value: "false"
+      - key: TROVAN_SUPPORT_READS_ENABLED
+        value: "false"
+      - key: TROVAN_SUPPORT_WRITES_ENABLED
+        value: "false"
+      - key: TROVAN_REVENUE_TERMS_ENABLED
+        value: "false"
+      - key: TROVAN_COLLECTED_RECURRING_ENABLED
+        value: "false"
+      - key: TROVAN_INVOICE_STATUS_ENABLED
         value: "false"
       - key: SMS_NOTIFICATIONS_ENABLED
         value: "false"
@@ -51,6 +57,10 @@ services:
       - key: GEOCODING_PROVIDER
         value: mapbox
       - key: GEOCODING_API_KEY
+        sync: false
+      - key: GEOCODING_PERMANENT_ENABLED
+        sync: false
+      - key: GEOCODING_MONTHLY_REQUEST_LIMIT
         sync: false
       - key: GEOCODING_COUNTRY
         value: us
@@ -90,6 +100,22 @@ services:
       - key: WORKOS_REDIRECT_URI
         sync: false
       - key: WORKOS_LOGOUT_REDIRECT_URI
+        sync: false
+      - key: STAFF_WORKOS_CLIENT_ID
+        sync: false
+      - key: STAFF_WORKOS_API_KEY
+        sync: false
+      - key: STAFF_WORKOS_REDIRECT_URI
+        sync: false
+      - key: STAFF_WORKOS_LOGOUT_REDIRECT_URI
+        sync: false
+      - key: WORKOS_WEBHOOK_SECRET
+        sync: false
+      - key: TROVAN_OPERATOR_ORGANIZATION_ID
+        sync: false
+      - key: TROVAN_OPERATOR_WORKOS_USER_IDS
+        sync: false
+      - key: TROVAN_FINANCE_APPROVER_WORKOS_USER_IDS
         sync: false
       - key: STRIPE_SECRET_KEY
         sync: false
@@ -143,6 +169,8 @@ services:
       - key: ROUTING_MATRIX_PROVIDER
         value: osrm
       - key: ROUTING_MATRIX_BASE_URL
+        sync: false
+      - key: ROUTING_MATRIX_PROBE_COORDINATES
         sync: false
       - key: ROUTING_MATRIX_PROVIDER_LABEL
         value: contracted-osrm

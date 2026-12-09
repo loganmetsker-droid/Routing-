@@ -1,21 +1,85 @@
 {
   "releaseSha": "replace-with-the-exact-40-character-staging-sha",
   "generatedAt": "2026-08-06T00:00:00.000Z",
-  "stagingEvidenceUrl": "https://github.com/owner/repository/actions/runs/replace-me",
+  "stagingEvidenceUrl": "https://github.com/owner/repository/actions/runs/replace-me/attempts/1",
   "exercises": {
-    "postgresRestore": { "passed": true, "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/restore" },
-    "r2Recovery": { "passed": true, "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/r2" },
-    "rollback": { "passed": true, "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/rollback" },
-    "alertAcknowledgement": { "passed": true, "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/alert" },
-    "incident": { "passed": true, "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/incident" },
-    "stripeBilling": { "passed": true, "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/stripe" },
-    "postmarkDeliveryBounce": { "passed": true, "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/postmark" }
+    "postgresRestore": { "passed": false, "environment": "staging", "releaseSha": "0000000000000000000000000000000000000000", "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/restore" },
+    "r2Recovery": { "passed": false, "environment": "staging", "releaseSha": "0000000000000000000000000000000000000000", "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/r2" },
+    "rollback": { "passed": false, "environment": "staging", "releaseSha": "0000000000000000000000000000000000000000", "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/rollback" },
+    "alertAcknowledgement": {
+      "passed": false,
+      "environment": "staging",
+      "releaseSha": "0000000000000000000000000000000000000000",
+      "operator": "Name",
+      "completedAt": "2026-08-06T00:00:00.000Z",
+      "evidenceUrl": "https://evidence.example/alert",
+      "delivery": {
+        "delivered": false,
+        "eventId": "replace-with-disposable-alert-id",
+        "deliveredAt": "2026-08-06T00:00:00.000Z",
+        "evidenceUrl": "https://evidence.example/alert-delivery"
+      },
+      "ownerAcknowledgement": {
+        "acknowledged": false,
+        "eventId": "replace-with-same-disposable-alert-id",
+        "method": "manual",
+        "acknowledgedBy": "Name",
+        "acknowledgedAt": "2026-08-06T00:00:00.000Z",
+        "evidenceUrl": "https://evidence.example/alert-owner-ack"
+      }
+    },
+    "incident": { "passed": false, "environment": "staging", "releaseSha": "0000000000000000000000000000000000000000", "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/incident" },
+    "stripeBilling": { "passed": false, "environment": "staging", "releaseSha": "0000000000000000000000000000000000000000", "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/stripe" },
+    "postmarkDeliveryBounce": { "passed": false, "environment": "staging", "releaseSha": "0000000000000000000000000000000000000000", "operator": "Name", "completedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/postmark" },
+    "staffWorkspaceSupport": {
+      "passed": false,
+      "environment": "staging",
+      "releaseSha": "0000000000000000000000000000000000000000",
+      "operator": "Name",
+      "completedAt": "2026-08-06T00:00:00.000Z",
+      "evidenceUrl": "https://evidence.example/staff-support",
+      "checks": {
+        "workosTargetBoundEntry": { "passed": false, "evidenceUrl": "https://evidence.example/staff-support#entry" },
+        "auditedScopedReadAndTenantDenial": { "passed": false, "evidenceUrl": "https://evidence.example/staff-support#read-and-denial" },
+        "auditedEditAndFreshReadback": { "passed": false, "evidenceUrl": "https://evidence.example/staff-support#edit-and-readback" },
+        "expiryExitAndRevocation": { "passed": false, "evidenceUrl": "https://evidence.example/staff-support#revocation" }
+      }
+    },
+    "companyRevenueOverview": {
+      "passed": false,
+      "environment": "staging",
+      "releaseSha": "0000000000000000000000000000000000000000",
+      "operator": "Name",
+      "completedAt": "2026-08-06T00:00:00.000Z",
+      "evidenceUrl": "https://evidence.example/revenue-overview",
+      "checks": {
+        "verifiedSignedOrderSource": { "passed": false, "evidenceUrl": "https://evidence.example/revenue-overview#signed-orders" },
+        "liveContractedMrrArr": { "passed": false, "evidenceUrl": "https://evidence.example/revenue-overview#contracted-run-rate" },
+        "financeReconciliation": { "passed": false, "evidenceUrl": "https://evidence.example/revenue-overview#reconciliation" }
+      }
+    },
+    "routeDay": {
+      "passed": false,
+      "operator": "Name",
+      "completedAt": "2026-08-06T00:00:00.000Z",
+      "evidenceUrl": "https://evidence.example/route-day",
+      "releaseSha": "0000000000000000000000000000000000000000",
+      "environment": "staging",
+      "checks": {
+        "planPublishDispatch": { "passed": false, "evidenceUrl": "https://evidence.example/route-day#planning" },
+        "driverExecutionAndProof": { "passed": false, "evidenceUrl": "https://evidence.example/route-day#driver" },
+        "terminalOutcomesAndFollowUp": { "passed": false, "evidenceUrl": "https://evidence.example/route-day#outcomes" },
+        "trackingAndSuspension": { "passed": false, "evidenceUrl": "https://evidence.example/route-day#suspension" },
+        "tenantIsolationAndFreshReadback": { "passed": false, "evidenceUrl": "https://evidence.example/route-day#readback" },
+        "outboundWebhookDelivery": { "passed": false, "evidenceUrl": "https://evidence.example/route-day#outbound-webhook" }
+      }
+    }
   },
   "approvals": {
-    "repositorySecurity": { "approved": true, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/security" },
-    "privacyRetention": { "approved": true, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/privacy" },
-    "subprocessors": { "approved": true, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/subprocessors" },
-    "pilotAgreement": { "approved": true, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/pilot-agreement" },
-    "launchOwner": { "approved": true, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/launch-owner" }
+    "repositorySecurity": { "approved": false, "releaseSha": "0000000000000000000000000000000000000000", "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/security" },
+    "privacyRetention": { "approved": false, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/privacy" },
+    "subprocessors": { "approved": false, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/subprocessors" },
+    "pilotAgreement": { "approved": false, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/pilot-agreement" },
+    "launchOwner": { "approved": false, "approver": "Name", "approvedAt": "2026-08-06T00:00:00.000Z", "evidenceUrl": "https://evidence.example/launch-owner" }
   }
 }

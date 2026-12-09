@@ -33,6 +33,11 @@ export class AuditService {
       timestamp: new Date().toISOString(),
     };
     this.entries.unshift(payload);
+    // This is a recent-event cache, not the durable audit history. Every event
+    // is still sent to the repository, including those evicted from memory.
+    if (this.entries.length > MAX_AUDIT_LOG_LIMIT) {
+      this.entries.length = MAX_AUDIT_LOG_LIMIT;
+    }
     void this.auditLogs.save(
       this.auditLogs.create({
         organizationId: (payload.metadata?.organizationId as string | undefined) || undefined,
@@ -45,8 +50,9 @@ export class AuditService {
         previousValue: (payload.oldValue as Record<string, unknown> | undefined) || undefined,
         newValue: (payload.newValue as Record<string, unknown> | undefined) || undefined,
       }),
-    ).catch((error) => {
-      this.logger.warn(`Failed to persist audit log: ${error?.message || error}`);
+    ).catch(() => {
+      // Database/provider exceptions may contain bound values or credentials.
+      this.logger.warn('Failed to persist audit log');
     });
     this.logger.log(
       JSON.stringify({

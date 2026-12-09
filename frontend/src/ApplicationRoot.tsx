@@ -8,6 +8,7 @@ import ErrorBoundary from './components/ui/ErrorBoundary';
 import { getTrovanDataMode, usesPreviewDataMode } from './services/dataMode';
 import './services/api.preview';
 import { installGlobalClientErrorReporting } from './services/clientErrorReporting';
+import { shouldRetryApiQuery } from './services/apiClient';
 
 const LOCAL_DEMO_AUTH_TOKEN = 'preview-auth-bypass';
 const LOCAL_PREVIEW_PORT = '5186';
@@ -47,7 +48,7 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       refetchOnWindowFocus: false,
-      retry: 1,
+      retry: shouldRetryApiQuery,
     },
   },
 });

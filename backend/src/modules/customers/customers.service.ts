@@ -4,6 +4,7 @@ import { FindOptionsWhere, ILike, Repository } from 'typeorm';
 import { Customer } from './entities/customer.entity';
 import { CreateCustomerDto } from './dto/create-customer.dto';
 import { UpdateCustomerDto } from './dto/update-customer.dto';
+import { maskJobAccessCode } from '../../common/security/access-code-crypto.service';
 
 type Actor = {
   organizationId?: string;
@@ -67,16 +68,19 @@ export class CustomersService {
   }
 
   async findOne(id: string, actor?: Actor): Promise<Customer> {
-    const customer = await this.customerRepository.findOne({
-      where: this.scopedWhere(actor, { id }),
-      relations: ['jobs'],
-    });
+    const organizationId = this.requireOrganizationId(actor);
+    const customer = await this.customerRepository
+      .createQueryBuilder('customer')
+      .leftJoinAndSelect('customer.jobs', 'job', 'job.organizationId = :organizationId', { organizationId })
+      .where('customer.id = :id', { id })
+      .andWhere('customer.organizationId = :organizationId', { organizationId })
+      .getOne();
 
     if (!customer) {
       throw new NotFoundException(`Customer with ID ${id} not found`);
     }
 
-    return customer;
+    return { ...customer, jobs: customer.jobs?.map(maskJobAccessCode) };
   }
 
   async search(query: string, actor?: Actor): Promise<Customer[]> {

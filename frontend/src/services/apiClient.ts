@@ -1,3 +1,5 @@
+import { isApiEnvelope } from '@shared/contracts';
+
 export class ApiError extends Error {
   status: number;
   details?: unknown;
@@ -9,6 +11,12 @@ export class ApiError extends Error {
     this.details = details;
   }
 }
+
+export const isAccessDeniedError = (error: unknown): boolean =>
+  error instanceof ApiError && (error.status === 401 || error.status === 403);
+
+export const shouldRetryApiQuery = (failureCount: number, error: unknown): boolean =>
+  failureCount < 1 && !isAccessDeniedError(error);
 
 export const AUTH_TOKEN_KEY = 'authToken';
 
@@ -114,11 +122,13 @@ export async function apiFetchResponse(
   }
 
   if (!response.ok) {
-    const body = await parseResponseBody(response);
+    const body: unknown = await parseResponseBody(response);
+    const envelopeMessage = response.status >= 400 && response.status < 500 &&
+      isApiEnvelope(body) && body.data === null ? body.error?.message.trim() : undefined;
     const message =
-      typeof body === 'object' && body && 'message' in body
+      envelopeMessage || (typeof body === 'object' && body && 'message' in body
         ? String((body as { message?: unknown }).message)
-        : `Request failed: ${response.status}`;
+        : `Request failed: ${response.status}`);
     throw new ApiError(message, response.status, body);
   }
 

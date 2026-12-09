@@ -155,6 +155,8 @@ export default function DriverWorkspacePage() {
                         </Typography>
                       </Stack>
                       <LinearProgress
+                        aria-label={`Route ${route.routeRun.id} stop completion`}
+                        aria-valuetext={`${route.progress.completedStops} of ${route.progress.totalStops} stops completed`}
                         variant="determinate"
                         value={progress}
                         sx={{

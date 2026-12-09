@@ -1,2 +1,2 @@
 *.pdf binary
-frontend/public/downloads/*.csv whitespace=-trailing-space
+*.csv text eol=crlf whitespace=cr-at-eol

@@ -33,6 +33,13 @@ const PublicTrackingPage = lazy(() => import('./pages/PublicTrackingPage'));
 const PublicLaunchPage = lazy(() => import('./pages/PublicLaunchPage'));
 const AcademyPage = lazy(() => import('./pages/AcademyPage'));
 const DriverHelpPage = lazy(() => import('./pages/DriverHelpPage'));
+// `ops-preview` is a deliberately local, review-only build mode. Normal
+// production builds cannot include this UI study.
+const operationsV2PreviewEnabled =
+  import.meta.env.DEV || import.meta.env.MODE === 'ops-preview';
+const OperationsV2PreviewPage = operationsV2PreviewEnabled
+  ? lazy(() => import('./pages/OperationsV2PreviewPage'))
+  : null;
 
 function AuthGate({
   children,
@@ -194,6 +201,10 @@ function withParams(element: ReactNode, params: Record<string, string> = {}) {
 function AppRoute() {
   const location = useLocation();
   const pathname = location.pathname === '/' ? '/' : location.pathname.replace(/\/+$/, '');
+
+  if (operationsV2PreviewEnabled && pathname === '/__ops-v2-preview' && OperationsV2PreviewPage) {
+    return <OperationsV2PreviewPage />;
+  }
 
   if (pathname === '/login') return <LoginRoute />;
   if (pathname === '/auth/callback') return <AuthCallbackPage />;

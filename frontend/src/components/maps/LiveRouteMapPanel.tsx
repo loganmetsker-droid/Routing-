@@ -7,12 +7,15 @@ import type {
   RouteRunStopRecord,
 } from '../../features/dispatch/api/routeRunsApi';
 import MultiRouteMap, { type MapDisplayMode } from './MultiRouteMap';
+import type { TrovanMapStyle } from './mapPresentation';
 import {
   buildMapRoutesFromRouteRuns,
   buildMapRoutesFromRoutes,
 } from './opsRouteMapUtils';
 
 type LiveRouteMapPanelProps = {
+  overviewMode?: boolean;
+  defaultMapStyle?: TrovanMapStyle;
   routes?: RouteRecord[];
   routeRuns?: RouteRunRecord[];
   routeRunStops?: RouteRunStopRecord[];
@@ -45,6 +48,8 @@ export default function LiveRouteMapPanel({
   displayMode = 'all',
   emptyTitle = 'No route geometry available',
   emptyBody = 'The map is live, but this data set has no geocoded stops or route geometry yet.',
+  defaultMapStyle,
+  overviewMode = false,
 }: LiveRouteMapPanelProps) {
   const mapRoutes = useMemo(() => {
     const runRoutes = routeRuns.length
@@ -94,6 +99,8 @@ export default function LiveRouteMapPanel({
       }}
     >
       <MultiRouteMap
+        overviewMode={overviewMode}
+        defaultMapStyle={defaultMapStyle}
         routes={mapRoutes}
         height={mapHeight}
         showLegend={showLegend}

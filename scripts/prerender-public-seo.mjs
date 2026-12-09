@@ -52,22 +52,10 @@ function setMeta(html, selectorPattern, replacement, label) {
   );
 }
 
-function addRoutePreload(html, route) {
-  if (route !== '/' && route !== '/login') return html;
-  const isLogin = route === '/login';
-  const preload = [
-    '    <link',
-    '      rel="preload"',
-    '      as="image"',
-    '      href="/marketing/product-routing-768.webp"',
-    '      type="image/webp"',
-    ...(isLogin ? ['      media="(min-width: 1100px)"'] : []),
-    '      imagesrcset="/marketing/product-routing-768.webp 768w, /marketing/product-routing.webp 1440w"',
-    `      imagesizes="${isLogin ? '54vw' : '(max-width: 900px) 94vw, 980px'}"`,
-    '      fetchpriority="high"',
-    '    />',
-  ].join('\n');
-  return html.replace('</head>', `${preload}\n  </head>`);
+// The built homepage already contains the responsive preload for its actual planner image.
+function keepHomepagePreload(html, route) {
+  if (route === '/') return html;
+  return html.replace(/<link\b(?=[^>]*\brel="preload")(?=[^>]*\bhref="\/marketing\/pilot-planner-preview-768\.webp")[^>]*>\s*/gi, '');
 }
 
 function renderRouteHtml(route, metadata) {
@@ -146,7 +134,7 @@ function renderRouteHtml(route, metadata) {
     `<meta name="twitter:image" content="${socialPreviewUrl}" />`,
     'meta name="twitter:image"',
   );
-  return addRoutePreload(html, route);
+  return keepHomepagePreload(html, route);
 }
 
 for (const [route, metadata] of Object.entries(seoCatalog)) {

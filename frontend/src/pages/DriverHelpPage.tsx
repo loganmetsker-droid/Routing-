@@ -10,7 +10,8 @@ import {
   Typography,
 } from '@mui/material';
 import { ArrowBack, CheckCircleOutlined, SchoolOutlined } from '@mui/icons-material';
-import { trovanTrainingCatalog } from '@shared/contracts';
+import { currentTrainingChapter, trovanTrainingCatalog } from '@shared/contracts';
+import { useGuideVideoTarget } from '../services/useGuideVideoTarget';
 import { Link as RouterLink } from '../router';
 import { SurfacePanel } from '../components/SurfacePanel';
 import {
@@ -24,11 +25,13 @@ const module = trovanTrainingCatalog.find((item) => item.key === 'driver-quick-s
 
 export default function DriverHelpPage() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  useGuideVideoTarget(videoRef, module);
   const progressQuery = useMyOnboardingProgressQuery();
   const mutation = useUpdateOnboardingProgressMutation();
   const [answers, setAnswers] = useState<Record<string, number>>({});
   const [score, setScore] = useState<number | null>(null);
-  const [activeChapterStart, setActiveChapterStart] = useState<number | null>(null);
+  const [activeChapterStart, setActiveChapterStart] = useState<number | null>(0);
+  const [playbackHint, setPlaybackHint] = useState('');
   const existing = progressQuery.data?.find((item) => item.moduleKey === module.key);
 
   useEffect(() => {
@@ -57,12 +60,13 @@ export default function DriverHelpPage() {
           {existing?.status === 'COMPLETED' ? <Alert severity="success" icon={<CheckCircleOutlined />} sx={{ mt: 1.2 }}>Training complete · {existing.score}%</Alert> : null}
         </SurfacePanel>
         <SurfacePanel variant="command" padding={0} sx={{ overflow: 'hidden' }}>
-          <Box ref={videoRef} component="video" id="training-video" controls playsInline preload="metadata" poster={module.posterSrc} sx={{ display: 'block', width: '100%', aspectRatio: '16 / 9', bgcolor: '#000' }}>
+          <Box ref={videoRef} component="video" id="training-video" aria-label="Driver Quick Start training video" controls playsInline preload="metadata" poster={module.posterSrc} onTimeUpdate={(event) => setActiveChapterStart(currentTrainingChapter(module.videoChapters, event.currentTarget.currentTime))} onPlay={() => setPlaybackHint('')} sx={{ display: 'block', width: '100%', aspectRatio: '16 / 9', bgcolor: '#000' }}>
             <source src={module.videoSrc} type="video/mp4" />
             <track kind="captions" src={module.captionsSrc} srcLang="en" label="English" default />
           </Box>
           <Box sx={{ p: 1.1 }}>
             <Typography variant="overline" sx={{ color: trovanColors.copper[300] }}>Video chapters</Typography>
+            {playbackHint && <Typography role="status">{playbackHint}</Typography>}
             <Stack spacing={0.6} sx={{ mt: 0.5 }}>
               {module.videoChapters.map((chapter) => (
                 <Button
@@ -73,7 +77,8 @@ export default function DriverHelpPage() {
                     if (!videoRef.current) return;
                     setActiveChapterStart(chapter.startSeconds);
                     videoRef.current.currentTime = chapter.startSeconds;
-                    void videoRef.current.play();
+                    setPlaybackHint('');
+                    void videoRef.current.play().catch(() => setPlaybackHint('Use the video play control to continue, or follow the written steps below.'));
                   }}
                   sx={{ justifyContent: 'flex-start', color: '#FFF8ED', borderColor: 'rgba(255,248,237,.3)' }}
                 >

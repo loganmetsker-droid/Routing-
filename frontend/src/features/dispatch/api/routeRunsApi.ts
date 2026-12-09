@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { FleetOperatingRule } from '@shared/contracts';
 import {
+  ApiError,
   apiFetch,
   apiFetchResponse,
   getApiBaseUrl,
@@ -13,6 +14,7 @@ import {
 } from '../../../services/api.preview';
 import { getErrorMessage, isRecord } from '../../../services/api.types';
 import { queryKeys } from '../../../services/queryKeys';
+import { isValidSignatureProofMetadata } from '../signatureProof';
 
 export type RouteRunRecord = {
   id: string;
@@ -61,7 +63,7 @@ export type RouteRunStopRecord = {
   plannedArrival?: string | null;
   actualArrival?: string | null;
   actualDeparture?: string | null;
-  proofRequired?: boolean;
+  proofRequired?: boolean | null;
   notes?: string | null;
   presentation?: {
     customerName?: string | null;
@@ -81,12 +83,12 @@ export type RouteRunStopRecord = {
     timeWindowEnd?: string | null;
   };
   proofRequirements?: {
-    signature: 'required' | 'optional' | 'not_required';
-    bol: 'required' | 'optional' | 'not_required';
-    documents: 'required' | 'optional' | 'not_required';
+    signature: 'required' | 'optional' | 'not_required' | 'unknown';
+    bol: 'required' | 'optional' | 'not_required' | 'unknown';
+    documents: 'required' | 'optional' | 'not_required' | 'unknown';
   };
   proofStatus?: {
-    proofRequired: boolean;
+    proofRequired?: boolean | null;
     proofCaptured: boolean;
     signatureCaptured: boolean;
     bolCaptured: boolean;
@@ -293,7 +295,12 @@ const buildPreviewRouteRunStops = (): RouteRunStopRecord[] =>
         timeWindowStart: null,
         timeWindowEnd: null,
       },
-      proofRequirements: defaultProofRequirements(index === route.jobIds.length - 1),
+      // Explicit demo fixture; missing requirements from real APIs remain unknown.
+      proofRequirements: {
+        signature: index === route.jobIds.length - 1 ? 'required' : 'not_required',
+        bol: 'optional',
+        documents: 'optional',
+      },
       proofStatus: {
         proofRequired: index === route.jobIds.length - 1,
         proofCaptured: false,
@@ -316,6 +323,8 @@ const buildPreviewRouteRunStops = (): RouteRunStopRecord[] =>
 const previewRouteRunStops = (): RouteRunStopRecord[] =>
   buildPreviewRouteRunStops().map(mergePreviewStopState);
 
+const TERMINAL_PREVIEW_STOP_STATUSES = new Set(['SERVICED', 'FAILED', 'RESCHEDULED', 'SKIPPED']);
+
 const previewStopEvents = (routeRunId: string): StopEventRecord[] =>
   previewRouteRunStops()
     .filter((stop) => stop.routeId === routeRunId)
@@ -328,12 +337,12 @@ const previewStopEvents = (routeRunId: string): StopEventRecord[] =>
             happenedAt: stop.actualArrival,
           })
         : null,
-      stop.actualDeparture
+      stop.actualDeparture && TERMINAL_PREVIEW_STOP_STATUSES.has(String(stop.status).toUpperCase())
         ? normalizeStopEvent({
-            id: `preview-event-${stop.id}-serviced`,
+            id: `preview-event-${stop.id}-${String(stop.status).toLowerCase()}`,
             routeRunStopId: stop.id,
-            eventType: 'SERVICED',
-            payload: {
+            eventType: String(stop.status).toUpperCase(),
+            payload: String(stop.status).toUpperCase() === 'SERVICED' ? {
               completionLocationEvidence: {
                 status: 'within_range',
                 thresholdMeters: 250,
@@ -343,7 +352,7 @@ const previewStopEvents = (routeRunId: string): StopEventRecord[] =>
                 telemetryAt: stop.actualDeparture,
                 reason: null,
               },
-            },
+            } : stop.notes ? { reason: stop.notes } : {},
             happenedAt: stop.actualDeparture,
           })
         : null,
@@ -375,10 +384,10 @@ const previewStopOverrides = new Map<string, Partial<RouteRunStopRecord>>();
 const previewProofStore: ProofArtifactRecord[] = [];
 const previewProofFileStore = new Map<string, Blob>();
 
-const defaultProofRequirements = (proofRequired?: boolean) => ({
-  signature: proofRequired ? 'required' : 'not_required',
-  bol: 'optional',
-  documents: 'optional',
+const defaultProofRequirements = (proofRequired?: boolean | null) => ({
+  signature: proofRequired === true ? 'required' : proofRequired === false ? 'not_required' : 'unknown',
+  bol: 'unknown',
+  documents: 'unknown',
 } as const);
 
 const previewExceptions = (): DispatchExceptionRecord[] =>
@@ -412,7 +421,9 @@ const previewRouteRunMessages = (routeRunId: string): RouteRunMessageRecord[] =>
 const mergePreviewStopState = (stop: RouteRunStopRecord): RouteRunStopRecord => {
   const override = previewStopOverrides.get(stop.id) || {};
   const proofs = previewProofStore.filter((proof) => proof.routeRunStopId === stop.id);
-  const signature = proofs.find((proof) => String(proof.type).toUpperCase() === 'SIGNATURE');
+  const signature = proofs.find((proof) =>
+    String(proof.type).toUpperCase() === 'SIGNATURE' &&
+    isValidSignatureProofMetadata(proof.metadata));
   const bolProofs = proofs.filter((proof) => String(proof.type).toUpperCase() === 'BOL');
   const documentProofs = proofs.filter((proof) => String(proof.type).toUpperCase() === 'DOCUMENT');
   const bolSkipped = proofs.some(
@@ -429,15 +440,20 @@ const mergePreviewStopState = (stop: RouteRunStopRecord): RouteRunStopRecord => 
     (proof) =>
       !['BOL_DECISION', 'DOCUMENTS_DECISION'].includes(
         String(proof.type).toUpperCase(),
-      ),
+      ) &&
+      (String(proof.type).toUpperCase() !== 'SIGNATURE' ||
+        isValidSignatureProofMetadata(proof.metadata)),
   );
-  const proofRequired = Boolean(override.proofRequired ?? stop.proofRequired);
+  const proofRequired = override.proofRequired ?? stop.proofRequired ?? null;
   const proofRequirements =
     override.proofRequirements || stop.proofRequirements || defaultProofRequirements(proofRequired);
-  const requiredProofComplete =
-    (proofRequirements.signature !== 'required' || Boolean(signature)) &&
-    (proofRequirements.bol !== 'required' || bolProofs.length > 0) &&
-    (proofRequirements.documents !== 'required' || documentProofs.length > 0);
+  const requirementsKnown = Object.values(proofRequirements).every((value) => value !== 'unknown');
+  const requiredProofComplete = proofRequired === false
+    ? true
+    : proofRequired === true && requirementsKnown &&
+      (proofRequirements.signature !== 'required' || Boolean(signature)) &&
+      (proofRequirements.bol !== 'required' || bolProofs.length > 0) &&
+      (proofRequirements.documents !== 'required' || documentProofs.length > 0);
   return {
     ...stop,
     ...override,
@@ -465,14 +481,21 @@ const mergePreviewStopState = (stop: RouteRunStopRecord): RouteRunStopRecord => 
 const getPreviewStop = (stopId: string) =>
   previewRouteRunStops().find((stop) => stop.id === stopId) || null;
 
+const getMutablePreviewStop = (stopId: string): RouteRunStopRecord => {
+  const stop = getPreviewStop(stopId);
+  if (!stop) throw new Error(`Preview stop ${stopId} not found.`);
+  const route = previewState.routes.find((item) => item.id === stop.routeId);
+  if (route?.status === 'completed') {
+    throw new Error('Cannot change a stop on a completed route.');
+  }
+  return stop;
+};
+
 const updatePreviewStop = (
   stopId: string,
   patch: Partial<RouteRunStopRecord>,
 ) => {
-  const current = getPreviewStop(stopId);
-  if (!current) {
-    throw new Error(`Preview stop ${stopId} not found.`);
-  }
+  const current = getMutablePreviewStop(stopId);
   previewStopOverrides.set(stopId, {
     ...(previewStopOverrides.get(stopId) || {}),
     ...patch,
@@ -480,14 +503,38 @@ const updatePreviewStop = (
   return getPreviewStop(stopId) || current;
 };
 
+const previewCompletionBlockers = (route: (typeof previewState.routes)[number]): string[] => {
+  const stops = previewRouteRunStops().filter((stop) => stop.routeId === route.id);
+  if (stops.length === 0) return ['Route has no recorded stops.'];
+  const blockers: string[] = [];
+  const jobsWithStops = new Set(stops.map((stop) => stop.jobId));
+  for (const jobId of route.jobIds) {
+    if (!jobsWithStops.has(jobId)) blockers.push(`Job ${jobId} has no recorded stop.`);
+  }
+  const outcomes = new Set(previewStopEvents(route.id).map((event) =>
+    `${event.routeRunStopId}:${event.eventType}`));
+  for (const stop of stops) {
+    const status = String(stop.status).toUpperCase();
+    if (!TERMINAL_PREVIEW_STOP_STATUSES.has(status)) {
+      blockers.push(`Stop ${stop.stopSequence} is not resolved.`);
+      continue;
+    }
+    if (!stop.actualDeparture || !outcomes.has(`${stop.id}:${status}`)) {
+      blockers.push(`Stop ${stop.stopSequence} has no recorded terminal outcome.`);
+    }
+    if (status === 'SERVICED' && !stop.proofStatus?.requiredProofComplete) {
+      blockers.push(`Stop ${stop.stopSequence} is missing required proof.`);
+    }
+  }
+  return blockers;
+};
+
 const updatePreviewRouteCompletion = (routeId: string) => {
   const route = previewState.routes.find((item) => item.id === routeId);
   if (!route) return;
+  if (route.status === 'completed') return;
   const routeStops = previewRouteRunStops().filter((stop) => stop.routeId === routeId);
-  const completedStops = routeStops.filter((stop) =>
-    ['SERVICED', 'FAILED', 'SKIPPED'].includes(String(stop.status).toUpperCase()),
-  ).length;
-  if (completedStops >= routeStops.length && routeStops.length > 0) {
+  if (route.status === 'in_progress' && previewCompletionBlockers(route).length === 0) {
     route.status = 'completed';
     route.workflowStatus = 'completed';
     route.completedAt = nowIso();
@@ -579,6 +626,9 @@ const dispatchPreviewRouteRun = async (
   payload: DispatchRouteRunPayload = {},
 ) => {
   const route = getMutablePreviewRoute(routeId);
+  if (route.status === 'completed') {
+    throw new Error('Cannot dispatch a completed route.');
+  }
   const timestamp = nowIso();
   route.status = 'assigned';
   route.workflowStatus = 'ready_for_dispatch';
@@ -605,6 +655,9 @@ const dispatchPreviewRouteRun = async (
 
 const startPreviewRouteRun = async (routeId: string) => {
   const route = getMutablePreviewRoute(routeId);
+  if (route.status === 'completed') {
+    throw new Error('Cannot start a completed route.');
+  }
   const timestamp = nowIso();
   route.status = 'in_progress';
   route.workflowStatus = 'in_progress';
@@ -615,6 +668,13 @@ const startPreviewRouteRun = async (routeId: string) => {
 
 const completePreviewRouteRun = async (routeId: string) => {
   const route = getMutablePreviewRoute(routeId);
+  if (route.status !== 'in_progress') {
+    throw new Error(`Route must be in progress to complete. Current: ${route.status}.`);
+  }
+  const blockers = previewCompletionBlockers(route);
+  if (blockers.length > 0) {
+    throw new Error(`Route cannot be completed until every stop has a recorded terminal outcome and required proof: ${blockers.join(' ')}`);
+  }
   const timestamp = nowIso();
   route.status = 'completed';
   route.workflowStatus = 'completed';
@@ -715,28 +775,35 @@ const normalizeRouteRunStop = (value: unknown): RouteRunStopRecord => {
     ? record.proofRequirements
     : {};
   const proofStatus = isRecord(record.proofStatus) ? record.proofStatus : {};
-  const proofRequired = Boolean(proofStatus.proofRequired ?? record.proofRequired);
+  const proofRequired = typeof proofStatus.proofRequired === 'boolean'
+    ? proofStatus.proofRequired
+    : typeof record.proofRequired === 'boolean'
+      ? record.proofRequired
+      : null;
   const normalizedProofRequirements = {
     signature:
       proofRequirements.signature === 'required' ||
       proofRequirements.signature === 'optional' ||
-      proofRequirements.signature === 'not_required'
+      proofRequirements.signature === 'not_required' ||
+      proofRequirements.signature === 'unknown'
         ? proofRequirements.signature
         : proofRequired
           ? 'required'
-          : 'not_required',
+          : 'unknown',
     bol:
       proofRequirements.bol === 'required' ||
       proofRequirements.bol === 'optional' ||
-      proofRequirements.bol === 'not_required'
+      proofRequirements.bol === 'not_required' ||
+      proofRequirements.bol === 'unknown'
         ? proofRequirements.bol
-        : 'optional',
+        : 'unknown',
     documents:
       proofRequirements.documents === 'required' ||
       proofRequirements.documents === 'optional' ||
-      proofRequirements.documents === 'not_required'
+      proofRequirements.documents === 'not_required' ||
+      proofRequirements.documents === 'unknown'
         ? proofRequirements.documents
-        : 'optional',
+        : 'unknown',
   } as RouteRunStopRecord['proofRequirements'];
   return {
     id:
@@ -758,7 +825,7 @@ const normalizeRouteRunStop = (value: unknown): RouteRunStopRecord => {
     actualDeparture:
       typeof record.actualDeparture === 'string' ? record.actualDeparture : null,
     proofRequired:
-      typeof record.proofRequired === 'boolean' ? record.proofRequired : undefined,
+      typeof record.proofRequired === 'boolean' ? record.proofRequired : null,
     notes: typeof record.notes === 'string' ? record.notes : null,
     presentation: {
       customerName:
@@ -820,10 +887,10 @@ const normalizeRouteRunStop = (value: unknown): RouteRunStopRecord => {
       documentsCaptured: Boolean(proofStatus.documentsCaptured),
       bolSkipped: Boolean(proofStatus.bolSkipped),
       documentsSkipped: Boolean(proofStatus.documentsSkipped),
-      requiredProofComplete: Boolean(
-        proofStatus.requiredProofComplete ??
-          (!proofRequired || proofStatus.signatureCaptured),
-      ),
+      requiredProofComplete:
+        typeof proofStatus.requiredProofComplete === 'boolean'
+          ? proofStatus.requiredProofComplete
+          : proofRequired === false,
       proofCount: Number(proofStatus.proofCount || 0),
       capturedCount: Number(proofStatus.capturedCount ?? proofStatus.proofCount ?? 0),
       skippedCount: Number(proofStatus.skippedCount || 0),
@@ -1047,10 +1114,10 @@ export async function getRouteRunDetail(
   routeRunId: string,
 ): Promise<RouteRunDetailRecord> {
   if (isPreview()) {
+    const routeRun = previewRouteRuns().find((route) => route.id === routeRunId);
+    if (!routeRun) throw new ApiError('Route run not found.', 404);
     return {
-      routeRun:
-        previewRouteRuns().find((route) => route.id === routeRunId) ||
-        previewRouteRuns()[0],
+      routeRun,
       stops: previewRouteRunStops().filter((stop) => stop.routeId === routeRunId),
       exceptions: previewExceptions().filter((item) => item.routeId === routeRunId),
       stopEvents: previewStopEvents(routeRunId),
@@ -1074,6 +1141,9 @@ export async function getRouteRunDetail(
   const data = toRecord(
     unwrapApiPayload(await apiFetch<unknown>(`/api/route-runs/${routeRunId}`)),
   );
+  if (!isRecord(data.routeRun) || data.routeRun.id !== routeRunId) {
+    throw new ApiError('The route response did not match the requested record.', 502);
+  }
   return {
     routeRun: normalizeRouteRun(data.routeRun),
     stops: getFirstArray(data, ['stops', 'items']).map(normalizeRouteRunStop),
@@ -1244,7 +1314,7 @@ export const reassignRouteRun = async (
 export const markRouteRunStopArrived = async (stopId: string) => {
   if (isPreview()) {
     const timestamp = nowIso();
-    const current = getPreviewStop(stopId);
+    const current = getMutablePreviewStop(stopId);
     const stop = updatePreviewStop(stopId, {
       status: 'ARRIVED',
       actualArrival: current?.actualArrival || timestamp,
@@ -1257,17 +1327,15 @@ export const markRouteRunStopArrived = async (stopId: string) => {
 
 export const markRouteRunStopServiced = async (stopId: string) => {
   if (isPreview()) {
-    const current = getPreviewStop(stopId);
-    if (!current) {
-      throw new Error(`Preview stop ${stopId} not found.`);
-    }
+    const current = getMutablePreviewStop(stopId);
     const requiresProof = Boolean(current.proofStatus?.proofRequired || current.proofRequired);
     const hasSignature =
       Boolean(current.proofStatus?.signatureCaptured) ||
       previewProofStore.some(
         (proof) =>
           proof.routeRunStopId === stopId &&
-          String(proof.type).toUpperCase() === 'SIGNATURE',
+          String(proof.type).toUpperCase() === 'SIGNATURE' &&
+          isValidSignatureProofMetadata(proof.metadata),
       );
     if (requiresProof && !hasSignature) {
       throw new Error('Signature proof is required before departing this stop.');
@@ -1304,6 +1372,7 @@ export const rescheduleRouteRunStop = async (stopId: string, reason: string) => 
     const stop = updatePreviewStop(stopId, {
       status: 'RESCHEDULED',
       notes: reason,
+      actualDeparture: nowIso(),
     });
     updatePreviewRouteCompletion(stop.routeId);
     return { ok: true, stop };
@@ -1318,18 +1387,11 @@ export const addRouteRunStopProof = async (
   payload: { type: string; uri: string; metadata?: Record<string, unknown> },
 ) => {
   if (isPreview()) {
-    const current = getPreviewStop(stopId);
-    if (!current) {
-      throw new Error(`Preview stop ${stopId} not found.`);
-    }
+    getMutablePreviewStop(stopId);
     const type = String(payload.type || '').toUpperCase();
     if (type === 'SIGNATURE') {
-      const signerName =
-        typeof payload.metadata?.signerName === 'string'
-          ? payload.metadata.signerName.trim()
-          : '';
-      if (!signerName) {
-        throw new Error('Signer name is required for signature proof.');
+      if (!isValidSignatureProofMetadata(payload.metadata)) {
+        throw new Error('A signer name and drawn signature are required for signature proof.');
       }
     }
     const proof = normalizeProofArtifact({
@@ -1359,10 +1421,7 @@ export const addRouteRunStopProofFile = async (
   },
 ) => {
   if (isPreview()) {
-    const current = getPreviewStop(stopId);
-    if (!current) {
-      throw new Error(`Preview stop ${stopId} not found.`);
-    }
+    getMutablePreviewStop(stopId);
     const type = String(payload.type || '').toUpperCase();
     const proof = normalizeProofArtifact({
       id: `preview-proof-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,

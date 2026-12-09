@@ -17,6 +17,9 @@ const SENSITIVE_KEY_FRAGMENTS = [
   'card',
   'cvv',
   'secret',
+  'capability',
+  'accesscode',
+  'access_code',
   'stripe',
 ];
 

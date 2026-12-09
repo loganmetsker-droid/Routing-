@@ -1,3 +1,4 @@
+import { Roles } from '../../common/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -37,6 +38,7 @@ type AuthenticatedRequest = {
 };
 
 @ApiTags('jobs')
+@Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
 @Controller('jobs')
 @ApiBearerAuth()
 export class JobsController {
@@ -53,6 +55,7 @@ export class JobsController {
   }
 
   @Post()
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Create a new job' })
   @ApiResponse({ status: 201, description: 'Job created successfully', type: Job })
   @ApiResponse({ status: 400, description: 'Invalid input data or validation failed' })
@@ -65,6 +68,7 @@ export class JobsController {
   }
 
   @Post('import')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Import multiple jobs' })
   @ApiResponse({ status: 201, description: 'Jobs imported successfully' })
   async importJobs(
@@ -132,6 +136,7 @@ export class JobsController {
   }
 
   @Get('queue')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({
     summary: 'Get BullMQ queue status for debugging',
     description: 'Returns current state of job queue including waiting, active, completed, and failed jobs',
@@ -160,8 +165,8 @@ export class JobsController {
       },
     },
   })
-  async getQueueStatus() {
-    return this.jobsService.getQueueStatus();
+  async getQueueStatus(@Req() req: AuthenticatedRequest) {
+    return this.jobsService.getQueueStatus(req.user || {});
   }
 
   @Get('time-window')
@@ -203,6 +208,7 @@ export class JobsController {
   }
 
   @Put(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Update a job' })
   @ApiParam({ name: 'id', type: 'string', format: 'uuid' })
   @ApiResponse({ status: 200, description: 'Job updated successfully', type: Job })
@@ -218,6 +224,7 @@ export class JobsController {
   }
 
   @Patch(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Partially update a job' })
   @ApiParam({ name: 'id', type: 'string', format: 'uuid' })
   @ApiResponse({ status: 200, description: 'Job updated successfully', type: Job })
@@ -233,6 +240,7 @@ export class JobsController {
   }
 
   @Delete(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Delete a job (soft delete)' })
   @ApiParam({ name: 'id', type: 'string', format: 'uuid' })

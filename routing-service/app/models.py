@@ -2,7 +2,6 @@
 
 from sqlalchemy import Column, DateTime, Integer, JSON, Numeric, String
 from sqlalchemy.dialects.postgresql import UUID
-from geoalchemy2 import Geography
 from app.database import Base
 
 
@@ -11,6 +10,7 @@ class Vehicle(Base):
     __tablename__ = "vehicles"
 
     id = Column(UUID(as_uuid=True), primary_key=True)
+    organization_id = Column(UUID(as_uuid=True), nullable=True)
     make = Column(String(100))
     model = Column(String(100))
     year = Column(Integer)
@@ -22,7 +22,7 @@ class Vehicle(Base):
     routing_profile = Column(JSON)
     fuel_type = Column(String(20))
     status = Column(String(20))
-    current_location = Column(Geography('POINT', srid=4326))
+    current_location = Column(JSON)
     current_odometer_km = Column(Numeric(10, 2))
     last_maintenance_date = Column(DateTime)
     next_maintenance_km = Column(Numeric(10, 2))
@@ -37,13 +37,14 @@ class Job(Base):
     __tablename__ = "jobs"
 
     id = Column(UUID(as_uuid=True), primary_key=True)
+    organization_id = Column(UUID(as_uuid=True), nullable=True)
     customer_name = Column(String(200))
     customer_phone = Column(String(20))
     customer_email = Column(String(100))
     pickup_address = Column(String(500))
-    pickup_location = Column(Geography('POINT', srid=4326))
+    pickup_location = Column(JSON)
     delivery_address = Column(String(500))
-    delivery_location = Column(Geography('POINT', srid=4326))
+    delivery_location = Column(JSON)
     time_window_start = Column(DateTime)
     time_window_end = Column(DateTime)
     weight = Column(Numeric(10, 2))

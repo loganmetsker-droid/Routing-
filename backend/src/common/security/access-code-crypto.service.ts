@@ -28,6 +28,25 @@ function cloneRequirements(
   return JSON.parse(JSON.stringify(requirements)) as ProtectedRoutingRequirements;
 }
 
+/** Public job representations never carry a code or its encryption envelope. */
+export function maskAccessCodeRequirements(
+  requirements?: JobRoutingRequirements | null,
+): JobRoutingRequirements | undefined {
+  const masked = cloneRequirements(requirements);
+  const site = masked?.site;
+  if (!masked || !site) return masked;
+  site.accessCodeConfigured = Boolean(
+    site.accessCodeConfigured || site.accessCodeEncrypted || site.accessCode,
+  );
+  delete site.accessCodeEncrypted;
+  delete site.accessCode;
+  return masked;
+}
+
+export function maskJobAccessCode<T extends { routingRequirements?: JobRoutingRequirements | null }>(job: T): T {
+  return { ...job, routingRequirements: maskAccessCodeRequirements(job.routingRequirements) };
+}
+
 export function parseAccessCodeKey(value: string) {
   const trimmed = value.trim();
   const key = /^[a-f0-9]{64}$/i.test(trimmed)
@@ -115,14 +134,6 @@ export class AccessCodeCryptoService {
   }
 
   mask(requirements?: JobRoutingRequirements | null): JobRoutingRequirements | undefined {
-    const masked = cloneRequirements(requirements);
-    const site = masked?.site;
-    if (!masked || !site) return masked;
-    site.accessCodeConfigured = Boolean(
-      site.accessCodeConfigured || site.accessCodeEncrypted || site.accessCode,
-    );
-    delete site.accessCodeEncrypted;
-    delete site.accessCode;
-    return masked;
+    return maskAccessCodeRequirements(requirements);
   }
 }

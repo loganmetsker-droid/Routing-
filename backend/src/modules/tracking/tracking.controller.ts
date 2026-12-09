@@ -13,6 +13,8 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { canReadFleet, FLEET_READ_ROLES } from '../../common/guards/fleet-read.roles';
 import {
   boundTrackingHistoryHours,
   TRACKING_HISTORY_POINT_LIMIT,
@@ -43,7 +45,16 @@ export class TrackingController {
     return organizationId;
   }
 
+  private requireFleetRead(req: AuthenticatedRequest): string {
+    const organizationId = this.requireOrganizationId(req);
+    if (!canReadFleet(req.user?.roles ?? (req.user?.role ? [req.user.role] : []))) {
+      throw new ForbiddenException('Fleet tracking access required');
+    }
+    return organizationId;
+  }
+
   @Get('overview')
+  @Roles(...FLEET_READ_ROLES)
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
   async overview(
@@ -51,14 +62,15 @@ export class TrackingController {
     @Query('freshnessMinutes', new ParseIntPipe({ optional: true }))
     freshnessMinutes?: number,
   ) {
-    const scopedOrganizationId = this.requireOrganizationId(req);
-    return this.trackingService.getOverview({
+    const scopedOrganizationId = this.requireFleetRead(req);
+    return this.trackingService.getActiveOverview({
       organizationId: scopedOrganizationId,
       freshnessMinutes,
     });
   }
 
   @Get('history/:vehicleId')
+  @Roles(...FLEET_READ_ROLES)
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
   async history(
@@ -66,9 +78,9 @@ export class TrackingController {
     @Param('vehicleId') vehicleId: string,
     @Query('hours', new ParseIntPipe({ optional: true })) hours?: number,
   ) {
-    const scopedOrganizationId = this.requireOrganizationId(req);
+    const scopedOrganizationId = this.requireFleetRead(req);
     const rangeHours = boundTrackingHistoryHours(hours ?? 24);
-    const history = await this.trackingService.getVehicleLocationHistory(
+    const history = await this.trackingService.getActiveVehicleLocationHistory(
       vehicleId,
       rangeHours,
       scopedOrganizationId,
@@ -103,9 +115,10 @@ export class TrackingController {
   }
 
   @Get('readiness')
+  @Roles(...FLEET_READ_ROLES)
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
   async readiness(@Req() req: AuthenticatedRequest) {
-    return this.trackingService.getReadiness(this.requireOrganizationId(req));
+    return this.trackingService.getReadiness(this.requireFleetRead(req));
   }
 }

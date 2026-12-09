@@ -11,11 +11,15 @@ from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 from app.matrix import (
     LatLng,
+    MatrixProviderError,
     MatrixResult,
     build_estimated_matrices,
     calculate_distance_km,
     resolve_route_matrices,
 )
+
+MAX_OPTIMIZER_TOTAL_SECONDS = 20.0
+MAX_SOLVER_SEARCH_SECONDS = 10.0
 
 from app.schemas import (
     OptimizeRequest,
@@ -80,6 +84,7 @@ def disjunction_penalty(priority: int, objective: OptimizationObjective) -> int:
 
 def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     started_at = time.perf_counter()
+    deadline = started_at + MAX_OPTIMIZER_TOTAL_SECONDS
     objective = normalize_objective(request.objective)
     empty_matrix = build_estimated_matrices([])
 
@@ -128,7 +133,19 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     )
     routing = pywrapcp.RoutingModel(manager)
 
-    matrix_result = resolve_route_matrices(locations)
+    remaining_seconds = deadline - time.perf_counter()
+    if remaining_seconds <= 0:
+        raise TimeoutError("optimizer deadline exceeded")
+    try:
+        matrix_result = resolve_route_matrices(
+            locations, max_wait_seconds=remaining_seconds
+        )
+    except MatrixProviderError as exc:
+        if time.perf_counter() >= deadline:
+            raise TimeoutError("optimizer deadline exceeded") from exc
+        raise
+    if time.perf_counter() >= deadline:
+        raise TimeoutError("optimizer deadline exceeded")
     distance_matrix = matrix_result.distance_m
     time_matrix = matrix_result.duration_s
     service_seconds = [0] * len(locations)
@@ -275,7 +292,12 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
         allowed_vehicle_ids = list(stop.allowed_vehicle_ids or [])
         if stop.locked_vehicle_id:
             has_explicit_vehicle_eligibility = True
-            allowed_vehicle_ids = [stop.locked_vehicle_id]
+            allowed_vehicle_ids = (
+                [stop.locked_vehicle_id]
+                if stop.allowed_vehicle_ids is None
+                or stop.locked_vehicle_id in stop.allowed_vehicle_ids
+                else []
+            )
         if has_explicit_vehicle_eligibility and not allowed_vehicle_ids:
             routing.solver().Add(routing.ActiveVar(index) == 0)
         elif allowed_vehicle_ids:
@@ -286,6 +308,8 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
             ]
             if allowed_vehicle_indexes:
                 routing.SetAllowedVehiclesForIndex(allowed_vehicle_indexes, index)
+            else:
+                routing.solver().Add(routing.ActiveVar(index) == 0)
         if stop.sequence_constraint == "first":
             stop_sequence_dimension.CumulVar(index).SetValue(1)
         elif stop.sequence_constraint == "last":
@@ -312,7 +336,12 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     search_parameters.local_search_metaheuristic = (
         routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
     )
-    search_parameters.time_limit.seconds = 10
+    remaining_ms = int((deadline - time.perf_counter()) * 1000)
+    if remaining_ms <= 0:
+        raise TimeoutError("optimizer deadline exceeded")
+    search_parameters.time_limit.FromMilliseconds(
+        min(int(MAX_SOLVER_SEARCH_SECONDS * 1000), remaining_ms)
+    )
 
     solution = routing.SolveWithParameters(search_parameters)
     if not solution:

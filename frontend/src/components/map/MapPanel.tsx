@@ -73,9 +73,10 @@ export default function MapPanel({
           border: '1px solid',
           borderColor: 'divider',
           boxShadow: 'inset 0 0 0 1px rgba(148,163,184,0.08)',
+          '& .leaflet-tile-pane': { filter: trovanMapLayer.tileFilter },
         }}
       >
-        <MapContainer attributionControl={false} center={mapCenter} zoom={mapZoom} style={{ height: '100%', width: '100%' }} scrollWheelZoom className="trovan-map">
+        <MapContainer attributionControl center={mapCenter} zoom={mapZoom} style={{ height: '100%', width: '100%' }} scrollWheelZoom className="trovan-map">
           <TileLayer
             attribution={trovanMapLayer.attribution}
             url={trovanMapLayer.url}

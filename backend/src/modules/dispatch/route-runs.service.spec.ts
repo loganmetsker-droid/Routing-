@@ -1,9 +1,33 @@
 import { RouteRunsService } from './route-runs.service';
+import { ServiceUnavailableException } from '@nestjs/common';
+import { Route } from './entities/route.entity';
+import { RouteAssignment } from './entities/route-assignment.entity';
+import { RouteRunStop } from './entities/route-run-stop.entity';
+import { StopEvent } from './entities/stop-event.entity';
+import { DispatchException } from './entities/dispatch-exception.entity';
+import { ProofArtifact } from './entities/proof-artifact.entity';
+import { ProofUploadIntent } from './entities/proof-upload-intent.entity';
+import { RouteRunMessage } from './entities/route-run-message.entity';
+import { Organization } from '../organizations/entities/organization.entity';
+import { OrganizationServiceAccess } from '../organizations/entities/organization-service-access.entity';
+import { Driver } from '../drivers/entities/driver.entity';
+import { Vehicle } from '../vehicles/entities/vehicle.entity';
+import { Job } from '../jobs/entities/job.entity';
+import { JobStop } from '../jobs/entities/job-stop.entity';
+import { TimedNoticeIneligibleError } from './services/public-tracking-lifetime.service';
 
 describe('RouteRunsService', () => {
+  const verifiedRouteData = {
+    data_quality: 'live', optimization_status: 'optimized', is_fallback: false,
+    planner_diagnostics: { provenance: { matrix_mode: 'road_network', fallback_used: false } },
+  };
+
   function matchesWhere(item: Record<string, any>, where: Record<string, any>) {
     return Object.entries(where).every(([key, val]) => {
       if (Array.isArray((val as any)?._value)) return (val as any)._value.includes(item[key]);
+      if ((val as any)?._type === 'lessThanOrEqual') {
+        return new Date(item[key]).getTime() <= new Date((val as any)._value).getTime();
+      }
       if (val && typeof val === 'object' && !Array.isArray(val)) {
         return matchesWhere(item[key] || {}, val as Record<string, any>);
       }
@@ -13,7 +37,9 @@ describe('RouteRunsService', () => {
 
   function createRepo(initial: any[] = []) {
     let items = [...initial];
-    return {
+    const transactionRepositories = new Map<any, any>();
+    const repo = {
+      transactionRepositories,
       create: (value: any) => ({ ...value, id: value.id || `id-${Math.random().toString(36).slice(2, 8)}`, createdAt: value.createdAt || new Date(), updatedAt: new Date() }),
       save: jest.fn(async (value: any) => {
         if (Array.isArray(value)) {
@@ -28,6 +54,11 @@ describe('RouteRunsService', () => {
         if (index >= 0) items[index] = { ...items[index], ...value };
         else items.push(value);
         return value;
+      }),
+      update: jest.fn(async (where: any, value: any) => {
+        const matching = items.filter((item) => matchesWhere(item, where));
+        for (const item of matching) Object.assign(item, value);
+        return { affected: matching.length };
       }),
       findOne: jest.fn(async ({ where }: any) =>
         items.find((item) => matchesWhere(item, where)) || null,
@@ -44,27 +75,279 @@ describe('RouteRunsService', () => {
         return out;
       }),
     } as any;
+    repo.manager = {
+      transaction: async (run: (manager: any) => Promise<any>) => run({
+        getRepository: (entity: any) => {
+          if (transactionRepositories.has(entity)) return transactionRepositories.get(entity);
+          if (entity === Route) return repo;
+          if (entity === Driver) return {
+            findOne: async ({ where }: any) => where.organizationId === 'org-1' && where.id === 'driver-1'
+              ? { id: 'driver-1', organizationId: 'org-1', employmentStatus: 'active' }
+              : null,
+          };
+          if (entity === Vehicle) return {
+            findOne: async ({ where }: any) => where.organizationId === 'org-1' && where.id === 'vehicle-1'
+              ? { id: 'vehicle-1', organizationId: 'org-1' }
+              : null,
+          };
+          if (entity === Organization) return { findOne: async ({ where }: any) => ({ id: where.id }) };
+          if (entity === OrganizationServiceAccess) return { findOne: async () => null };
+          throw new Error(`Unexpected repository: ${entity?.name}`);
+        },
+      }),
+    };
+    return repo;
+  }
+
+  function wireStopTransactions(routes: any, stops: any, events: any, exceptions: any, proofs?: any) {
+    routes.transactionRepositories.set(RouteRunStop, stops);
+    routes.transactionRepositories.set(StopEvent, events);
+    routes.transactionRepositories.set(DispatchException, exceptions);
+    if (proofs) routes.transactionRepositories.set(ProofArtifact, proofs);
+    routes.transactionRepositories.set(ProofUploadIntent, createRepo());
+  }
+
+  function wireReadinessTransactions(routes: any, stops: any, exceptions: any) {
+    routes.transactionRepositories.set(RouteRunStop, stops);
+    routes.transactionRepositories.set(DispatchException, exceptions);
   }
 
   const audit = { record: jest.fn() } as any;
 
+  // These tests isolate presentation/notifications. The real lifetime boundary,
+  // signed-token path and migration triggers are exercised in the PostgreSQL suite.
+  function wireLifetimeFixture(service: RouteRunsService, routes: any) {
+    Object.assign(service, { publicTrackingLifetime: {
+      issue: jest.fn(async (routeId: string, organizationId: string) => ({
+        link: { id: 'synthetic-link' },
+        recipientJobIds: (await routes.findOne({ where: { id: routeId, organizationId } }))?.jobIds || [],
+        serviceAccessVersion: 0,
+      })),
+      read: jest.fn(async (claims: any, present: any) => present(await routes.findOne({
+        where: { id: claims.routeId, organizationId: claims.organizationId },
+      }), true)),
+    } });
+  }
+
+  it('notifies only jobs on the freshly locked route, not a detached pre-move route', async () => {
+    const staleRoute = { id: 'route-1', organizationId: 'org-1', jobIds: ['job-moved'] };
+    const routes = createRepo([{ ...staleRoute, jobIds: ['job-current'] }]);
+    const notifyCustomer = jest.fn(async () => ({ ok: true }));
+    const signAsync = jest.fn(async () => 'synthetic-tracking-token');
+    const issue = jest.fn(async () => ({
+      link: { id: 'new-link' }, recipientJobIds: ['job-current'], serviceAccessVersion: 0,
+    }));
+    const service = new RouteRunsService(routes, createRepo(), createRepo(), createRepo(),
+      createRepo(), createRepo(), audit);
+    Object.assign(service, {
+      notificationsService: { notifyCustomer }, jwtService: { signAsync },
+      publicTrackingLifetime: { issue },
+    });
+
+    await (service as any).notifyRouteJobs(staleRoute, 'assignment', { expectedServiceAccessVersion: 0 },
+      { organizationId: 'org-1' });
+    expect(notifyCustomer).toHaveBeenCalledTimes(1);
+    expect(notifyCustomer).toHaveBeenCalledWith(expect.objectContaining({
+      routeId: 'route-1', jobId: 'job-current', expectedServiceAccessVersion: 0,
+    }));
+    expect(signAsync).toHaveBeenCalledWith(expect.objectContaining({ linkId: 'new-link' }),
+      expect.anything());
+
+    await (service as any).notifyRouteJobs(staleRoute, 'en_route', { jobId: 'job-moved', expectedServiceAccessVersion: 0 },
+      { organizationId: 'org-1' });
+    expect(notifyCustomer).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds dispatch, stop, and exception notices to the service epoch of their committed action', async () => {
+    const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'planned',
+      workflowStatus: 'planned', jobIds: ['job-1'] }]);
+    const stops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+      jobId: 'job-1', status: 'DISPATCHED', stopSequence: 1 }]);
+    const exceptions = createRepo();
+    wireStopTransactions(routes, stops, createRepo(), exceptions);
+    routes.transactionRepositories.set(OrganizationServiceAccess, createRepo([{
+      organizationId: 'org-1', status: 'active', version: 4,
+    }]));
+    const notifyRouteJobs = jest.fn(async () => undefined);
+    const service = new RouteRunsService(routes, stops, createRepo(), createRepo(), exceptions,
+      createRepo(), audit);
+    Object.assign(service, {
+      getDispatchReadiness: jest.fn(async () => ({ ready: true, blockers: [] })),
+      notifyRouteJobs,
+    });
+    const actor = { organizationId: 'org-1', userId: 'dispatcher-1' };
+
+    await service.dispatchRoute('route-1', {}, actor);
+    expect(notifyRouteJobs).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'route-1' }),
+      'assignment', { expectedServiceAccessVersion: 4 }, actor);
+
+    await routes.save({ ...(await routes.findOne({ where: { id: 'route-1' } })), status: 'in_progress' });
+    await service.markArrived('stop-1', actor);
+    expect(notifyRouteJobs).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'route-1' }),
+      'arriving_soon', expect.objectContaining({ jobId: 'job-1', expectedServiceAccessVersion: 4 }), actor);
+
+    await service.createException({ routeId: 'route-1', code: 'CUSTOMER_REPORTED',
+      message: 'Synthetic exception' }, actor);
+    expect(notifyRouteJobs).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'route-1' }),
+      'exception', expect.objectContaining({ expectedServiceAccessVersion: 4 }), actor);
+  });
+
   it('creates an exception when a stop fails and resolves it', async () => {
-    const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'assigned', workflowStatus: 'ready_for_dispatch' }]);
+    const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'in_progress', workflowStatus: 'in_progress' }]);
     const routeRunStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1', status: 'DISPATCHED', stopSequence: 1 }]);
     const assignments = createRepo();
     const events = createRepo();
     const exceptions = createRepo();
     const proofs = createRepo();
 
+    wireStopTransactions(routes, routeRunStops, events, exceptions, proofs);
     const service = new RouteRunsService(routes, routeRunStops, assignments, events, exceptions, proofs, audit);
+    const webhook = jest.fn(async () => ({ queued: 1 }));
+    Object.assign(service, { platformService: { dispatchWebhookEvent: webhook } });
     const failed = await service.failStop('stop-1', 'Customer unavailable', { userId: 'user-1', organizationId: 'org-1' });
 
     expect(failed.stop.status).toBe('FAILED');
     expect(failed.exception.code).toBe('STOP_FAILED');
 
+    const acknowledged = await service.resolveException(failed.exception.id,
+      { userId: 'user-1', organizationId: 'org-1' }, 'ACKNOWLEDGED');
+    expect(acknowledged.exception.status).toBe('ACKNOWLEDGED');
+    expect(webhook).toHaveBeenCalledWith(expect.objectContaining({ eventType: 'exception.acknowledged' }),
+      expect.anything());
+
     const resolved = await service.resolveException(failed.exception.id, { userId: 'user-1', organizationId: 'org-1' }, 'RESOLVED');
     expect(resolved.exception.status).toBe('RESOLVED');
+    expect(webhook).toHaveBeenCalledWith(expect.objectContaining({ eventType: 'exception.resolved' }),
+      expect.anything());
   });
+
+  it.each(['completed', 'cancelled'] as const)(
+    'rejects stop lifecycle transitions after the route is %s without side effects',
+    async (status) => {
+      const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status, jobIds: ['job-1'] }]);
+      const stops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+        jobId: 'job-1', status: 'ARRIVED', proofRequired: false, stopSequence: 1 }]);
+      const assignments = createRepo();
+      const events = createRepo();
+      const exceptions = createRepo();
+      const proofs = createRepo();
+      const guardAudit = { record: jest.fn() } as any;
+      const webhook = jest.fn();
+      const notifyCustomer = jest.fn();
+      wireStopTransactions(routes, stops, events, exceptions, proofs);
+      const service = new RouteRunsService(routes, stops, assignments, events, exceptions, proofs, guardAudit);
+      Object.assign(service, {
+        platformService: { dispatchWebhookEvent: webhook },
+        notificationsService: {
+          notifyCustomer,
+          getCustomerNotificationPolicy: jest.fn(async () => ({ completionVarianceThresholdMeters: 250 })),
+        },
+        jwtService: { signAsync: jest.fn(async () => 'synthetic-tracking-token') },
+        publicTrackingLifetime: { issue: jest.fn(async () => ({
+          link: { id: 'synthetic-link' }, recipientJobIds: ['job-1'],
+        })) },
+      });
+      const actor = { userId: 'user-1', organizationId: 'org-1' };
+
+      await expect(service.markArrived('stop-1', actor)).rejects.toThrow('Route is no longer active');
+      await expect(service.markServiced('stop-1', actor)).rejects.toThrow('Route is no longer active');
+      await expect(service.failStop('stop-1', 'Unable to deliver', actor)).rejects.toThrow('Route is no longer active');
+      await expect(service.rescheduleStop('stop-1', 'Customer requested another day', actor))
+        .rejects.toThrow('Route is no longer active');
+      expect((await stops.findOne({ where: { id: 'stop-1', organizationId: 'org-1' } })).status).toBe('ARRIVED');
+      expect(stops.save).not.toHaveBeenCalled();
+      expect(events.save).not.toHaveBeenCalled();
+      expect(exceptions.save).not.toHaveBeenCalled();
+      expect(guardAudit.record).not.toHaveBeenCalled();
+      expect(notifyCustomer).not.toHaveBeenCalled();
+      expect(webhook).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['planned', 'assigned'] as const)(
+    'does not record a driver outcome before a %s route starts', async (status) => {
+      const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status }]);
+      const stops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+        status: 'DISPATCHED', stopSequence: 1 }]);
+      const events = createRepo();
+      const exceptions = createRepo();
+      const guardAudit = { record: jest.fn() } as any;
+      wireStopTransactions(routes, stops, events, exceptions);
+      const service = new RouteRunsService(routes, stops, createRepo(), events, exceptions,
+        createRepo(), guardAudit);
+      const actor = { userId: 'user-1', organizationId: 'org-1' };
+
+      await expect(service.markArrived('stop-1', actor)).rejects.toThrow('Route has not started');
+      await expect(service.failStop('stop-1', 'Unable to deliver', actor)).rejects.toThrow('Route has not started');
+      await expect(service.rescheduleStop('stop-1', 'Customer requested another day', actor))
+        .rejects.toThrow('Route has not started');
+      expect((await stops.findOne({ where: { id: 'stop-1' } })).status).toBe('DISPATCHED');
+      expect(stops.save).not.toHaveBeenCalled();
+      expect(events.save).not.toHaveBeenCalled();
+      expect(exceptions.save).not.toHaveBeenCalled();
+      expect(guardAudit.record).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['SERVICED', 'FAILED', 'RESCHEDULED', 'SKIPPED'] as const)(
+    'does not replace a %s terminal stop outcome', async (status) => {
+      const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'in_progress' }]);
+      const stops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+        status, stopSequence: 1 }]);
+      const events = createRepo();
+      const exceptions = createRepo();
+      const guardAudit = { record: jest.fn() } as any;
+      wireStopTransactions(routes, stops, events, exceptions);
+      const service = new RouteRunsService(routes, stops, createRepo(), events, exceptions,
+        createRepo(), guardAudit);
+      const actor = { userId: 'user-1', organizationId: 'org-1' };
+
+      await expect(service.markArrived('stop-1', actor)).rejects.toThrow('terminal outcome');
+      await expect(service.failStop('stop-1', 'Unable to deliver', actor)).rejects.toThrow('terminal outcome');
+      expect((await stops.findOne({ where: { id: 'stop-1' } })).status).toBe(status);
+      expect(stops.save).not.toHaveBeenCalled();
+      expect(events.save).not.toHaveBeenCalled();
+      expect(exceptions.save).not.toHaveBeenCalled();
+      expect(guardAudit.record).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['completed', 'cancelled'] as const)(
+    'rejects proof and note mutations after a route is %s', async (status) => {
+      const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status }]);
+      const stops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+        status: 'SERVICED', stopSequence: 1 }]);
+      const events = createRepo();
+      const proofs = createRepo();
+      const guardAudit = { record: jest.fn() } as any;
+      wireStopTransactions(routes, stops, events, createRepo(), proofs);
+      const storage = { planProofFile: jest.fn(() => ({ uri: 'r2://proof', metadata: {
+        storageKey: 'proof', storageProvider: 'r2', storageBucket: 'test',
+      } })), saveProofFile: jest.fn() };
+      const service = new RouteRunsService(routes, stops, createRepo(), events,
+        createRepo(), proofs, guardAudit);
+      Object.assign(service, { proofStorage: storage });
+      const actor = { userId: 'user-1', organizationId: 'org-1' };
+      const file = { buffer: Buffer.from('%PDF-1.7\nsynthetic proof'),
+        originalname: 'receipt.pdf', mimetype: 'application/pdf' };
+
+      await expect(service.addProof('stop-1', { type: 'SIGNATURE', uri: 'inline-signature',
+        metadata: { signerName: 'Signer', strokes: [[{ x: 0.1, y: 0.2 }, { x: 0.2, y: 0.3 }]] },
+      }, actor)).rejects.toThrow('Route is no longer active');
+      await expect(service.addProofFile('stop-1', { type: 'DOCUMENT' }, file, actor))
+        .rejects.toThrow('Route is no longer active');
+      await expect(service.recordProofDecision('stop-1', { type: 'BOL', required: false }, actor))
+        .rejects.toThrow('Route is no longer active');
+      await expect(service.addNote('stop-1', 'Late edit', actor))
+        .rejects.toThrow('Route is no longer active');
+      expect(proofs.save).not.toHaveBeenCalled();
+      expect(events.save).not.toHaveBeenCalled();
+      expect(stops.save).not.toHaveBeenCalled();
+      expect(routes.transactionRepositories.get(ProofUploadIntent).save).not.toHaveBeenCalled();
+      expect(storage.saveProofFile).not.toHaveBeenCalled();
+      expect(guardAudit.record).not.toHaveBeenCalled();
+    },
+  );
 
   it('adds notes without resetting stop status and exposes timeline/proofs', async () => {
     const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'in_progress', workflowStatus: 'in_progress' }]);
@@ -74,28 +357,76 @@ describe('RouteRunsService', () => {
     const exceptions = createRepo();
     const proofs = createRepo();
 
+    wireStopTransactions(routes, routeRunStops, events, exceptions, proofs);
     const service = new RouteRunsService(routes, routeRunStops, assignments, events, exceptions, proofs, audit);
     const noted = await service.addNote('stop-1', 'Gate code required', { userId: 'user-1', organizationId: 'org-1' });
-    const proof = await service.addProof('stop-1', { type: 'PHOTO', uri: 'https://example.test/proof.jpg' }, { userId: 'user-1', organizationId: 'org-1' });
+    await expect(service.addProof('stop-1', { type: 'PHOTO', uri: 'https://example.test/proof.jpg' }, { userId: 'user-1', organizationId: 'org-1' })).rejects.toThrow('upload endpoint');
+    expect(proofs.save).not.toHaveBeenCalled();
+    const proof = await service.addProof('stop-1', { type: 'SIGNATURE', uri: 'inline-signature', metadata: {
+      signerName: 'Test signer', strokes: [[{ x: 0.1, y: 0.2 }, { x: 0.2, y: 0.3 }]],
+    } }, { userId: 'user-1', organizationId: 'org-1' });
     const timeline = await service.getStopTimeline('stop-1', { userId: 'user-1', organizationId: 'org-1' });
     const proofList = await service.getStopProofs('stop-1', { userId: 'user-1', organizationId: 'org-1' });
 
     expect(noted.stop.status).toBe('ARRIVED');
     expect(noted.stop.notes).toBe('Gate code required');
     expect(timeline.events.map((event: any) => event.eventType)).toContain('NOTE_ADDED');
-    expect(proof.proof.type).toBe('PHOTO');
+    expect(proof.proof.type).toBe('SIGNATURE');
     expect(proofList.proofs).toHaveLength(1);
+  });
+
+  it('records no successful proof side effects on storage failure and allows one successful retry', async () => {
+    const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'in_progress' }]);
+    const stops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1', status: 'ARRIVED' }]);
+    const events = createRepo();
+    const proofs = createRepo();
+    const proofAudit = { record: jest.fn() };
+    const platformService = { dispatchWebhookEvent: jest.fn(async () => undefined) };
+    const proofStorage = { saveProofFile: jest.fn(), planProofFile: jest.fn() };
+    const service = new RouteRunsService(routes, stops, createRepo(), events, createRepo(), proofs, proofAudit as any);
+    wireStopTransactions(routes, stops, events, createRepo(), proofs);
+    Object.assign(service, { proofStorage, platformService });
+    const actor = { userId: 'user-1', organizationId: 'org-1' };
+    const file = { buffer: Buffer.from('%PDF-1.7\nsynthetic proof'), originalname: 'receipt.pdf', mimetype: 'application/pdf' };
+    const stored = {
+      uri: 'r2://synthetic/owned-proof',
+      metadata: { storageProvider: 'r2', storageKey: 'owned-proof', originalName: 'receipt.pdf', mimeType: 'application/pdf', size: file.buffer.length },
+    };
+    proofStorage.planProofFile.mockReturnValue(stored);
+    proofStorage.saveProofFile.mockRejectedValueOnce(new ServiceUnavailableException('Storage temporarily unavailable'));
+    await expect(service.addProofFile('stop-1', { type: 'DOCUMENT' }, file, actor)).rejects.toThrow('temporarily unavailable');
+    expect(proofs.save).not.toHaveBeenCalled();
+    expect(events.save).not.toHaveBeenCalled();
+    expect(stops.save).not.toHaveBeenCalled();
+    expect(proofAudit.record).not.toHaveBeenCalled();
+    expect(platformService.dispatchWebhookEvent).not.toHaveBeenCalled();
+    expect((await service.getStopProofs('stop-1', actor)).proofs).toEqual([]);
+
+    proofStorage.saveProofFile.mockResolvedValueOnce(stored);
+    const result = await service.addProofFile('stop-1', { type: 'DOCUMENT' }, file, actor);
+    expect(result.ok).toBe(true);
+    expect(result.proof).toMatchObject({ organizationId: 'org-1', routeRunStopId: 'stop-1', uri: stored.uri });
+    expect(proofStorage.saveProofFile).toHaveBeenLastCalledWith(expect.objectContaining({ organizationId: 'org-1', routeRunStopId: 'stop-1', buffer: file.buffer }), stored);
+    expect(proofs.save).toHaveBeenCalledTimes(1);
+    expect(events.save).toHaveBeenCalledTimes(1);
+    expect(proofAudit.record).toHaveBeenCalledTimes(1);
+    expect(platformService.dispatchWebhookEvent).toHaveBeenCalledTimes(1);
+    expect(stops.save).not.toHaveBeenCalled();
+    expect((await service.getStopProofs('stop-1', actor)).proofs).toHaveLength(1);
   });
 
   it('records audit entries for route and stop lifecycle transitions', async () => {
     audit.record.mockClear();
-    const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'assigned', workflowStatus: 'ready_for_dispatch' }]);
+    const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'assigned', workflowStatus: 'ready_for_dispatch',
+      driverId: 'driver-1', vehicleId: 'vehicle-1', routeData: verifiedRouteData }]);
     const routeRunStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1', status: 'DISPATCHED', stopSequence: 1 }]);
     const assignments = createRepo();
     const events = createRepo();
     const exceptions = createRepo();
     const proofs = createRepo();
 
+    wireStopTransactions(routes, routeRunStops, events, exceptions, proofs);
+    routes.transactionRepositories.set(Vehicle, createRepo([{ id: 'vehicle-1', organizationId: 'org-1' }]));
     const service = new RouteRunsService(routes, routeRunStops, assignments, events, exceptions, proofs, audit);
     await service.startRoute('route-1', { userId: 'user-1', organizationId: 'org-1' });
     await service.markArrived('stop-1', { userId: 'user-1', organizationId: 'org-1' });
@@ -117,6 +448,67 @@ describe('RouteRunsService', () => {
       entityId: 'route-1',
       action: 'route-run.completed',
     }));
+  });
+
+  it.each(['completed', 'cancelled'] as const)(
+    'does not restart or reassign a %s route run',
+    async (status) => {
+      const actualStart = new Date('2026-09-01T09:00:00.000Z');
+      const routes = createRepo([{
+        id: 'route-1', organizationId: 'org-1', status,
+        workflowStatus: status, actualStart, vehicleId: 'vehicle-1',
+        driverId: null, routeData: verifiedRouteData,
+      }]);
+      const assignments = createRepo();
+      routes.transactionRepositories.set(RouteAssignment, assignments);
+      const guardAudit = { record: jest.fn() } as any;
+      const webhook = jest.fn();
+      const service = new RouteRunsService(
+        routes, createRepo(), assignments, createRepo(), createRepo(), createRepo(),
+        guardAudit, createRepo(), createRepo([{ id: 'vehicle-1', organizationId: 'org-1' }]),
+      );
+      Object.assign(service, { platformService: { dispatchWebhookEvent: webhook } });
+      const actor = { userId: 'dispatcher-1', organizationId: 'org-1' };
+
+      await expect(service.startRoute('route-1', actor)).rejects.toThrow('Route is no longer active');
+      await expect(service.reassign('route-1', { reason: 'late change' }, actor))
+        .rejects.toThrow('Route is no longer active');
+
+      expect(await routes.findOne({ where: { id: 'route-1', organizationId: 'org-1' } }))
+        .toMatchObject({ status, workflowStatus: status, actualStart });
+      expect(routes.save).not.toHaveBeenCalled();
+      expect(assignments.save).not.toHaveBeenCalled();
+      expect(guardAudit.record).not.toHaveBeenCalled();
+      expect(webhook).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not complete a route with unresolved stops or emit completion side effects', async () => {
+    audit.record.mockClear();
+    const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'in_progress',
+      workflowStatus: 'in_progress', jobIds: ['job-1'] }]);
+    const stops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+      jobId: 'job-1', status: 'ARRIVED', stopSequence: 1 }]);
+    const events = createRepo();
+    const proofs = createRepo();
+    wireStopTransactions(routes, stops, events, createRepo(), proofs);
+    routes.transactionRepositories.set(Job, {
+      createQueryBuilder: () => ({
+        where: () => ({
+          andWhere: () => ({
+            orderBy: () => ({
+              setLock: () => ({ getMany: async () => [{ id: 'job-1', assignedRouteId: 'route-1' }] }),
+            }),
+          }),
+        }),
+      }),
+    });
+    const service = new RouteRunsService(routes, stops, createRepo(), events, createRepo(), proofs, audit);
+
+    await expect(service.completeRoute('route-1', { userId: 'user-1', organizationId: 'org-1' }))
+      .rejects.toThrow('Route cannot be completed');
+    expect((await routes.findOne({ where: { id: 'route-1' } })).status).toBe('in_progress');
+    expect(audit.record).not.toHaveBeenCalled();
   });
 
   it('sends one timed on-the-way notification only for the next eligible stop', async () => {
@@ -160,6 +552,7 @@ describe('RouteRunsService', () => {
       notifications,
     );
 
+    wireLifetimeFixture(service, routes);
     const result = await service.processTimedCustomerNotifications(now);
 
     expect(result).toEqual({ processedRoutes: 1, eligibleStops: 1 });
@@ -172,6 +565,107 @@ describe('RouteRunsService', () => {
       eventType: 'en_route',
       eta: new Date(now.getTime() + 10 * 60_000).toISOString(),
     }));
+  });
+
+  it('does not replay old-route notices or issue a new old-route link after reactivation', async () => {
+    const now = new Date('2026-08-04T14:00:00.000Z');
+    const routes = createRepo([{ id: 'route-old', organizationId: 'org-1',
+      status: 'in_progress', jobIds: ['job-old'], createdAt: new Date(now.getTime() - 86_400_000) }]);
+    const stops = createRepo([{ id: 'stop-old', organizationId: 'org-1', routeId: 'route-old',
+      jobId: 'job-old', status: 'PENDING', stopSequence: 1, plannedArrival: now }]);
+    const access = createRepo([{ organizationId: 'org-1', status: 'suspended', version: 1,
+      changedAt: new Date(now.getTime() - 3_600_000) }]);
+    routes.transactionRepositories.set(OrganizationServiceAccess, access);
+    const notifications = { getCustomerNotificationPolicy: jest.fn(async () => ({
+      onTheWayEnabled: true, onTheWayMinutesBefore: 30,
+      onTheWayRequirePreviousCompletion: true,
+    })), notifyCustomer: jest.fn(async () => []) };
+    const issue = jest.fn(async (routeId: string) => ({ link: { id: `link-${routeId}` },
+      recipientJobIds: routeId === 'route-old' ? ['job-old'] : ['job-new'], serviceAccessVersion: 2 }));
+    const service = new RouteRunsService(routes, stops, createRepo(), createRepo(),
+      createRepo(), createRepo(), audit);
+    Object.assign(service, { notificationsService: notifications,
+      publicTrackingLifetime: { issue }, jwtService: { signAsync: jest.fn(async () => 'token') } });
+
+    expect(await service.processTimedCustomerNotifications(now))
+      .toEqual({ processedRoutes: 1, eligibleStops: 0 });
+    await access.save({ organizationId: 'org-1', status: 'active', version: 2,
+      changedAt: new Date(now.getTime() - 60_000) });
+    expect(await service.processTimedCustomerNotifications(now))
+      .toEqual({ processedRoutes: 1, eligibleStops: 0 });
+    expect(issue).not.toHaveBeenCalled();
+    expect(notifications.notifyCustomer).not.toHaveBeenCalled();
+
+    await routes.save({ id: 'route-new', organizationId: 'org-1', status: 'in_progress',
+      jobIds: ['job-new'], createdAt: new Date(now.getTime() - 30_000) });
+    await stops.save({ id: 'stop-new', organizationId: 'org-1', routeId: 'route-new',
+      jobId: 'job-new', status: 'PENDING', stopSequence: 1, plannedArrival: now });
+    expect(await service.processTimedCustomerNotifications(now))
+      .toEqual({ processedRoutes: 2, eligibleStops: 1 });
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect(issue).toHaveBeenCalledWith('route-new', 'org-1', expect.any(Date), expect.any(Function),
+      { automaticTimedNotice: true });
+    expect(notifications.notifyCustomer).toHaveBeenCalledWith(expect.objectContaining({
+      routeId: 'route-new', jobId: 'job-new', eventType: 'en_route', expectedServiceAccessVersion: 2,
+    }));
+  });
+
+  it('continues time-sensitive notices for another tenant after one route fails', async () => {
+    const now = new Date('2026-08-04T14:00:00.000Z');
+    const routes = createRepo([
+      { id: 'route-bad', organizationId: 'org-1', status: 'in_progress',
+        jobIds: ['job-bad'], plannedStart: new Date(now.getTime() - 60_000) },
+      { id: 'route-good', organizationId: 'org-2', status: 'in_progress',
+        jobIds: ['job-good'], plannedStart: now },
+    ]);
+    const stops = createRepo([
+      { id: 'stop-bad', organizationId: 'org-1', routeId: 'route-bad',
+        jobId: 'job-bad', status: 'PENDING', stopSequence: 1, plannedArrival: now },
+      { id: 'stop-good', organizationId: 'org-2', routeId: 'route-good',
+        jobId: 'job-good', status: 'PENDING', stopSequence: 1, plannedArrival: now },
+    ]);
+    const notifications = { getCustomerNotificationPolicy: jest.fn(async () => ({
+      onTheWayEnabled: true, onTheWayMinutesBefore: 30,
+      onTheWayRequirePreviousCompletion: true,
+    })), notifyCustomer: jest.fn(async () => []) };
+    const issue = jest.fn(async (routeId: string) => {
+      if (routeId === 'route-bad') throw new ServiceUnavailableException('Synthetic provider failure');
+      return { link: { id: 'good-link' }, recipientJobIds: ['job-good'] };
+    });
+    const service = new RouteRunsService(routes, stops, createRepo(), createRepo(),
+      createRepo(), createRepo(), audit);
+    Object.assign(service, { notificationsService: notifications,
+      publicTrackingLifetime: { issue }, jwtService: { signAsync: jest.fn(async () => 'token') } });
+
+    expect(await service.processTimedCustomerNotifications(now))
+      .toEqual({ processedRoutes: 2, eligibleStops: 1 });
+    expect(issue).toHaveBeenCalledTimes(2);
+    expect(notifications.notifyCustomer).toHaveBeenCalledTimes(1);
+    expect(notifications.notifyCustomer).toHaveBeenCalledWith(expect.objectContaining({
+      organizationId: 'org-2', routeId: 'route-good', jobId: 'job-good', eventType: 'en_route',
+    }));
+  });
+
+  it('treats reactivation during timed link issuance as an unsent notice, not a route-start failure', async () => {
+    const now = new Date('2026-08-04T14:00:00.000Z');
+    const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'in_progress',
+      jobIds: ['job-1'] }]);
+    const stops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+      jobId: 'job-1', status: 'PENDING', stopSequence: 1, plannedArrival: now }]);
+    const notifyCustomer = jest.fn();
+    const service = new RouteRunsService(routes, stops, createRepo(), createRepo(),
+      createRepo(), createRepo(), audit);
+    Object.assign(service, { notificationsService: { getCustomerNotificationPolicy: jest.fn(async () => ({
+      onTheWayEnabled: true, onTheWayMinutesBefore: 30,
+      onTheWayRequirePreviousCompletion: true,
+    })), notifyCustomer }, publicTrackingLifetime: { issue: jest.fn(async () => {
+      throw new TimedNoticeIneligibleError();
+    }) }, jwtService: { signAsync: jest.fn() } });
+
+    await expect((service as any).processRouteTimedNotifications(
+      await routes.findOne({ where: { id: 'route-1' } }), now,
+    )).resolves.toBe(0);
+    expect(notifyCustomer).not.toHaveBeenCalled();
   });
 
   it('records completion-location variance and opens an exception outside the configured radius', async () => {
@@ -226,6 +720,8 @@ describe('RouteRunsService', () => {
       list: jest.fn(async () => []),
     } as any;
     const jwtService = { signAsync: jest.fn(async () => 'tracking-token') } as any;
+    wireStopTransactions(routes, routeRunStops, events, exceptions, createRepo());
+    routes.transactionRepositories.set(Driver, drivers);
     const service = new RouteRunsService(
       routes,
       routeRunStops,
@@ -246,6 +742,7 @@ describe('RouteRunsService', () => {
       jobStops,
     );
 
+    wireLifetimeFixture(service, routes);
     const result = await service.markServiced('stop-1', {
       userId: 'driver-1',
       email: 'driver@trovan.test',
@@ -280,6 +777,7 @@ describe('RouteRunsService', () => {
     const events = createRepo();
     const exceptions = createRepo();
     const proofs = createRepo();
+    wireStopTransactions(routes, routeRunStops, events, exceptions, proofs);
 
     const service = new RouteRunsService(routes, routeRunStops, assignments, events, exceptions, proofs, audit);
     const routeLevel = await service.createException(
@@ -360,12 +858,14 @@ describe('RouteRunsService', () => {
         workflowStatus: 'planned',
       },
     ]);
+    const exceptions = createRepo();
+    wireReadinessTransactions(routes, routeRunStops, exceptions);
     const service = new RouteRunsService(
       routes,
       routeRunStops,
       createRepo(),
       createRepo(),
-      createRepo(),
+      exceptions,
       createRepo(),
       audit,
     );
@@ -380,6 +880,127 @@ describe('RouteRunsService', () => {
     await expect(service.dispatchRoute('route-no-stops', {}, actor)).rejects.toThrow(
       'Route is not ready to dispatch',
     );
+  });
+
+  it.each([
+    { name: 'simulated output', routeData: { data_quality: 'simulated', is_fallback: true } },
+    { name: 'estimated matrix', routeData: { planner_diagnostics: { provenance: { matrix_mode: 'estimated', fallback_used: false } } } },
+    { name: 'unverified planning provenance', routeData: { optimizer_provenance: { matrixMode: 'estimated', fallbackUsed: true } } },
+    { name: 'missing legacy provenance', routeData: {} },
+  ])('blocks $name at route-run dispatch and start without side effects', async ({ routeData }) => {
+    const routes = createRepo([{
+      id: 'route-1', organizationId: 'org-1', vehicleId: 'vehicle-1', driverId: 'driver-1',
+      status: 'planned', workflowStatus: 'planned', routeData,
+    }]);
+    const stops = createRepo([{
+      id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+      jobId: 'job-1', jobStopId: 'job-stop-1', status: 'PENDING', stopSequence: 1,
+    }]);
+    const messages = createRepo();
+    routes.transactionRepositories.set(RouteRunMessage, messages);
+    const exceptions = createRepo();
+    wireReadinessTransactions(routes, stops, exceptions);
+    const service = new RouteRunsService(
+      routes, stops, createRepo(), createRepo(), exceptions, createRepo(), audit,
+    );
+    Object.assign(service, {
+      routeRunMessages: messages,
+      platformService: { dispatchWebhookEvent: jest.fn() },
+      notificationsService: { createDelivery: jest.fn() },
+    });
+    const actor = { userId: 'dispatcher-1', organizationId: 'org-1', roles: ['DISPATCHER'] };
+    audit.record.mockClear();
+
+    await expect(service.dispatchRoute('route-1', { note: 'Do not send' }, actor)).rejects.toMatchObject({
+      response: {
+        blockers: expect.arrayContaining([
+          expect.objectContaining({ code: 'ROUTE_QUALITY_NOT_DISPATCHABLE' }),
+        ]),
+      },
+    });
+    await expect(service.startRoute('route-1', actor)).rejects.toThrow('ROUTE_QUALITY_NOT_DISPATCHABLE');
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(messages.save).not.toHaveBeenCalled();
+    expect(audit.record).not.toHaveBeenCalled();
+    expect((service as any).platformService.dispatchWebhookEvent).not.toHaveBeenCalled();
+    expect((service as any).notificationsService.createDelivery).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'missing driver', driverId: null, vehicleId: 'vehicle-1', withStop: true, exception: false,
+      code: 'MISSING_DRIVER' },
+    { name: 'missing vehicle', driverId: 'driver-1', vehicleId: null, withStop: true, exception: false,
+      code: 'MISSING_VEHICLE' },
+    { name: 'foreign vehicle', driverId: 'driver-1', vehicleId: 'vehicle-other', withStop: true, exception: false,
+      code: 'VEHICLE_UNAVAILABLE' },
+    { name: 'no stops', driverId: 'driver-1', vehicleId: 'vehicle-1', withStop: false, exception: false,
+      code: 'NO_STOPS' },
+    { name: 'open exception', driverId: 'driver-1', vehicleId: 'vehicle-1', withStop: true, exception: true,
+      code: 'OPEN_EXCEPTION' },
+  ])('does not start a route run with $name or emit side effects', async (caseValue) => {
+    const routes = createRepo([{
+      id: 'route-1', organizationId: 'org-1', driverId: caseValue.driverId,
+      vehicleId: caseValue.vehicleId, status: 'assigned', workflowStatus: 'ready_for_dispatch',
+      routeData: verifiedRouteData,
+    }]);
+    const stops = createRepo(caseValue.withStop ? [{ id: 'stop-1', routeId: 'route-1', organizationId: 'org-1' }] : []);
+    const exceptions = createRepo(caseValue.exception ? [{
+      id: 'exception-1', routeId: 'route-1', organizationId: 'org-1', status: 'OPEN',
+      code: 'ACCESS_ISSUE', message: 'Dock blocked',
+    }] : []);
+    wireReadinessTransactions(routes, stops, exceptions);
+    const webhook = jest.fn();
+    const timedNotifications = jest.fn();
+    const guardAudit = { record: jest.fn() } as any;
+    const service = new RouteRunsService(routes, stops, createRepo(), createRepo(), exceptions,
+      createRepo(), guardAudit);
+    Object.assign(service, { platformService: { dispatchWebhookEvent: webhook },
+      processRouteTimedNotifications: timedNotifications });
+
+    await expect(service.startRoute('route-1', { organizationId: 'org-1', userId: 'dispatcher-1' }))
+      .rejects.toMatchObject({ response: { blockers: expect.arrayContaining([
+        expect.objectContaining({ code: caseValue.code }),
+      ]) } });
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(guardAudit.record).not.toHaveBeenCalled();
+    expect(webhook).not.toHaveBeenCalled();
+    expect(timedNotifications).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { action: 'dispatch', blocker: 'NO_STOPS' },
+    { action: 'start', blocker: 'NO_STOPS' },
+    { action: 'dispatch', blocker: 'OPEN_EXCEPTION' },
+    { action: 'start', blocker: 'OPEN_EXCEPTION' },
+  ] as const)('uses transaction-current $blocker data for $action', async ({ action, blocker }) => {
+    const routes = createRepo([{
+      id: 'route-1', organizationId: 'org-1', driverId: 'driver-1', vehicleId: 'vehicle-1',
+      status: 'planned', workflowStatus: 'planned', routeData: verifiedRouteData,
+    }]);
+    const staleStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1' }]);
+    const currentStops = createRepo(blocker === 'NO_STOPS' ? [] : [{
+      id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+    }]);
+    const staleExceptions = createRepo();
+    const currentExceptions = createRepo(blocker === 'OPEN_EXCEPTION' ? [{
+      id: 'exception-1', organizationId: 'org-1', routeId: 'route-1', status: 'OPEN',
+      code: 'ACCESS_ISSUE', message: 'Dock blocked',
+    }] : []);
+    routes.transactionRepositories.set(RouteRunStop, currentStops);
+    routes.transactionRepositories.set(DispatchException, currentExceptions);
+    const guardAudit = { record: jest.fn() } as any;
+    const service = new RouteRunsService(routes, staleStops, createRepo(), createRepo(),
+      staleExceptions, createRepo(), guardAudit);
+    const actor = { organizationId: 'org-1', userId: 'dispatcher-1' };
+
+    const operation = action === 'dispatch'
+      ? service.dispatchRoute('route-1', {}, actor)
+      : service.startRoute('route-1', actor);
+    await expect(operation).rejects.toMatchObject({ response: { blockers: expect.arrayContaining([
+      expect.objectContaining({ code: blocker }),
+    ]) } });
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(guardAudit.record).not.toHaveBeenCalled();
   });
 
   it('blocks dispatch while a route has an open exception', async () => {
@@ -414,6 +1035,7 @@ describe('RouteRunsService', () => {
         message: 'Dock is blocked',
       },
     ]);
+    wireReadinessTransactions(routes, routeRunStops, exceptions);
     const service = new RouteRunsService(
       routes,
       routeRunStops,
@@ -433,7 +1055,40 @@ describe('RouteRunsService', () => {
     ).rejects.toThrow('Route is not ready to dispatch');
   });
 
-  it('marks a route as sent to driver without starting it and records an optional note', async () => {
+  it.each([
+    { name: 'foreign tenant', driver: { id: 'driver-other', organizationId: 'org-2', employmentStatus: 'active' } },
+    { name: 'inactive', driver: { id: 'driver-other', organizationId: 'org-1', employmentStatus: 'inactive' } },
+  ])('blocks dispatch with a $name driver even when the route stores that ID', async ({ driver }) => {
+    const routes = createRepo([{
+      id: 'route-1', organizationId: 'org-1', vehicleId: 'vehicle-1', driverId: driver.id,
+      status: 'planned', workflowStatus: 'planned', routeData: verifiedRouteData,
+    }]);
+    const stops = createRepo([{
+      id: 'stop-1', organizationId: 'org-1', routeId: 'route-1',
+      jobId: 'job-1', jobStopId: 'job-stop-1', status: 'PENDING', stopSequence: 1,
+    }]);
+    routes.transactionRepositories.set(Driver, createRepo([driver]));
+    const exceptions = createRepo();
+    wireReadinessTransactions(routes, stops, exceptions);
+    const service = new RouteRunsService(
+      routes, stops, createRepo(), createRepo(), exceptions, createRepo(), audit,
+    );
+    await expect(service.dispatchRoute('route-1', {}, {
+      userId: 'dispatcher-1', organizationId: 'org-1', roles: ['DISPATCHER'],
+    })).rejects.toMatchObject({
+      response: { blockers: expect.arrayContaining([
+        expect.objectContaining({ code: 'DRIVER_UNAVAILABLE' }),
+      ]) },
+    });
+    expect(routes.save).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { source: 'direct optimizer', routeData: verifiedRouteData },
+    { source: 'published route plan', routeData: {
+      optimizer_provenance: { type: 'OPTIMIZER_PROVENANCE', matrixMode: 'road_network', fallbackUsed: false },
+    } },
+  ])('marks a $source route as sent to driver without starting it and records an optional note', async ({ routeData }) => {
     const routes = createRepo([
       {
         id: 'route-1',
@@ -443,6 +1098,7 @@ describe('RouteRunsService', () => {
         status: 'planned',
         workflowStatus: 'planned',
         actualStart: null,
+        routeData,
       },
     ]);
     const routeRunStops = createRepo([
@@ -457,12 +1113,15 @@ describe('RouteRunsService', () => {
       },
     ]);
     const messages = createRepo();
+    routes.transactionRepositories.set(RouteRunMessage, messages);
+    const exceptions = createRepo();
+    wireReadinessTransactions(routes, routeRunStops, exceptions);
     const service = new RouteRunsService(
       routes,
       routeRunStops,
       createRepo(),
       createRepo(),
-      createRepo(),
+      exceptions,
       createRepo(),
       audit,
       undefined,
@@ -507,6 +1166,7 @@ describe('RouteRunsService', () => {
         driverId: null,
         status: 'planned',
         workflowStatus: 'planned',
+        routeData: verifiedRouteData,
       },
     ]);
     const drivers = createRepo([
@@ -516,15 +1176,18 @@ describe('RouteRunsService', () => {
         currentVehicleId: 'vehicle-1',
       },
     ]);
+    const assignments = createRepo();
+    routes.transactionRepositories.set(RouteAssignment, assignments);
     const service = new RouteRunsService(
       routes,
       createRepo(),
-      createRepo(),
+      assignments,
       createRepo(),
       createRepo(),
       createRepo(),
       audit,
       drivers,
+      createRepo([{ id: 'vehicle-1', organizationId: 'org-1' }]),
     );
 
     const result = await service.reassign(
@@ -535,6 +1198,23 @@ describe('RouteRunsService', () => {
 
     expect(result.routeRun.driverId).toBe('driver-1');
     expect(result.routeRun.vehicleId).toBe('vehicle-1');
+  });
+
+  it('blocks reassignment of a legacy route without optimizer evidence before writes', async () => {
+    const routes = createRepo([{
+      id: 'route-legacy', organizationId: 'org-1', status: 'planned',
+      vehicleId: 'vehicle-1', driverId: 'driver-1', routeData: {},
+    }]);
+    const assignments = createRepo();
+    const service = new RouteRunsService(
+      routes, createRepo(), assignments, createRepo(), createRepo(), createRepo(), audit,
+    );
+
+    await expect(service.reassign('route-legacy', { driverId: 'driver-2' }, {
+      userId: 'dispatcher-1', organizationId: 'org-1', roles: ['DISPATCHER'],
+    })).rejects.toThrow('ROUTE_QUALITY_NOT_DISPATCHABLE');
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(assignments.save).not.toHaveBeenCalled();
   });
 
   it('creates branded public tracking links and scopes driver manifests to the authenticated driver', async () => {
@@ -686,6 +1366,16 @@ describe('RouteRunsService', () => {
       accessCodes,
     );
 
+    // The manifest now performs every database read on its service-state lock's
+    // transaction connection, including driver, stop, proof, and presentation reads.
+    routes.transactionRepositories.set(Driver, drivers);
+    routes.transactionRepositories.set(Vehicle, vehicles);
+    routes.transactionRepositories.set(RouteRunStop, routeRunStops);
+    routes.transactionRepositories.set(ProofArtifact, proofs);
+    routes.transactionRepositories.set(Job, jobs);
+    routes.transactionRepositories.set(JobStop, jobStops);
+
+    wireLifetimeFixture(service, routes);
     const shareLink = await service.createPublicTrackingLink('route-1', {
       userId: 'dispatcher-1',
       organizationId: 'org-1',
@@ -697,6 +1387,16 @@ describe('RouteRunsService', () => {
       email: 'driver@example.com',
       organizationId: 'org-1',
       roles: ['DRIVER'],
+    });
+    const viewerDetail = await service.detail('route-1', {
+      userId: 'viewer-1',
+      organizationId: 'org-1',
+      roles: ['VIEWER'],
+    });
+    const ownerDetail = await service.detail('route-1', {
+      userId: 'owner-1',
+      organizationId: 'org-1',
+      roles: ['OWNER'],
     });
 
     expect(shareLink.url).toContain('/track/signed-token');
@@ -712,7 +1412,10 @@ describe('RouteRunsService', () => {
     expect(JSON.stringify(publicTracking)).not.toContain('Internal');
     expect(manifest.routes).toHaveLength(1);
     expect(manifest.routes[0].routeRun.id).toBe('route-1');
+    expect(manifest.routes[0].latestTelemetry).toBeNull();
     expect(manifest.routes[0].stops[0].presentation.access.code).toBe('4821');
+    expect(viewerDetail.stops[0].presentation.access).toBeNull();
+    expect(ownerDetail.stops[0].presentation.access.code).toBe('4821');
     expect(accessCodes.reveal).toHaveBeenCalled();
     await expect(
       service.detail('route-2', {
@@ -751,12 +1454,23 @@ describe('RouteRunsService', () => {
         status: 'ARRIVED',
         stopSequence: 1,
       },
+      {
+        id: 'stop-2',
+        organizationId: 'org-1',
+        routeId: 'route-2',
+        jobId: 'job-2',
+        jobStopId: 'job-stop-2',
+        status: 'PENDING',
+        stopSequence: 1,
+      },
     ]);
     const assignments = createRepo();
     const events = createRepo();
     const exceptions = createRepo();
     const proofs = createRepo();
     const messages = createRepo();
+    routes.transactionRepositories.set(RouteRunStop, routeRunStops);
+    routes.transactionRepositories.set(RouteRunMessage, messages);
     const drivers = createRepo([
       {
         id: 'driver-1',
@@ -767,6 +1481,7 @@ describe('RouteRunsService', () => {
         phone: '555-0100',
       },
     ]);
+    routes.transactionRepositories.set(Driver, drivers);
     const service = new RouteRunsService(
       routes,
       routeRunStops,
@@ -796,6 +1511,7 @@ describe('RouteRunsService', () => {
       organizationId: 'org-1',
       roles: ['DRIVER'],
     };
+    const mixedViewerDriverActor = { ...driverActor, roles: ['VIEWER', 'DRIVER'] };
 
     const sent = await service.createRouteMessage(
       'route-1',
@@ -823,6 +1539,23 @@ describe('RouteRunsService', () => {
     await expect(service.listRouteMessages('route-2', driverActor)).rejects.toThrow(
       'Route run not found: route-2',
     );
+    await expect(service.listRouteMessages('route-2', mixedViewerDriverActor)).rejects.toThrow(
+      'Route run not found: route-2',
+    );
+    await expect(service.markArrived('stop-2', mixedViewerDriverActor)).rejects.toThrow(
+      'Route run not found: route-2',
+    );
+    await expect(service.addProof('stop-2', {
+      type: 'SIGNATURE', uri: 'inline-signature', metadata: {
+        signerName: 'Synthetic recipient', strokes: [[{ x: 0.1, y: 0.2 }, { x: 0.2, y: 0.3 }]],
+      },
+    }, mixedViewerDriverActor)).rejects.toThrow('Route run not found: route-2');
+    await expect(service.createRouteMessage('route-2', { body: 'Unauthorized dispatch message' },
+      mixedViewerDriverActor)).rejects.toThrow('Route run not found: route-2');
+    const mixedMessage = await service.createRouteMessage('route-1',
+      { body: 'Assigned driver checking in.' }, mixedViewerDriverActor);
+    expect(mixedMessage.message.senderRole).toBe('DRIVER');
+    expect(messages.save).toHaveBeenCalledTimes(4);
   });
 
   it('requires signature proof before departing a proof-required stop', async () => {
@@ -851,6 +1584,7 @@ describe('RouteRunsService', () => {
     const events = createRepo();
     const exceptions = createRepo();
     const proofs = createRepo();
+    wireStopTransactions(routes, routeRunStops, events, exceptions, proofs);
     const service = new RouteRunsService(
       routes,
       routeRunStops,
@@ -866,6 +1600,30 @@ describe('RouteRunsService', () => {
       'Signature proof is required before departing this stop',
     );
 
+    await proofs.save(proofs.create({
+      id: 'legacy-signature', organizationId: 'org-1', routeRunStopId: 'stop-1',
+      type: 'SIGNATURE', uri: 'inline-signature', metadata: { signerName: 'Legacy signer' },
+    }));
+    await expect(service.markServiced('stop-1', actor)).rejects.toThrow(
+      'Signature proof is required before departing this stop',
+    );
+    for (const metadata of [
+      { signerName: 'Jordan Receiver' },
+      { signerName: 'Jordan Receiver', strokes: [null] },
+      { signerName: 'Jordan Receiver', strokes: [[null]] },
+      { signerName: 'Jordan Receiver', strokes: [[{ x: 0.1, y: 0.2 }]] },
+      { signerName: 'Jordan Receiver', strokes: [[{ x: 0.1, y: 0.2 }, { x: 0.1, y: 0.2 }]] },
+      { signerName: 'Jordan Receiver', strokes: [[{ x: 0.1, y: 0.2 }, { x: 2, y: 0.3 }]] },
+      { signerName: 'Jordan Receiver', strokes: [Array.from({ length: 1025 }, (_, index) =>
+        ({ x: index % 2 ? 0.1 : 0.2, y: 0.3 }))] },
+    ]) {
+      await expect(service.addProof('stop-1', {
+        type: 'SIGNATURE', uri: 'inline-signature', metadata,
+      }, actor)).rejects.toThrow('Signature proof requires a valid drawn trace');
+    }
+    expect((await proofs.find()).map((proof: any) => proof.id)).toEqual(['legacy-signature']);
+    expect(await events.find()).toEqual([]);
+
     const signature = await service.addProof(
       'stop-1',
       {
@@ -874,7 +1632,7 @@ describe('RouteRunsService', () => {
         metadata: {
           signerName: 'Jordan Receiver',
           capturedAt: '2026-05-06T18:15:00.000Z',
-          strokes: [[{ x: 0.1, y: 0.2 }]],
+          strokes: [[{ x: 0.1, y: 0.2 }, { x: 0.2, y: 0.3 }]],
         },
       },
       actor,
@@ -983,6 +1741,7 @@ describe('RouteRunsService', () => {
       jwtService,
     );
 
+    wireLifetimeFixture(service, routes);
     const tracking = await service.getPublicTracking('signed-token');
     expect(tracking.vehicle).toBeNull();
   });
@@ -1045,6 +1804,7 @@ describe('RouteRunsService', () => {
       jwtService,
     );
 
+    wireLifetimeFixture(service, routes);
     const tracking = await service.getPublicTracking('signed-token');
     const serialized = JSON.stringify(tracking);
 

@@ -4,7 +4,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { GraphQLModule } from '@nestjs/graphql';
 import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
 import { BullModule } from '@nestjs/bull';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { TerminusModule } from '@nestjs/terminus';
 import { APP_GUARD } from '@nestjs/core';
 import { join } from 'path';
@@ -16,6 +16,7 @@ import { graphqlConfig, isGraphqlEnabled } from './config/graphql.config';
 // Guards
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
+import { RequestThrottlerGuard } from './common/guards/request-throttler.guard';
 
 // Feature modules
 import { AuthModule } from './modules/auth/auth.module';
@@ -37,6 +38,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { PlatformModule } from './modules/platform/platform.module';
 import { PublicApiModule } from './modules/public-api/public-api.module';
 import { MarketingLeadsModule } from './modules/marketing-leads/marketing-leads.module';
+import { StaffOperationsModule } from './modules/staff-operations/staff-operations.module';
 import { OnboardingModule } from './modules/onboarding/onboarding.module';
 import { AuditModule } from './common/audit/audit.module';
 import { RuntimeStatusModule } from './common/runtime/runtime-status.module';
@@ -147,6 +149,7 @@ import { AccessCodeCryptoModule } from './common/security/access-code-crypto.mod
     PlatformModule,
     PublicApiModule,
     MarketingLeadsModule,
+    StaffOperationsModule,
     OnboardingModule,
   ],
   providers: [
@@ -160,7 +163,7 @@ import { AccessCodeCryptoModule } from './common/security/access-code-crypto.mod
     },
     {
       provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      useClass: RequestThrottlerGuard,
     },
   ],
 })

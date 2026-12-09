@@ -21,6 +21,7 @@ test.describe('fleet constraints and load planning', () => {
 
     await page.getByRole('button', { name: 'Add Vehicle' }).click();
     await expect(page.getByRole('dialog')).toBeVisible();
+    await page.getByText('Advanced routing constraints', { exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Cargo envelope and pallet fit' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Driver eligibility' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Vehicle operating rules' })).toBeVisible();
@@ -49,6 +50,7 @@ test.describe('fleet constraints and load planning', () => {
 
   test('dispatcher sees fit and blocker reasons for fragile pallet work', async ({ page }) => {
     await gotoPreview(page, '/jobs');
+    await page.getByRole('button', { name: 'View job job-jane-1', exact: true }).click();
 
     const fitPanel = page.getByTestId('job-fleet-fit-estimate');
     await expect(fitPanel).toBeVisible();

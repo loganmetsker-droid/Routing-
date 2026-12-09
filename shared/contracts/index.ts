@@ -44,6 +44,10 @@ export interface ApiListData<T> {
 
 export interface ApiListResponse<T> extends ApiResponse<ApiListData<T>> {}
 
+// Keep the interactive import and the authenticated bulk endpoint on one
+// bounded batch contract. Larger assisted imports require a reviewed workflow.
+export const MAX_JOBS_PER_IMPORT = 25;
+
 export const marketingRequestTypes = [
   'Route audit',
   'Book demo',
@@ -120,7 +124,7 @@ export const assistedPilotPlanCatalog: readonly AssistedPilotPlan[] = [
     selfServeEnabled: false,
     dispatcherSeats: 999,
     requestType: 'Security review',
-    cta: 'Review route-day ROI',
+    cta: 'Request enterprise security review',
     publicDescription:
       'For multi-team fleets requiring security review, implementation planning, API access, and custom support terms.',
     features: [

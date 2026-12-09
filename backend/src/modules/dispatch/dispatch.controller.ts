@@ -11,6 +11,7 @@ import {
   ParseUUIDPipe,
   HttpCode,
   HttpStatus,
+  ForbiddenException,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -160,6 +161,7 @@ export class DispatchController {
       action: DomainEvents.route.created,
       source: 'user',
       newValue: { vehicleId: route.vehicleId, status: route.status },
+      metadata: { organizationId: req.user?.organizationId },
     });
     return this.presentRouteResponse(route);
   }
@@ -237,9 +239,9 @@ export class DispatchController {
 
   @Put('routes/:id')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER')
-  @ApiOperation({ summary: 'Update a route' })
+  @ApiOperation({ summary: 'Transition a route or stage notes and planned start in a draft' })
   @ApiParam({ name: 'id', type: 'string', format: 'uuid' })
-  @ApiResponse({ status: 200, description: 'Route updated', type: Route })
+  @ApiResponse({ status: 200, description: 'Returns the unchanged live route for draft edits; retrieve /versions to review the draft', type: Route })
   @ApiResponse({ status: 404, description: 'Route not found' })
   update(
     @Req() req: AuthenticatedRequest,
@@ -253,27 +255,28 @@ export class DispatchController {
 
   @Patch('routes/:id')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER')
-  @ApiOperation({ summary: 'Partially update a route' })
+  @ApiOperation({ summary: 'Transition a route or stage notes and planned start in a draft' })
   @ApiParam({ name: 'id', type: 'string', format: 'uuid' })
-  @ApiResponse({ status: 200, description: 'Route updated', type: Route })
+  @ApiResponse({ status: 200, description: 'Returns the unchanged live route for draft edits; retrieve /versions to review the draft', type: Route })
   @ApiResponse({ status: 404, description: 'Route not found' })
-  partialUpdate(
+  async partialUpdate(
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateRouteDto: UpdateRouteDto,
   ): Promise<DispatchRouteResponse> {
+    const route = await this.dispatchService.update(id, updateRouteDto, req.user);
     this.auditService.record({
       actorId: req.user?.userId || 'unknown',
       actorType: 'user',
       entityType: 'route',
       entityId: id,
-      action: DomainEvents.route.updated,
+      action: updateRouteDto.notes !== undefined || updateRouteDto.plannedStart !== undefined
+        ? DomainEvents.route.draftUpdated : DomainEvents.route.updated,
       source: 'user',
       newValue: updateRouteDto as Record<string, unknown>,
+      metadata: { organizationId: req.user?.organizationId },
     });
-    return this.dispatchService
-      .update(id, updateRouteDto, req.user)
-      .then((route) => this.presentRouteResponse(route));
+    return this.presentRouteResponse(route);
   }
 
   @Post('routes/:id/assign')
@@ -303,6 +306,7 @@ export class DispatchController {
       action: DomainEvents.dispatch.assignmentCreated,
       source: 'user',
       newValue: { routeId, driverId: dto.driverId },
+      metadata: { organizationId: req.user?.organizationId },
     });
     return this.presentRouteResponse(route);
   }
@@ -432,12 +436,14 @@ export class DispatchController {
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiResponse({ status: 200, description: 'Optimization job lifecycle records' })
   getOptimizationJobs(
+    @Req() req: AuthenticatedRequest,
     @Query('limit') limit?: string,
   ): DispatchOptimizationJobsResponse {
     const parsedLimit = limit ? Number(limit) : 100;
     return {
       jobs: this.dispatchService.getOptimizationJobs(
         parsedLimit,
+        req.user,
       ) as OptimizationJobRecord[],
     };
   }
@@ -506,6 +512,7 @@ export class DispatchController {
       action: DomainEvents.exception.created,
       source: 'user',
       newValue: { routeId, action: dto.action, exceptionCategory: dto.exceptionCategory },
+      metadata: { organizationId: req.user?.organizationId },
     });
     const route = await this.dispatchService.findOne(routeId, req.user);
     return {
@@ -540,6 +547,7 @@ export class DispatchController {
       action: DomainEvents.exception.acknowledged,
       source: 'user',
       newValue: { routeId, status: rerouteRequest.status },
+      metadata: { organizationId: req.user?.organizationId },
     });
     const route = await this.dispatchService.findOne(routeId, req.user);
     return {
@@ -574,6 +582,7 @@ export class DispatchController {
       action: DomainEvents.exception.dismissed,
       source: 'user',
       newValue: { routeId, status: rerouteRequest.status },
+      metadata: { organizationId: req.user?.organizationId },
     });
     const route = await this.dispatchService.findOne(routeId, req.user);
     return {
@@ -601,13 +610,14 @@ export class DispatchController {
       req.user,
     );
     this.auditService.record({
-      actorId: req.user?.userId || dto.appliedBy || 'system',
+      actorId: req.user?.userId || 'system',
       actorType: 'user',
       entityType: 'exception',
       entityId: rerouteRequest.id,
       action: DomainEvents.exception.resolved,
       source: 'user',
       newValue: { routeId, status: rerouteRequest.status, overrideRequested: dto.overrideRequested || false },
+      metadata: { organizationId: req.user?.organizationId },
     });
     const route = await this.dispatchService.findOne(routeId, req.user);
     return {
@@ -725,13 +735,13 @@ export class DispatchController {
   @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Manually trigger auto-dispatch (for testing)',
+    summary: 'Manually trigger route planning (for testing)',
     description:
-      'Manually runs the auto-dispatch worker that normally runs every minute. Returns detailed results.',
+      'Manually runs the minute-based planning worker. New routes remain planned until an active driver is assigned and dispatch readiness is reviewed; no route is started automatically.',
   })
   @ApiResponse({
     status: 200,
-    description: 'Auto-dispatch completed',
+    description: 'Route planning completed; no route started automatically',
     schema: {
       type: 'object',
       properties: {
@@ -739,6 +749,7 @@ export class DispatchController {
         message: { type: 'string' },
         error: { type: 'string' },
         routesCreated: { type: 'number' },
+        routesStarted: { type: 'number' },
         routeIds: { type: 'array', items: { type: 'string' } },
         failedVehicles: { type: 'array' },
         durationMs: { type: 'number' },
@@ -748,8 +759,12 @@ export class DispatchController {
     },
   })
   @ApiResponse({ status: 500, description: 'Auto-dispatch failed' })
-  async manualDispatch(@Body() payload: ManualDispatchDto = {}) {
-    const result = await this.dispatchWorker.manualDispatch(payload.objective);
+  async manualDispatch(@Req() req: AuthenticatedRequest, @Body() payload: ManualDispatchDto = {}) {
+    const organizationId = req.user?.organizationId;
+    if (!organizationId) {
+      throw new ForbiddenException('Organization context required');
+    }
+    const result = await this.dispatchWorker.manualDispatch(payload.objective, organizationId);
     return {
       ...result,
       timestamp: new Date(),

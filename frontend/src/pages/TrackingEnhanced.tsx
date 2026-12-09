@@ -8,6 +8,7 @@ import {
   IconButton,
   LinearProgress,
   List,
+  ListItem,
   ListItemButton,
   ListItemText,
   Slider,
@@ -27,11 +28,13 @@ import {
   TileLayer,
   useMap,
 } from 'react-leaflet';
+import 'leaflet/dist/leaflet.css';
 import { StatusPill, type StatusPillTone } from '../components/StatusPill';
 import { PageHeader } from '../components/PageHeader';
 import { SurfacePanel } from '../components/SurfacePanel';
 import { KpiTile } from '../components/KpiTile';
 import LoadingState from '../components/ui/LoadingState';
+import { isAccessDeniedError } from '../services/apiClient';
 import {
   useDispatchOptimizerHealthQuery,
   useRoutesQuery,
@@ -308,16 +311,47 @@ export default function TrackingEnhanced() {
 
   const emptyState = liveLocations.length === 0;
 
-  const refreshTracking = async () => {
+  const sources = [
+    { name: 'Routes', query: routesQuery },
+    { name: 'Drivers', query: driversQuery },
+    { name: 'Optimizer health', query: optimizerHealthQuery },
+    { name: 'Vehicle locations', query: trackingQuery },
+  ];
+  const failedSources = sources.filter(({ query }) => query.isError);
+  const accessDenied = [...sources, { name: 'History', query: historyQuery }]
+    .some(({ query }) => isAccessDeniedError(query.error));
+  const retrySources = async () => {
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: queryKeys.trackingOverview }),
-      selectedVehicleId
-        ? queryClient.invalidateQueries({
-            queryKey: queryKeys.trackingHistory(selectedVehicleId, historyHours),
-          })
-        : Promise.resolve(),
+      ...sources.filter(({ query }) => query.isError).map(({ query }) => query.refetch()),
+      ...(historyQuery.isError && selectedVehicleId ? [historyQuery.refetch()] : []),
     ]);
-    setLastManualRefreshAt(new Date());
+  };
+
+  if (accessDenied || failedSources.some(({ query }) => query.data === undefined)) {
+    return (
+      <Box>
+        <PageHeader title="Tracking" subtitle="Follow reported vehicle locations and review route history." />
+        <Alert severity="error" action={
+          <Button aria-label="Retry tracking data" onClick={() => void retrySources()} disabled={sources.some(({ query }) => query.isFetching) || historyQuery.isFetching}>
+            Retry
+          </Button>
+        }>
+          <Typography variant="subtitle2">{accessDenied ? 'Tracking access unavailable' : 'Tracking data unavailable'}</Typography>
+          {accessDenied ? 'Tracking is hidden until access is confirmed.' : 'Failed requests are not evidence that no vehicles are reporting.'}
+          {failedSources.length ? ` Affected sources: ${failedSources.map(({ name }) => name).join(', ')}.` : ''}
+        </Alert>
+      </Box>
+    );
+  }
+
+  const refreshTracking = async () => {
+    const results = await Promise.all([
+      trackingQuery.refetch(),
+      selectedVehicleId
+        ? historyQuery.refetch()
+        : Promise.resolve(null),
+    ]);
+    setLastManualRefreshAt(results.some((result) => result?.isError) ? null : new Date());
   };
 
   const togglePlayback = () => {
@@ -331,9 +365,8 @@ export default function TrackingEnhanced() {
   return (
     <Box>
       <PageHeader
-        eyebrow="Live Dispatch"
-        title="Telemetry monitoring"
-        subtitle="Compare planned routes with recorded movement, inspect signal freshness, and replay a vehicle's reported positions."
+        title="Tracking"
+        subtitle="Follow reported vehicle locations and review route history."
         actions={
           <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
             <Button
@@ -358,17 +391,30 @@ export default function TrackingEnhanced() {
             ) : null}
             <StatusPill
               label={
-                optimizerHealth?.status === 'healthy'
-                  ? 'System healthy'
-                  : 'Needs review'
+                optimizerHealthQuery.isError
+                  ? 'Optimizer health unavailable'
+                  : optimizerHealth?.status === 'healthy'
+                    ? 'Optimizer healthy'
+                    : optimizerHealth?.status === 'degraded'
+                      ? 'Optimizer degraded'
+                      : 'Optimizer unavailable'
               }
               tone={
-                optimizerHealth?.status === 'healthy' ? 'success' : 'warning'
+                !optimizerHealthQuery.isError && optimizerHealth?.status === 'healthy' ? 'success' : 'warning'
               }
             />
           </Stack>
         }
       />
+
+      {failedSources.length ? (
+        <Alert severity="warning" sx={{ mb: 2 }} action={
+          <Button aria-label="Retry tracking data" onClick={() => void retrySources()} disabled={sources.some(({ query }) => query.isFetching)}>Retry</Button>
+        }>
+          <Typography variant="subtitle2">Tracking refresh incomplete</Typography>
+          Previously loaded data remains visible. {failedSources.map(({ name, query }) => `${name}: last loaded ${new Date(query.dataUpdatedAt).toLocaleTimeString()}`).join('; ')}.
+        </Alert>
+      ) : null}
 
       {emptyState ? (
         <SurfacePanel variant="command" sx={{ py: 5, px: { xs: 2.5, md: 4 } }}>
@@ -423,7 +469,7 @@ export default function TrackingEnhanced() {
       ) : (
         <>
           <Grid container spacing={2.5} sx={{ mb: 2.5 }}>
-            <Grid item xs={12} md={4}>
+            <Grid item xs={12} sm={4}>
               <KpiTile
                 label="Vehicles reporting"
                 value={liveLocations.length}
@@ -431,7 +477,7 @@ export default function TrackingEnhanced() {
                 tone={freshnessCounts.stale ? 'warning' : 'success'}
               />
             </Grid>
-            <Grid item xs={12} md={4}>
+            <Grid item xs={12} sm={4}>
               <KpiTile
                 label="Newest recorded ping"
                 value={lastUpdateLabel}
@@ -443,7 +489,7 @@ export default function TrackingEnhanced() {
                 tone={freshnessCounts.live ? 'success' : 'warning'}
               />
             </Grid>
-            <Grid item xs={12} md={4}>
+            <Grid item xs={12} sm={4}>
               <KpiTile
                 label="Fleet signal coverage"
                 value={`${activeVehicles}/${totalVehicles}`}
@@ -461,6 +507,7 @@ export default function TrackingEnhanced() {
             <Grid item xs={12} lg={8}>
               <SurfacePanel variant="command" sx={{ p: 0, overflow: 'hidden' }}>
                 <Box
+                  className="workspace-map-heading"
                   sx={{
                     p: 2.25,
                     borderBottom: '1px solid',
@@ -551,7 +598,7 @@ export default function TrackingEnhanced() {
                     <StatusPill label="Actual" tone="accent" />
                   </Box>
                   <MapContainer
-                    attributionControl={false}
+                    attributionControl
                     center={mapCenter}
                     zoom={10}
                     style={{ height: '100%', width: '100%' }}
@@ -704,8 +751,9 @@ export default function TrackingEnhanced() {
                         clockMs,
                       );
                       return (
+                        <ListItem key={location.vehicleId} disablePadding>
                         <ListItemButton
-                          key={location.vehicleId}
+                          aria-pressed={location.vehicleId === selectedVehicleId}
                           selected={location.vehicleId === selectedVehicleId}
                           onClick={() =>
                             setSelectedVehicleChoice(location.vehicleId)
@@ -746,6 +794,7 @@ export default function TrackingEnhanced() {
                             }}
                           />
                         </ListItemButton>
+                        </ListItem>
                       );
                     })}
                   </List>
@@ -814,7 +863,7 @@ export default function TrackingEnhanced() {
                       </Alert>
                     ) : null}
 
-                    {!historyQuery.isFetching && historyPoints.length === 0 ? (
+                    {!historyQuery.isFetching && !historyQuery.isError && historyPoints.length === 0 ? (
                       <Alert severity="info">
                         No recorded telemetry for this vehicle in the last{' '}
                         {historyHours} hour{historyHours === 1 ? '' : 's'}. Trovan
@@ -843,7 +892,7 @@ export default function TrackingEnhanced() {
 
                         <Box>
                           <Stack direction="row" alignItems="center" spacing={1}>
-                            <Tooltip title={isPlaying ? 'Pause replay' : 'Play replay'}>
+                            <Tooltip describeChild title={isPlaying ? 'Pause replay' : 'Play replay'}>
                               <span>
                                 <IconButton
                                   size="small"

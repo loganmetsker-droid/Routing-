@@ -51,7 +51,7 @@ function GuideProcedure({ section }: { section: ImplementationGuideSection }) {
           <Chip size="small" label={section.route} sx={{ fontFamily: 'monospace' }} />
           <Button
             component={RouterLink}
-            to={`/academy/${section.moduleKey}#training-video`}
+            to={`${section.moduleKey === 'driver-quick-start' ? '/driver/help' : '/academy/' + section.moduleKey}?procedure=${encodeURIComponent(section.id)}#training-video`}
             size="small"
             startIcon={<PlayCircleOutline />}
             sx={{ ml: { sm: 'auto' } }}
@@ -59,7 +59,7 @@ function GuideProcedure({ section }: { section: ImplementationGuideSection }) {
             Watch matching video
           </Button>
         </Stack>
-        <Typography variant="h4" sx={{ mt: 1, fontWeight: 950, fontSize: { xs: 25, md: 31 } }}>{section.title}</Typography>
+        <Typography variant="h4" sx={{ mt: 1, fontWeight: 600, fontSize: { xs: 25, md: 31 } }}>{section.title}</Typography>
         <Typography color="text.secondary" sx={{ mt: 0.6, lineHeight: 1.65 }}>{section.goal}</Typography>
       </Box>
 
@@ -80,13 +80,13 @@ function GuideProcedure({ section }: { section: ImplementationGuideSection }) {
         {section.steps.map((step, index) => (
           <Box key={step.title} sx={{ p: { xs: 1.5, md: 2 } }}>
             <Stack direction="row" spacing={1.1} alignItems="flex-start">
-              <Box sx={{ width: 30, height: 30, flex: '0 0 auto', borderRadius: '50%', display: 'grid', placeItems: 'center', bgcolor: trovanColors.copper[700], color: '#fff', fontWeight: 950 }}>
+              <Box sx={{ width: 30, height: 30, flex: '0 0 auto', borderRadius: '50%', display: 'grid', placeItems: 'center', bgcolor: trovanColors.copper[700], color: '#fff', fontWeight: 600 }}>
                 {index + 1}
               </Box>
               <Box sx={{ minWidth: 0 }}>
-                <Typography variant="h6" sx={{ fontWeight: 900 }}>{step.title}</Typography>
+                <Typography variant="h6" sx={{ fontWeight: 600 }}>{step.title}</Typography>
                 <Typography variant="body2" sx={{ mt: 0.45 }}>
-                  <Box component="span" sx={{ fontWeight: 900, color: trovanColors.copper[700] }}>Click: </Box>{step.click}
+                  <Box component="span" sx={{ fontWeight: 600, color: trovanColors.copper[700] }}>Click: </Box>{step.click}
                 </Typography>
                 <Typography color="text.secondary" sx={{ mt: 0.7, lineHeight: 1.65 }}>{step.instruction}</Typography>
                 <Alert severity="success" icon={<CheckCircleOutlined fontSize="small" />} sx={{ mt: 1, py: 0.2 }}>
@@ -99,7 +99,7 @@ function GuideProcedure({ section }: { section: ImplementationGuideSection }) {
         ))}
       </Stack>
       <Box sx={{ px: { xs: 1.5, md: 2 }, py: 1.35, bgcolor: 'action.hover' }}>
-        <Typography sx={{ fontWeight: 850 }}><CheckCircleOutlined fontSize="small" sx={{ mr: 0.7, verticalAlign: 'text-bottom', color: 'success.main' }} />Complete when: {section.completeWhen}</Typography>
+        <Typography sx={{ fontWeight: 600 }}><CheckCircleOutlined fontSize="small" sx={{ mr: 0.7, verticalAlign: 'text-bottom', color: 'success.main' }} />Complete when: {section.completeWhen}</Typography>
       </Box>
     </SurfacePanel>
   );
@@ -113,7 +113,7 @@ export function ImplementationGuideSections({ moduleKey }: { moduleKey: string }
       <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" spacing={1} alignItems={{ sm: 'center' }} sx={{ mb: 1.2 }}>
         <Box>
           <Typography variant="overline" color="text.secondary">Written implementation guide</Typography>
-          <Typography variant="h4" sx={{ fontWeight: 950 }}>Exactly what to click</Typography>
+          <Typography variant="h4" sx={{ fontWeight: 600 }}>Exactly what to click</Typography>
         </Box>
         <Button component={RouterLink} to="/academy/guide" endIcon={<ArrowForwardOutlined />}>Open index, Q&amp;A, and troubleshooting</Button>
       </Stack>
@@ -166,12 +166,12 @@ export default function AcademyGuidePage({ modules }: { modules: TrainingModule[
         <Typography variant="overline" color="text.secondary">Choose the format that works for you</Typography>
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 1.1, mt: 0.7 }}>
           <Box sx={{ p: 1.3, border: '1px solid', borderColor: 'divider', borderRadius: 1.2 }}>
-            <Stack direction="row" spacing={0.8} alignItems="center"><PlayCircleOutline color="primary" /><Typography variant="h6" sx={{ fontWeight: 900 }}>Watch the videos</Typography></Stack>
+            <Stack direction="row" spacing={0.8} alignItems="center"><PlayCircleOutline color="primary" /><Typography variant="h6" sx={{ fontWeight: 600 }}>Watch the videos</Typography></Stack>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>Use chapter buttons to jump to the same procedures shown below. Captions and transcripts are included.</Typography>
             <Button component={RouterLink} to="/academy" endIcon={<ArrowForwardOutlined />} sx={{ mt: 0.6, px: 0 }}>Choose a video track</Button>
           </Box>
           <Box sx={{ p: 1.3, border: '1px solid', borderColor: 'divider', borderRadius: 1.2 }}>
-            <Stack direction="row" spacing={0.8} alignItems="center"><MenuBookOutlined color="primary" /><Typography variant="h6" sx={{ fontWeight: 900 }}>Follow the written guide</Typography></Stack>
+            <Stack direction="row" spacing={0.8} alignItems="center"><MenuBookOutlined color="primary" /><Typography variant="h6" sx={{ fontWeight: 600 }}>Follow the written guide</Typography></Stack>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>Use each numbered picture, exact click target, expected result, and completion evidence at your own pace.</Typography>
             <Button component="a" href="#implementation-program" endIcon={<ArrowForwardOutlined />} sx={{ mt: 0.6, px: 0 }}>Start the written program</Button>
           </Box>
@@ -181,13 +181,13 @@ export default function AcademyGuidePage({ modules }: { modules: TrainingModule[
 
       <SurfacePanel id="implementation-program" variant="panel" padding={1.6} sx={{ mb: 1.5, scrollMarginTop: 24 }}>
         <Typography variant="overline" color="text.secondary">Seven-day customer-led implementation</Typography>
-        <Typography variant="h4" sx={{ fontWeight: 950 }}>Start-to-finish program index</Typography>
+        <Typography variant="h4" sx={{ fontWeight: 600 }}>Start-to-finish program index</Typography>
         <Typography color="text.secondary" sx={{ mt: 0.5 }}>Complete stages in order. Each stage names the owner, target day, operational outcome, and evidence required before moving on.</Typography>
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: 'repeat(2, minmax(0, 1fr))' }, gap: 1, mt: 1.2 }}>
           {availableStages.map((stage) => (
             <Box key={stage.id} id={`stage-${stage.id}`} data-testid="implementation-stage" sx={{ p: 1.3, border: '1px solid', borderColor: 'divider', borderRadius: 1.2, scrollMarginTop: 24 }}>
               <Stack direction="row" justifyContent="space-between" spacing={1} alignItems="flex-start">
-                <Typography variant="h6" sx={{ fontWeight: 900 }}>{stage.number}. {stage.title}</Typography>
+                <Typography variant="h6" sx={{ fontWeight: 600 }}>{stage.number}. {stage.title}</Typography>
                 <Chip size="small" label={stage.target} />
               </Stack>
               <Typography variant="body2" sx={{ mt: 0.55 }}><strong>Owner:</strong> {stage.owner}</Typography>
@@ -201,11 +201,11 @@ export default function AcademyGuidePage({ modules }: { modules: TrainingModule[
 
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', xl: '280px minmax(0, 1fr)' }, gap: 1.5, alignItems: 'start' }}>
         <SurfacePanel variant="panel" padding={1.4} sx={{ position: { xl: 'sticky' }, top: { xl: 16 } }}>
-          <Typography variant="h6" sx={{ fontWeight: 900 }}>Index</Typography>
+          <Typography variant="h6" sx={{ fontWeight: 600 }}>Index</Typography>
           <Stack component="nav" aria-label="Implementation guide index" spacing={0.25} sx={{ mt: 0.8 }}>
             {availableStages.map((stage) => (
               <Box key={stage.id}>
-                <Button component="a" href={`#stage-${stage.id}`} color="inherit" sx={{ justifyContent: 'flex-start', textAlign: 'left', px: 0.7, fontWeight: 900 }}>
+                <Button component="a" href={`#stage-${stage.id}`} color="inherit" sx={{ justifyContent: 'flex-start', textAlign: 'left', px: 0.7, fontWeight: 600 }}>
                   {stage.number}. {stage.title}
                 </Button>
                 {stage.sections.map((section) => (
@@ -230,7 +230,7 @@ export default function AcademyGuidePage({ modules }: { modules: TrainingModule[
                 <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" spacing={0.7} alignItems={{ sm: 'center' }} sx={{ mb: 0.9 }}>
                   <Box>
                     <Typography variant="overline" color="text.secondary">Stage {stage.number} · {stage.target}</Typography>
-                    <Typography variant="h4" sx={{ fontWeight: 950 }}>{stage.title}</Typography>
+                    <Typography variant="h4" sx={{ fontWeight: 600 }}>{stage.title}</Typography>
                   </Box>
                   <Chip label={`Owner: ${stage.owner}`} variant="outlined" />
                 </Stack>
@@ -242,11 +242,11 @@ export default function AcademyGuidePage({ modules }: { modules: TrainingModule[
 
           {filteredFaqs.length ? (
             <SurfacePanel id="common-questions" variant="panel" padding={1.7} sx={{ scrollMarginTop: 24 }}>
-              <Stack direction="row" spacing={1} alignItems="center"><HelpOutlineOutlined sx={{ color: trovanColors.copper[700] }} /><Typography variant="h4" sx={{ fontWeight: 950 }}>Common Q&amp;A</Typography></Stack>
+              <Stack direction="row" spacing={1} alignItems="center"><HelpOutlineOutlined sx={{ color: trovanColors.copper[700] }} /><Typography variant="h4" sx={{ fontWeight: 600 }}>Common Q&amp;A</Typography></Stack>
               <Stack spacing={0.8} sx={{ mt: 1.3 }}>
                 {filteredFaqs.map((item) => (
                   <Box key={item.question} component="details" sx={{ p: 1.3, borderRadius: 1.2, border: '1px solid', borderColor: 'divider', '& summary': { cursor: 'pointer' } }}>
-                    <Box component="summary"><Chip size="small" label={item.category} sx={{ mr: 0.8 }} /><Typography component="span" sx={{ fontWeight: 900 }}>{item.question}</Typography></Box>
+                    <Box component="summary"><Chip size="small" label={item.category} sx={{ mr: 0.8 }} /><Typography component="span" sx={{ fontWeight: 600 }}>{item.question}</Typography></Box>
                     <Typography color="text.secondary" sx={{ mt: 1, lineHeight: 1.65 }}>{item.answer}</Typography>
                   </Box>
                 ))}
@@ -256,11 +256,11 @@ export default function AcademyGuidePage({ modules }: { modules: TrainingModule[
 
           {filteredTroubleshooting.length ? (
             <SurfacePanel id="troubleshooting" variant="panel" padding={1.7} sx={{ scrollMarginTop: 24 }}>
-              <Stack direction="row" spacing={1} alignItems="center"><TroubleshootOutlined sx={{ color: trovanColors.copper[700] }} /><Typography variant="h4" sx={{ fontWeight: 950 }}>Troubleshooting</Typography></Stack>
+              <Stack direction="row" spacing={1} alignItems="center"><TroubleshootOutlined sx={{ color: trovanColors.copper[700] }} /><Typography variant="h4" sx={{ fontWeight: 600 }}>Troubleshooting</Typography></Stack>
               <Typography color="text.secondary" sx={{ mt: 0.6 }}>Find the symptom first. Follow the checks in order and escalate only when the documented stop condition is reached.</Typography>
               <Stack spacing={1} sx={{ mt: 1.3 }}>
                 {filteredTroubleshooting.map((item) => (
-                  <Box key={item.symptom} component="details" sx={{ p: 1.4, borderRadius: 1.2, border: '1px solid', borderColor: 'divider', '& summary': { cursor: 'pointer', fontWeight: 900 } }}>
+                  <Box key={item.symptom} component="details" sx={{ p: 1.4, borderRadius: 1.2, border: '1px solid', borderColor: 'divider', '& summary': { cursor: 'pointer', fontWeight: 600 } }}>
                     <Box component="summary">{item.symptom}</Box>
                     <Typography sx={{ mt: 1 }}><strong>Likely cause:</strong> {item.likelyCause}</Typography>
                     <Box component="ol" sx={{ pl: 2.5, mb: 1, '& li': { mb: 0.5 } }}>

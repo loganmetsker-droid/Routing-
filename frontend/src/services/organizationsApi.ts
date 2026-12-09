@@ -429,11 +429,6 @@ export const updateCurrentOrganizationSettings = async (payload: {
   completionVarianceThresholdMeters?: number;
   auditRetentionDays?: number;
   operationalRetentionDays?: number;
-  workosOrganizationId?: string;
-  workosConnectionId?: string;
-  domainVerificationStatus?: 'unverified' | 'pending' | 'verified';
-  ssoEnforced?: boolean;
-  mfaEnforced?: boolean;
 }) => {
   if (isPreview()) {
     const current: OrganizationSettingsRecord =
@@ -472,14 +467,7 @@ export const updateCurrentOrganizationSettings = async (payload: {
           auditDays: payload.auditRetentionDays,
           operationalDays: payload.operationalRetentionDays,
         },
-        identity: {
-          ...(current.identity || {}),
-          workosOrganizationId: payload.workosOrganizationId,
-          workosConnectionId: payload.workosConnectionId,
-          domainVerificationStatus: payload.domainVerificationStatus,
-          ssoEnforced: payload.ssoEnforced,
-          mfaEnforced: payload.mfaEnforced,
-        },
+        identity: { ...(current.identity || {}) },
       },
     };
     return previewOrganization();

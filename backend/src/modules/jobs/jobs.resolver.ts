@@ -1,4 +1,7 @@
-import { Resolver, Query, Mutation, Args, ID, Context } from '@nestjs/graphql';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { Resolver, Query, Mutation, Args, ID, Context, Parent, ResolveField } from '@nestjs/graphql';
+import GraphQLJSON from 'graphql-type-json';
+import { maskAccessCodeRequirements } from '../../common/security/access-code-crypto.service';
 import { JobsService } from './jobs.service';
 import { Job } from './entities/job.entity';
 import { CreateJobDto } from './dto/create-job.dto';
@@ -16,14 +19,21 @@ type GraphqlContext = {
 };
 
 @Resolver(() => Job)
+@Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
 export class JobsResolver {
   constructor(private readonly jobsService: JobsService) {}
+
+  @ResolveField(() => GraphQLJSON, { nullable: true })
+  routingRequirements(@Parent() job: Job) {
+    return maskAccessCodeRequirements(job.routingRequirements);
+  }
 
   private actor(ctx: GraphqlContext) {
     return ctx?.req?.user;
   }
 
   @Mutation(() => Job, { description: 'Create a new job' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async createJob(
     @Context() ctx: GraphqlContext,
     @Args('input') createJobDto: CreateJobDto,
@@ -71,6 +81,7 @@ export class JobsResolver {
   }
 
   @Mutation(() => Job, { description: 'Update a job' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async updateJob(
     @Context() ctx: GraphqlContext,
     @Args('id', { type: () => ID }) id: string,
@@ -80,6 +91,7 @@ export class JobsResolver {
   }
 
   @Mutation(() => Boolean, { description: 'Delete a job (soft delete)' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async deleteJob(
     @Context() ctx: GraphqlContext,
     @Args('id', { type: () => ID }) id: string,
@@ -120,6 +132,7 @@ export class JobsResolver {
   }
 
   @Mutation(() => Job, { description: 'Update billing information for a job' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async updateJobBilling(
     @Context() ctx: GraphqlContext,
     @Args('id', { type: () => ID }) id: string,
@@ -129,6 +142,7 @@ export class JobsResolver {
   }
 
   @Mutation(() => Job, { description: 'Update lifecycle status for a job' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async updateJobLifecycle(
     @Context() ctx: GraphqlContext,
     @Args('id', { type: () => ID }) id: string,
@@ -138,6 +152,7 @@ export class JobsResolver {
   }
 
   @Mutation(() => Job, { description: 'Clone a job' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async cloneJob(
     @Context() ctx: GraphqlContext,
     @Args('id', { type: () => ID }) id: string,

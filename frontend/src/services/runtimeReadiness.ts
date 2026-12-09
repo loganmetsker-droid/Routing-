@@ -17,7 +17,7 @@ export type WorkspaceRuntimeStatus = {
 const readinessUrl = () => {
   const configured = String(import.meta.env.VITE_REST_API_URL || '').trim();
   const base = configured || window.location.origin;
-  return new URL('/health/readiness', base).toString();
+  return new URL('/api/health/readiness', base).toString();
 };
 
 export async function getRuntimeReadiness(): Promise<RuntimeReadiness> {
@@ -29,6 +29,9 @@ export async function getRuntimeReadiness(): Promise<RuntimeReadiness> {
       signal: controller.signal,
     });
     const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+    if (!response.ok && payload.status !== 'error') {
+      throw new Error('Readiness endpoint unavailable');
+    }
     return {
       status: payload.status === 'ok' ? 'ok' : payload.status === 'error' ? 'error' : 'unknown',
       missingCritical: Array.isArray(payload.missingCritical)

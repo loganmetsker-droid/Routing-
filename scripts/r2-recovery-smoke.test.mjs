@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildR2ObjectUrl,
-  runR2RecoveryExercise,
+  runR2RoundtripExercise,
   signR2Request,
 } from './r2-recovery-smoke.mjs';
 
@@ -27,7 +27,22 @@ test('creates bounded SigV4 headers without exposing the secret', () => {
   assert.equal(headers['x-amz-date'], '20260806T120000Z');
 });
 
-test('byte-verifies an object delete and recovery, then cleans up', async () => {
+test('refuses a caller-supplied key outside the synthetic smoke prefix before any write', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error('unexpected network request'); };
+  try {
+    await assert.rejects(() => runR2RoundtripExercise({
+      endpoint: 'https://account.r2.cloudflarestorage.com', bucket: 'proofs',
+      accessKeyId: 'access-id', secretAccessKey: 'secret',
+    }, { key: 'customer-org/stop/proof.pdf', payload: Buffer.from('synthetic') }), /synthetic smoke prefix/);
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('byte-verifies a synthetic object round trip without claiming provider recovery', async () => {
   const payload = Buffer.from('byte-identical-r2-recovery');
   const stored = new Map();
   const methods = [];
@@ -49,16 +64,18 @@ test('byte-verifies an object delete and recovery, then cleans up', async () => 
     return new Response(null, { status: 204 });
   };
   try {
-    const result = await runR2RecoveryExercise(
+    const result = await runR2RoundtripExercise(
       {
         endpoint: 'https://account.r2.cloudflarestorage.com',
         bucket: 'proofs',
         accessKeyId: 'access-id',
         secretAccessKey: 'secret',
       },
-      { key: 'smoke/recovery.txt', payload },
+      { key: 'trovan-launch-smoke/recovery-test.txt', payload },
     );
-    assert.equal(result.restored, true);
+    assert.equal(result.roundtripVerified, true);
+    assert.equal(result.providerVersionRecovered, false);
+    assert.equal(Object.hasOwn(result, 'restored'), false);
     assert.equal(result.bytes, payload.length);
     assert.deepEqual(methods, ['PUT', 'GET', 'DELETE', 'PUT', 'GET', 'DELETE']);
     assert.equal(stored.size, 0);

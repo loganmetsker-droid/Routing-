@@ -44,6 +44,7 @@ function distanceKm(left: FamiliarityLocation, right: FamiliarityLocation) {
     Math.cos(leftLat) * Math.cos(rightLat) * Math.sin(lngDelta / 2) ** 2;
   return earthRadiusKm * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
 }
+
 function familiarityBars(familiarStopCount: number, targetStopCount: number): 0 | 1 | 2 | 3 {
   if (!targetStopCount || !familiarStopCount) return 0;
   const coverage = familiarStopCount / targetStopCount;

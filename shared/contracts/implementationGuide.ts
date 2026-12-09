@@ -164,8 +164,8 @@ export const implementationGuideSections: readonly ImplementationGuideSection[] 
       },
       {
         title: 'Test access',
-        click: 'Send or resend invitation',
-        instruction: 'Have each pilot participant sign in with the invited address before the practice day.',
+        click: 'Invite teammate → Email → Role → Send invitation',
+        instruction: 'Check Pending invitations. Have each participant open the workspace sign-in page and use the invited work address with Continue with WorkOS. If sign-in is unavailable, use Request access/support instead of creating a second identity.',
         expected: 'Each participant can sign in and sees the correct workspace for their role.',
       },
     ],
@@ -361,15 +361,21 @@ export const implementationGuideSections: readonly ImplementationGuideSection[] 
     steps: [
       {
         title: 'Prepare the file',
-        click: 'Launch docket → Job import CSV template',
-        instruction: 'Keep the header row unchanged. Populate customerName and deliveryAddress, then add only constraints that affect the route.',
+        click: 'Jobs → Import CSV → Download CSV template',
+        instruction: 'Keep the header row. Replace the example with your own stops, one job per row. Fill in customerName and deliveryAddress. Update any example dates and remove optional values that do not apply to your fleet.',
         expected: 'Every row represents one intended stop and required units use one consistent format.',
       },
       {
         title: 'Open import',
-        click: 'Jobs → Import CSV',
-        instruction: 'Select the completed file and inspect the preview before confirming the import.',
+        click: 'Choose file',
+        instruction: 'Select your CSV. Compare the ready-row count with your spreadsheet and check the names and addresses in the preview. Fix reported errors in the file and choose it again before importing.',
         expected: 'The preview reports the intended row count and identifies invalid or missing fields.',
+      },
+      {
+        title: 'Import and verify the result',
+        click: 'Import jobs → Jobs',
+        instruction: 'Wait for the result. Refresh Jobs and find the imported stops by customer name and address. If you see “Review before importing again”, choose Review Jobs and compare the saved jobs with the original file.',
+        expected: 'Each intended job is accounted for once. Upload only rows you confirm are missing. If you cannot tell which rows saved, stop and contact support rather than resending the whole file.',
       },
       {
         title: 'Resolve readiness blockers',

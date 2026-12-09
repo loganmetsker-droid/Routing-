@@ -222,8 +222,6 @@ const routes = [
   },
 ];
 
-const sseClients = new Set();
-
 function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': process.env.MOCK_CORS_ORIGIN || '*',
@@ -259,13 +257,6 @@ async function readBody(req) {
   }
   const raw = Buffer.concat(chunks).toString('utf8');
   return raw ? JSON.parse(raw) : {};
-}
-
-function emit(event) {
-  const payload = `data: ${JSON.stringify(event)}\n\n`;
-  for (const client of sseClients) {
-    client.write(payload);
-  }
 }
 
 function toVehicleShape(vehicle) {
@@ -528,25 +519,6 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (pathname === '/stream-route') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
-      ...corsHeaders(),
-    });
-    res.write(`data: ${JSON.stringify({ type: 'connected', at: new Date().toISOString() })}\n\n`);
-    sseClients.add(res);
-    const timer = setInterval(() => {
-      res.write(`data: ${JSON.stringify({ type: 'heartbeat', at: new Date().toISOString() })}\n\n`);
-    }, 15000);
-    req.on('close', () => {
-      clearInterval(timer);
-      sseClients.delete(res);
-    });
-    return;
-  }
-
   if (pathname === '/api/drivers' && req.method === 'GET') {
     json(res, 200, { drivers: drivers.map(toDriverShape) });
     return;
@@ -560,7 +532,6 @@ const server = createServer(async (req, res) => {
       status: body.status || 'ACTIVE',
     };
     drivers.unshift(driver);
-    emit({ type: 'driver-updated', driverId: driver.id });
     json(res, 201, { driver });
     return;
   }
@@ -573,7 +544,6 @@ const server = createServer(async (req, res) => {
       return;
     }
     Object.assign(driver, await readBody(req));
-    emit({ type: 'driver-updated', driverId: driver.id });
     json(res, 200, { driver });
     return;
   }
@@ -593,7 +563,6 @@ const server = createServer(async (req, res) => {
       status: body.status || 'AVAILABLE',
     };
     vehicles.unshift(vehicle);
-    emit({ type: 'vehicle-updated', vehicleId: vehicle.id });
     json(res, 201, { vehicle: toVehicleShape(vehicle) });
     return;
   }
@@ -607,7 +576,6 @@ const server = createServer(async (req, res) => {
     }
     Object.assign(vehicle, await readBody(req));
     vehicle.type = String(vehicle.vehicleType || vehicle.type || 'VAN').toLowerCase();
-    emit({ type: 'vehicle-updated', vehicleId: vehicle.id });
     json(res, 200, { vehicle: toVehicleShape(vehicle) });
     return;
   }
@@ -624,7 +592,6 @@ const server = createServer(async (req, res) => {
       ...body,
     };
     customers.unshift(customer);
-    emit({ type: 'customer-updated', customerId: customer.id });
     json(res, 201, { customer });
     return;
   }
@@ -637,7 +604,6 @@ const server = createServer(async (req, res) => {
       return;
     }
     Object.assign(customer, await readBody(req));
-    emit({ type: 'customer-updated', customerId: customer.id });
     json(res, 200, { customer });
     return;
   }
@@ -650,7 +616,6 @@ const server = createServer(async (req, res) => {
       return;
     }
     customers.splice(index, 1);
-    emit({ type: 'customer-updated', customerId });
     noContent(res);
     return;
   }
@@ -672,7 +637,6 @@ const server = createServer(async (req, res) => {
       ...body,
     };
     jobs.unshift(job);
-    emit({ type: 'job-updated', jobId: job.id });
     json(res, 201, { job });
     return;
   }
@@ -688,7 +652,6 @@ const server = createServer(async (req, res) => {
     if (job.status === 'completed' && !job.completedAt) {
       job.completedAt = new Date().toISOString();
     }
-    emit({ type: 'job-updated', jobId: job.id });
     json(res, 200, { job });
     return;
   }
@@ -730,7 +693,6 @@ const server = createServer(async (req, res) => {
     const jobIds = Array.isArray(body.jobIds) ? body.jobIds : [];
     const chunkSize = Math.max(1, Math.ceil(jobIds.length / Math.max(vehicleIds.length, 1)));
     const created = vehicleIds.map((vehicleId, index) => createRoute(vehicleId, jobIds.slice(index * chunkSize, (index + 1) * chunkSize)));
-    emit({ type: 'route-updated', routeIds: created.map((route) => route.id) });
     json(res, 200, { routes: created });
     return;
   }
@@ -738,8 +700,6 @@ const server = createServer(async (req, res) => {
   if (pathname === '/api/dispatch/routes' && req.method === 'POST') {
     const body = await readBody(req);
     const route = createRoute(body.vehicleId, Array.isArray(body.jobIds) ? body.jobIds : []);
-    emit({ type: 'route-updated', routeId: route.id });
-    emit({ type: 'job-updated', source: 'route-create' });
     json(res, 201, { route });
     return;
   }
@@ -754,7 +714,6 @@ const server = createServer(async (req, res) => {
     const body = await readBody(req);
     route.driverId = body.driverId || null;
     route.status = route.driverId ? 'assigned' : route.status;
-    emit({ type: 'route-updated', routeId: route.id });
     json(res, 200, { route });
     return;
   }
@@ -773,8 +732,6 @@ const server = createServer(async (req, res) => {
         job.status = 'in_progress';
       }
     }
-    emit({ type: 'route-updated', routeId: route.id });
-    emit({ type: 'job-updated', source: 'route-start' });
     json(res, 200, { route });
     return;
   }
@@ -794,8 +751,6 @@ const server = createServer(async (req, res) => {
         job.completedAt = new Date().toISOString();
       }
     }
-    emit({ type: 'route-updated', routeId: route.id });
-    emit({ type: 'job-updated', source: 'route-complete' });
     json(res, 200, { route });
     return;
   }
@@ -809,8 +764,6 @@ const server = createServer(async (req, res) => {
     }
     route.status = 'cancelled';
     clearJobsFromRoute(route.id);
-    emit({ type: 'route-updated', routeId: route.id });
-    emit({ type: 'job-updated', source: 'route-cancel' });
     json(res, 200, { route });
     return;
   }
@@ -831,7 +784,6 @@ const server = createServer(async (req, res) => {
     route.jobIds = nextJobOrder;
     refreshRoute(route);
     assignJobsToRoute(route.id, route.jobIds);
-    emit({ type: 'route-updated', routeId: route.id });
     json(res, 200, { route });
     return;
   }
@@ -849,7 +801,6 @@ const server = createServer(async (req, res) => {
     }
     Object.assign(route, body);
     refreshRoute(route);
-    emit({ type: 'route-updated', routeId: route.id });
     json(res, 200, { route });
     return;
   }
@@ -1017,6 +968,8 @@ const server = createServer(async (req, res) => {
   notFound(res);
 });
 
-server.listen(port, '0.0.0.0', () => {
-  console.log(`Mock preview API listening on http://127.0.0.1:${port}`);
+// This fixture has preview-only authentication and must not listen on the LAN.
+server.listen(port, '127.0.0.1', () => {
+  const { address, port: boundPort } = server.address();
+  console.log('Bound mock preview API to http://' + address + ':' + boundPort);
 });

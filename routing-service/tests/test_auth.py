@@ -1,5 +1,6 @@
 import pytest
 from fastapi.testclient import TestClient
+from uuid import uuid4
 
 from app import main
 
@@ -63,12 +64,36 @@ def test_optimize_accepts_correct_internal_token(monkeypatch):
     assert response.status_code == 200
 
 
+@pytest.mark.parametrize("path", ["/route", "/route/global"])
+def test_legacy_database_routes_are_not_registered_even_with_internal_token(monkeypatch, path):
+    monkeypatch.setenv("ROUTING_SERVICE_INTERNAL_TOKEN", "configured-token")
+    response = TestClient(main.app).post(path, json={
+        "vehicle_id": str(uuid4()),
+        "vehicle_ids": [str(uuid4())],
+        "job_ids": [str(uuid4())],
+    }, headers={
+        "x-routing-service-token": "configured-token",
+        "x-trovan-organization-id": str(uuid4()),
+    })
+
+    assert response.status_code == 404
+
+
 def test_hosted_startup_requires_internal_token(monkeypatch):
     monkeypatch.setenv("ROUTING_SERVICE_ENV", "production")
     monkeypatch.delenv("ROUTING_SERVICE_INTERNAL_TOKEN", raising=False)
 
     with pytest.raises(RuntimeError):
         main.validate_security_config()
+
+
+def test_local_startup_and_requests_fail_closed_without_internal_token(monkeypatch):
+    monkeypatch.setenv("ROUTING_SERVICE_ENV", "development")
+    monkeypatch.delenv("ROUTING_SERVICE_INTERNAL_TOKEN", raising=False)
+    with pytest.raises(RuntimeError, match="ROUTING_SERVICE_INTERNAL_TOKEN"):
+        main.validate_security_config()
+    response = TestClient(main.app).post("/optimize", json=minimal_optimize_payload())
+    assert response.status_code == 503
 
 
 def test_optimizer_payload_size_limit(monkeypatch):
