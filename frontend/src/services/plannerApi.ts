@@ -789,32 +789,41 @@ const buildPreviewPublishReadiness = (): PlannerPublishReadiness => {
   };
 };
 
-const normalizePublishReadiness = (value: unknown): PlannerPublishReadiness => {
+const unverifiedReadiness = () => new Error('Publish readiness could not be verified. Refresh the route day and retry.');
+
+const isPublishBlocker = (value: unknown): value is PlannerPublishBlocker =>
+  isRecord(value) && typeof value.code === 'string' && typeof value.message === 'string' &&
+  value.severity === 'blocking' && typeof value.canAcceptRisk === 'boolean';
+
+const normalizePublishReadiness = (value: unknown, routePlanId: string): PlannerPublishReadiness => {
   const data = unwrapApiData<unknown>(value);
   const record = isRecord(data) ? data : {};
-  const blockers = Array.isArray(record.blockers)
-    ? (record.blockers as PlannerPublishBlocker[])
-    : [];
-  const blockingBlockers = Array.isArray(record.blockingBlockers)
-    ? (record.blockingBlockers as PlannerPublishBlocker[])
-    : blockers.filter((blocker) => !blocker.acceptedDecision);
+  // ApiResponseInterceptor places the first array (all blockers) in items,
+  // leaving subsequent arrays, including blockingBlockers, named.
+  const blockers = record.blockers ?? record.items;
+  const { blockingBlockers, decisions, summary, ready } = record;
+  if (!routePlanId || record.routePlanId !== routePlanId || record.ok !== true || typeof ready !== 'boolean' ||
+      !Array.isArray(blockers) || !blockers.every(isPublishBlocker) ||
+      !Array.isArray(blockingBlockers) || !blockingBlockers.every(isPublishBlocker) ||
+      !Array.isArray(decisions) || !isRecord(summary) || summary.blockerCount !== blockers.length ||
+      summary.blockingCount !== blockingBlockers.length ||
+      summary.acceptedRiskCount !== blockers.filter(b => b.acceptedDecision).length ||
+      blockers.length !== blockingBlockers.length + summary.acceptedRiskCount ||
+      ready !== (blockingBlockers.length === 0)) throw unverifiedReadiness();
   return {
-    ok: record.ok !== false,
-    routePlanId: typeof record.routePlanId === 'string' ? record.routePlanId : '',
-    ready: Boolean(record.ready),
-    blockers,
-    blockingBlockers,
-    decisions: Array.isArray(record.decisions)
-      ? (record.decisions as PlannerPublishDecision[])
-      : [],
-    summary: isRecord(record.summary)
-      ? (record.summary as PlannerPublishReadiness['summary'])
-      : {
-          blockerCount: blockers.length,
-          blockingCount: blockingBlockers.length,
-          acceptedRiskCount: blockers.filter((blocker) => blocker.acceptedDecision).length,
-        },
+    ok: true, routePlanId, ready, blockers, blockingBlockers,
+    decisions: decisions as PlannerPublishDecision[],
+    summary: { blockerCount: blockers.length, blockingCount: blockingBlockers.length, acceptedRiskCount: summary.acceptedRiskCount },
   };
+};
+
+/** A failed React Query refetch may still contain yesterday's successful data. */
+export const freshlyCheckedPublishReadiness = (
+  routePlanId: string,
+  result: { isError: boolean; data?: PlannerPublishReadiness },
+): PlannerPublishReadiness => {
+  if (result.isError || !result.data?.ok || result.data.routePlanId !== routePlanId) throw unverifiedReadiness();
+  return result.data;
 };
 
 export const getPlanner = async (
@@ -1037,7 +1046,14 @@ export const getRoutePlanDriverFamiliarity = async (
     );
   }
   const response = await apiFetch(`/api/route-plans/${routePlanId}/driver-familiarity`);
-  return unwrapApiData<DriverFamiliarityResponse>(await response.json());
+  const data = unwrapApiData<DriverFamiliarityResponse & { items?: unknown }>(await response.json());
+  const recommendations = data?.recommendations ?? data?.items;
+  if (!data?.ok || data.routePlanId !== routePlanId || data.source !== 'completed_route_history' ||
+      !isRecord(data.history) || !isRecord(data.thresholds) || !Array.isArray(recommendations) ||
+      !recommendations.every(row => isRecord(row) && typeof row.groupId === 'string' && Array.isArray(row.candidates))) {
+    throw new Error('Driver familiarity could not be verified. Refresh the route day and retry.');
+  }
+  return { ...data, recommendations };
 };
 
 export const updateRoutePlanStop = async (
@@ -1196,7 +1212,7 @@ export const getRoutePlanPublishReadiness = async (
     return buildPreviewPublishReadiness();
   }
   const response = await apiFetch(`/api/route-plans/${routePlanId}/publish-readiness`);
-  return normalizePublishReadiness(await response.json());
+  return normalizePublishReadiness(await response.json(), routePlanId);
 };
 
 export const acceptRoutePlanPublishRisk = async (
@@ -1242,7 +1258,7 @@ export const acceptRoutePlanPublishRisk = async (
       body: JSON.stringify(payload),
     },
   );
-  return normalizePublishReadiness(await response.json());
+  return normalizePublishReadiness(await response.json(), routePlanId);
 };
 
 export const usePlannerQuery = (serviceDate: string) =>

@@ -44,7 +44,6 @@ import { alpha } from '@mui/material/styles';
 import { useParams } from '../router';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
-import { TopoShellBackground } from '../components/TopoShellBackground';
 import LoadingState from '../components/ui/LoadingState';
 import {
   getRouteRunsErrorMessage,
@@ -59,7 +58,7 @@ import {
 } from '../features/dispatch/api/routeRunsApi';
 import { appendSignaturePoint, isValidSignatureProofMetadata, parseSignatureStrokes, startSignatureStroke } from '../features/dispatch/signatureProof';
 import { sendDriverTelemetry } from '../services/trackingApi';
-import { trovanColors } from '../theme/designTokens';
+import { fleetDesk } from '../theme/operationalTheme';
 
 type SignaturePoint = { x: number; y: number };
 type SignatureStroke = SignaturePoint[];
@@ -80,7 +79,7 @@ function statusChipColor(status: string): 'default' | 'success' | 'warning' | 'e
 }
 
 function isStopClosed(status: string) {
-  return ['SERVICED', 'FAILED', 'SKIPPED'].includes(String(status || '').toUpperCase());
+  return ['SERVICED', 'COMPLETED', 'FAILED', 'RESCHEDULED', 'SKIPPED'].includes(String(status || '').toUpperCase());
 }
 
 function hasStopArrived(stop?: RouteRunStopRecord | null) {
@@ -144,11 +143,11 @@ const driverSecondaryButtonSx = {
 const driverIconButtonSx = {
   width: 44,
   height: 44,
-  color: '#fff',
-  border: '1px solid rgba(255,255,255,0.12)',
-  bgcolor: 'rgba(255,255,255,0.035)',
+  color: 'text.primary',
+  border: '1px solid', borderColor: 'divider',
+  bgcolor: 'background.paper',
   '&:hover': {
-    bgcolor: 'rgba(255,255,255,0.08)',
+    bgcolor: 'action.hover',
   },
 } as const;
 
@@ -321,7 +320,12 @@ export default function DriverRouteRunPage() {
     [detail?.stops],
   );
   const completedStops = orderedStops.filter((stop) => isStopClosed(stop.status)).length;
-  const nextStop = orderedStops.find((stop) => !isStopClosed(stop.status)) || null;
+  const routeStatus = routeRun?.status.toLowerCase();
+  const terminalRoute = ['completed', 'cancelled', 'canceled', 'failed'].includes(routeStatus || '');
+  const nextStop = terminalRoute ? null : orderedStops.find((stop) => !isStopClosed(stop.status)) || null;
+  const noNextStopTitle = routeStatus === 'completed' ? 'Route complete'
+    : terminalRoute ? 'Route closed'
+    : orderedStops.length ? 'No remaining stops' : 'No stops assigned';
   const progress = orderedStops.length ? Math.round((completedStops / orderedStops.length) * 100) : 0;
   const mapUrl = buildMapUrl(nextStop);
   const vehicleOperatingRules = detail?.vehicleOperatingRules || [];
@@ -411,7 +415,7 @@ export default function DriverRouteRunPage() {
         stopId,
         kind: action,
       });
-      setNotice(action === 'arrived' ? 'Arrival recorded.' : 'Departed. Next stop loaded.');
+      setNotice(action === 'arrived' ? 'Arrival recorded.' : 'Departure recorded.');
     } catch (err: unknown) {
       setError(getRouteRunsErrorMessage(err));
     }
@@ -570,9 +574,10 @@ export default function DriverRouteRunPage() {
       return (
         <Stack spacing={1.2} alignItems="stretch">
           <CheckCircle color="success" sx={{ fontSize: 42 }} />
-          <Typography variant="h5">Route complete</Typography>
+          <Typography variant="h5">{noNextStopTitle}</Typography>
           <Typography variant="body2" color="text.secondary">
-            All stops are closed for this route run.
+            {terminalRoute && completedStops < orderedStops.length ? 'This route is closed. Contact dispatch about remaining work.'
+              : orderedStops.length ? 'All stops on this run have a recorded outcome.' : 'Check with dispatch for your next assignment.'}
           </Typography>
         </Stack>
       );
@@ -606,7 +611,7 @@ export default function DriverRouteRunPage() {
       return (
         <Stack spacing={1.2}>
           <Stack direction="row" alignItems="center" spacing={1}>
-            <Draw sx={{ color: trovanColors.copper[500] }} />
+            <Draw sx={{ color: 'primary.main' }} />
             <Typography variant="h5">Capture signature</Typography>
           </Stack>
           <Typography variant="body2" color="text.secondary">
@@ -630,7 +635,7 @@ export default function DriverRouteRunPage() {
       return (
         <Stack spacing={1.2}>
           <Stack direction="row" alignItems="center" spacing={1}>
-            <Description sx={{ color: trovanColors.copper[500] }} />
+            <Description sx={{ color: 'primary.main' }} />
             <Typography variant="h5">BOL</Typography>
           </Stack>
           <Typography variant="body2" color="text.secondary">
@@ -675,7 +680,7 @@ export default function DriverRouteRunPage() {
       return (
         <Stack spacing={1.2}>
           <Stack direction="row" alignItems="center" spacing={1}>
-            <FactCheck sx={{ color: trovanColors.copper[500] }} />
+            <FactCheck sx={{ color: 'primary.main' }} />
             <Typography variant="h5">Extra documents</Typography>
           </Stack>
           <Typography variant="body2" color="text.secondary">
@@ -767,21 +772,19 @@ export default function DriverRouteRunPage() {
         px: { xs: 1.1, sm: 2 },
         pt: { xs: 'max(10px, env(safe-area-inset-top))', sm: 2 },
         pb: { xs: 'max(10px, env(safe-area-inset-bottom))', sm: 2 },
-        bgcolor: '#050403',
-        background: 'linear-gradient(180deg, #050403 0%, #0B0908 100%)',
+        bgcolor: 'background.default',
         position: 'relative',
         overflowX: 'hidden',
       }}
     >
-      <TopoShellBackground active tone="black" quiet />
       <Stack spacing={1.05} sx={{ position: 'relative', zIndex: 1, maxWidth: 460, mx: 'auto', minWidth: 0 }}>
         <SurfacePanel
           variant="command"
           padding={1.15}
           sx={{
-            bgcolor: 'rgba(31, 26, 23, 0.96)',
-            color: '#fff',
-            borderTop: `4px solid ${trovanColors.copper[500]}`,
+            bgcolor: 'background.paper',
+            color: 'text.primary',
+            borderTop: '2px solid', borderTopColor: 'primary.main',
           }}
         >
           <Stack spacing={0.95}>
@@ -793,7 +796,7 @@ export default function DriverRouteRunPage() {
                 <Typography variant="subtitle1" component="h1" sx={{ fontWeight: 800, lineHeight: 1.15 }}>
                   {nextStop
                     ? `Stop ${nextStop.stopSequence} of ${orderedStops.length}`
-                    : 'Route complete'}
+                    : noNextStopTitle}
                 </Typography>
               </Box>
               <Stack direction="row" spacing={0.5} sx={{ flex: '0 0 auto' }}>
@@ -830,8 +833,8 @@ export default function DriverRouteRunPage() {
                 sx={{
                   height: 7,
                   borderRadius: 999,
-                  bgcolor: 'rgba(255,255,255,0.12)',
-                  '& .MuiLinearProgress-bar': { bgcolor: trovanColors.copper[500] },
+                  bgcolor: 'action.hover',
+                  '& .MuiLinearProgress-bar': { bgcolor: 'primary.main' },
                 }}
               />
             </Box>
@@ -842,7 +845,7 @@ export default function DriverRouteRunPage() {
                   {nextStop.presentation?.customerName || 'Customer pending'}
                 </Typography>
                 <Stack direction="row" spacing={0.75} alignItems="flex-start">
-                  <Place fontSize="small" sx={{ mt: 0.1, color: trovanColors.copper[500] }} />
+                  <Place fontSize="small" sx={{ mt: 0.1, color: 'primary.main' }} />
                   <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
                     {nextStop.presentation?.address || 'Address pending'}
                   </Typography>
@@ -1012,9 +1015,9 @@ export default function DriverRouteRunPage() {
                     maxWidth: '88%',
                     p: 1,
                     borderRadius: 1,
-                    bgcolor: fromDriver ? alpha(trovanColors.copper[500], 0.22) : 'background.paper',
+                    bgcolor: fromDriver ? alpha(fleetDesk.accent, 0.22) : 'background.paper',
                     border: '1px solid',
-                    borderColor: fromDriver ? alpha(trovanColors.copper[500], 0.3) : 'divider',
+                    borderColor: fromDriver ? alpha(fleetDesk.accent, 0.3) : 'divider',
                   }}
                 >
                   <Typography variant="caption" color="text.secondary">
@@ -1149,7 +1152,7 @@ export default function DriverRouteRunPage() {
                     border: '1px solid',
                     borderColor:
                       stop.id === nextStop?.id
-                        ? alpha(trovanColors.copper[500], 0.4)
+                        ? alpha(fleetDesk.accent, 0.4)
                         : 'divider',
                   }}
                 >

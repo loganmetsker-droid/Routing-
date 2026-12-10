@@ -30,6 +30,7 @@ import { JobStop } from '../jobs/entities/job-stop.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Route, RouteStatus, RouteWorkflowStatus } from '../dispatch/entities/route.entity';
 import { verifiedRoadNetworkPlanProvenance } from '../dispatch/route-quality';
+import { cargoBlocker, requireSolvedCargo, solvedCargoInputs } from '../dispatch/operational-cargo';
 import { RouteAssignment } from '../dispatch/entities/route-assignment.entity';
 import { RouteRunStop } from '../dispatch/entities/route-run-stop.entity';
 import { Depot } from '../depots/entities/depot.entity';
@@ -1191,6 +1192,11 @@ export class PlanningService {
         });
         continue;
       }
+      const cargo = cargoBlocker(job, routePlan.metrics?.cargoInputs);
+      if (cargo) {
+        blockers.push({ ...cargo, message: `${job.customerName || job.id}: ${cargo.message}`,
+          severity: 'blocking', canAcceptRisk: false, jobId });
+      }
       const readiness = evaluateJobRoutingReadiness({
         deliveryAddress: job.deliveryAddress,
         timeWindowStart: job.timeWindowStart,
@@ -1464,7 +1470,7 @@ export class PlanningService {
       computed.stops.sort((a, b) => a.stopSequence - b.stopSequence),
     );
 
-    plan.metrics = computed.metrics;
+    plan.metrics = { ...computed.metrics, cargoInputs: solvedCargoInputs(candidateJobs) };
     plan.warnings = computed.warnings;
     plan.status = 'READY';
     await this.routePlans.save(plan);
@@ -2608,6 +2614,16 @@ export class PlanningService {
       const stopRepository = manager.getRepository(RouteRunStop);
       const assignmentRepository = manager.getRepository(RouteAssignment);
       const jobsRepository = manager.getRepository(Job);
+      const plannedIds = [...new Set(currentStops.map((stop) => stop.jobId))];
+      const lockedJobs = plannedIds.length ? await jobsRepository.find({
+        where: { id: In(plannedIds), organizationId: currentPlan.organizationId },
+        order: { id: 'ASC' }, lock: { mode: 'pessimistic_write' },
+      }) : [];
+      if (lockedJobs.length !== plannedIds.length) {
+        throw new ConflictException('Route plan job set changed during publication; refresh and review');
+      }
+      requireSolvedCargo(lockedJobs, currentPlan.metrics?.cargoInputs);
+      const currentJobs = new Map(lockedJobs.map((job) => [job.id, job]));
       const createdRoutes: Route[] = [];
       for (const group of groups) {
         if (!group.vehicleId) continue;
@@ -2623,6 +2639,7 @@ export class PlanningService {
             routePlanGroupId: group.id,
             publishedAt: new Date().toISOString(),
             optimizer_provenance: publishedOptimizerProvenance,
+            cargoInputs: solvedCargoInputs(jobIds.map((id) => currentJobs.get(id)!)),
           },
           status: RouteStatus.ASSIGNED,
           workflowStatus: RouteWorkflowStatus.READY_FOR_DISPATCH,

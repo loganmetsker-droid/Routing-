@@ -384,14 +384,17 @@ export const getLogoutUrl = async (): Promise<string | null> => {
 };
 
 export const logout = async (): Promise<void> => {
+  const startingToken = getAuthToken();
   let redirectUrl: string | null = null;
   try {
     redirectUrl = await getLogoutUrl();
   } catch {
+    if (getAuthToken() !== startingToken && getAuthToken() !== null) return;
     clearAuthSession();
     throw new Error('This browser was signed out, but server session revocation could not be confirmed. Sign in again to review and revoke your sessions.');
   }
 
+  if (getAuthToken() !== startingToken) return;
   clearAuthSession();
 
   if (redirectUrl && typeof window !== 'undefined') {
@@ -408,10 +411,13 @@ export const validateSessionState = async (): Promise<SessionValidationState> =>
   if (isAuthBypassed()) return { status: 'valid' };
   if (!isAuthenticated()) return { status: 'invalid' };
 
+  const startingToken = getAuthToken();
   try {
     await getSession();
+    if (startingToken !== getAuthToken()) return { status: 'invalid' };
     return { status: 'valid' };
   } catch (error) {
+    if (startingToken !== getAuthToken()) return { status: 'invalid', error };
     if (error instanceof ApiError) {
       if (error.status === 401 || error.status === 403) {
         clearAuthSession();

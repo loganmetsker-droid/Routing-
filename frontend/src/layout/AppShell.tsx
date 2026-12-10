@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import {
   Avatar,
   Box,
@@ -14,8 +14,9 @@ import {
   Typography,
   useMediaQuery,
 } from '@mui/material';
-import { alpha, ThemeProvider, useTheme } from '@mui/material/styles';
-import { createOperationalTheme } from '../theme/operationalTheme';
+import { alpha, useTheme } from '@mui/material/styles';
+import { fleetDesk } from '../theme/operationalTheme';
+import { OperationalThemeBoundary } from '../theme/OperationalThemeBoundary';
 import {
   CalendarTodayOutlined,
   CloseOutlined,
@@ -101,12 +102,12 @@ function TrovanBrand({ collapsed }: { collapsed: boolean }) {
     >
       <Box
         component="img"
-        src={collapsed ? trovanBrandAssets.standaloneIconCrop : trovanBrandAssets.primaryLockupCrop}
+        src={trovanBrandAssets.halfScript}
         alt="Trovan Dispatch"
         sx={{
           position: 'relative',
-          width: collapsed ? 46 : 218,
-          height: collapsed ? 46 : 58,
+          width: collapsed ? 52 : 144,
+          height: collapsed ? 20 : 37,
           flex: '0 0 auto',
           objectFit: 'contain',
           objectPosition: collapsed ? 'center center' : 'left center',
@@ -137,13 +138,13 @@ function NavigationContent({
     <Box component="nav" aria-label="Primary navigation" sx={{ display: 'flex', height: '100%', flexDirection: 'column' }}>
       <Box
         sx={{
-          height: 100,
+          height: 84,
           flexShrink: 0,
-          px: collapsed ? 0 : 1.25,
+          px: collapsed ? 0 : 2,
           display: 'flex',
           alignItems: 'center',
           justifyContent: collapsed ? 'center' : 'flex-start',
-          bgcolor: '#06101C',
+          bgcolor: fleetDesk.rail,
         }}
       >
         <TrovanBrand collapsed={collapsed} />
@@ -202,7 +203,7 @@ function NavigationContent({
                       gap: 1.15,
                       textDecoration: 'none',
                       color: selected ? '#fff' : shellFg,
-                      background: selected ? '#8B5732' : 'transparent',
+                      background: selected ? fleetDesk.railSelected : 'transparent',
                       border: '1px solid transparent',
                       boxShadow: 'none',
                       transition: 'background-color 150ms ease, border-color 150ms ease, color 150ms ease',
@@ -213,8 +214,8 @@ function NavigationContent({
                       '&:focus-visible': {
                         outline: 'none',
                         boxShadow: selected
-                          ? `inset 3px 0 0 ${trovanColors.copper[400]}, 0 0 0 2px ${alpha(trovanColors.copper[300], 0.32)}`
-                          : `0 0 0 2px ${alpha(trovanColors.copper[300], 0.32)}`,
+                          ? `inset 3px 0 0 ${fleetDesk.mint}, 0 0 0 2px ${fleetDesk.mint}`
+                          : `0 0 0 2px ${fleetDesk.mint}`,
                       },
                       '& svg': {
                         fontSize: 20,
@@ -285,9 +286,7 @@ function NavigationContent({
 }
 
 export function AppShell(props: AppShellProps) {
-  const parentTheme = useTheme();
-  const theme = useMemo(() => createOperationalTheme(parentTheme), [parentTheme]);
-  return <ThemeProvider theme={theme}><AppShellContent {...props} /></ThemeProvider>;
+  return <OperationalThemeBoundary><AppShellContent {...props} /></OperationalThemeBoundary>;
 }
 
 function AppShellContent({ onLogout, children }: AppShellProps) {
@@ -297,6 +296,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
   const isDark = theme.palette.mode === 'dark';
   const isNarrow = useMediaQuery(theme.breakpoints.down('md'));
   const [mobileOpen, setMobileOpen] = useState(false);
+  const drawerClose = useRef<HTMLButtonElement>(null);
   const [desktopCollapsed, setDesktopCollapsed] = useState(false);
   const [sessionUser, setSessionUser] = useState<AuthUser | null>(null);
   const [notificationsAnchorEl, setNotificationsAnchorEl] = useState<HTMLElement | null>(null);
@@ -390,10 +390,10 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
       sx={{
         display: 'grid',
         gridTemplateColumns: { xs: '1fr', md: `${sidebarWidth}px minmax(0, 1fr)` },
-        height: '100vh',
-        width: '100vw',
+        height: '100dvh',
+        width: '100%',
         overflow: 'hidden',
-        bgcolor: isDark ? trovanColors.dark.appBg : trovanColors.light.appBg,
+        bgcolor: 'background.default',
         color: 'text.primary',
       }}
     >
@@ -417,25 +417,32 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
           fontWeight: 800,
           textDecoration: 'none',
           boxShadow: 6,
-          '&:focus-visible': { transform: 'translateY(0)', outline: `3px solid ${trovanColors.copper[400]}`, outlineOffset: 2 },
+          '&:focus-visible': { transform: 'translateY(0)', outline: `3px solid ${theme.palette.primary.main}`, outlineOffset: 2 },
         }}
       >
         Skip to main content
       </Box>
-      <Drawer
-        open={isNarrow && mobileOpen}
+      {/* A lazy destination can suspend while the sheet is closing. Unmount the
+          portal on close so an aria-hidden backdrop cannot cover the new page. */}
+      {isNarrow && mobileOpen ? <Drawer
+        open
+        SlideProps={{ appear: true, onEntered: () => {
+          const close = drawerClose.current;
+          const dialog = close?.closest('[role="dialog"]');
+          if (close && (dialog === document.activeElement || !dialog?.contains(document.activeElement))) close.focus();
+        } }}
         onClose={() => setMobileOpen(false)}
         PaperProps={{
           id: 'mobile-navigation',
           role: 'dialog',
           'aria-modal': true,
           'aria-label': 'Navigation',
-          sx: { width: 256, maxWidth: 'calc(100vw - 48px)', bgcolor: '#06101C', color: '#fff' },
+          sx: { width: 256, maxWidth: 'calc(100vw - 48px)', bgcolor: fleetDesk.rail, color: '#fff' },
         }}
       >
         <Box sx={{ display: 'flex', justifyContent: 'flex-end', px: 1, pt: 1 }}>
           <IconButton
-            autoFocus
+            ref={drawerClose}
             aria-label="Close navigation"
             onClick={() => setMobileOpen(false)}
             sx={{ color: 'inherit', width: 44, height: 44 }}
@@ -451,14 +458,14 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
             onNavigate={() => setMobileOpen(false)}
           />
         </Box>
-      </Drawer>
+      </Drawer> : null}
 
       <Box
         component="aside"
         sx={{
           display: { xs: 'none', md: 'block' },
           width: sidebarWidth,
-          height: '100vh',
+          height: '100dvh',
           minHeight: 0,
           overflow: 'hidden',
           position: 'relative',
@@ -466,7 +473,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
           top: 0,
           zIndex: 1199,
           transition: 'width 180ms ease',
-          bgcolor: '#06101C',
+          bgcolor: fleetDesk.rail,
           color: '#fff',
           borderRight: `1px solid ${alpha('#fff', 0.08)}`,
           boxShadow: 'none',
@@ -503,14 +510,11 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
         tabIndex={-1}
         sx={{
           minWidth: 0,
-          height: '100vh',
+          height: '100dvh',
           overflow: 'hidden',
           display: 'flex',
           flexDirection: 'column',
-          bgcolor: isDark ? trovanColors.dark.appBg : trovanColors.light.appBg,
-          background: isDark
-            ? `radial-gradient(circle at 78% -10%, ${alpha(trovanColors.copper[500], 0.12)}, transparent 32%), ${trovanColors.dark.appBg}`
-            : isToday ? '#F5F5F2' : trovanColors.light.appBg,
+          bgcolor: isToday && !isDark ? '#fff' : 'background.default',
         }}
       >
         <Box
@@ -518,13 +522,12 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
           sx={{
             height: trovanLayout.headerHeight,
             flex: '0 0 auto',
-            borderBottom: `1px solid ${isDark ? trovanColors.dark.border : trovanColors.light.border}`,
+            borderBottom: `1px solid ${theme.palette.divider}`,
             display: 'flex',
             alignItems: 'center',
             gap: { xs: 1, md: 1.4 },
             px: { xs: 1.25, md: 2.25 },
-            bgcolor: isDark ? alpha(trovanColors.dark.surface, 0.86) : alpha('#fff', 0.88),
-            backdropFilter: 'blur(18px) saturate(135%)',
+            bgcolor: 'background.paper',
             boxShadow: isDark ? '0 1px 0 rgba(255,255,255,.018)' : '0 1px 8px rgba(11,19,36,.035)',
             position: 'relative',
             zIndex: 10,
@@ -540,7 +543,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
           >
             <MenuOutlined />
           </IconButton>
-          <Box sx={{ minWidth: 130, flex: 1 }}>
+          <Box sx={{ minWidth: 0, flex: 1 }}>
             <Typography
               component={pageOwnsHeading ? 'div' : 'h1'}
               sx={{
@@ -586,7 +589,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
             <IconButton
               onClick={toggleMode}
               aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              sx={{ width: 38, height: 38, border: '1px solid', borderColor: 'divider', borderRadius: '9px' }}
+              sx={{ width: { xs: 44, md: 38 }, height: { xs: 44, md: 38 }, border: '1px solid', borderColor: 'divider', borderRadius: '9px' }}
             >
               {mode === 'dark' ? <LightModeOutlined /> : <DarkModeOutlined />}
             </IconButton>
@@ -596,7 +599,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
             aria-haspopup="dialog"
             aria-expanded={Boolean(notificationsAnchorEl)}
             onClick={openNotifications}
-            sx={{ width: 38, height: 38, border: '1px solid', borderColor: 'divider', borderRadius: '9px' }}
+            sx={{ width: { xs: 44, md: 38 }, height: { xs: 44, md: 38 }, border: '1px solid', borderColor: 'divider', borderRadius: '9px' }}
           >
             <NotificationsNoneOutlined />
           </IconButton>
@@ -616,7 +619,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
             }}
           >
             <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
-              <Avatar sx={{ width: 36, height: 36, bgcolor: trovanColors.copper[500], fontSize: 13, fontWeight: 800 }}>{userInitials}</Avatar>
+              <Avatar sx={{ width: 36, height: 36, bgcolor: fleetDesk.railSelected, color: '#fff', fontSize: 13, fontWeight: 800 }}>{userInitials}</Avatar>
               <Box sx={{ display: { xs: 'none', xl: 'block' }, minWidth: 0, textAlign: 'left' }}>
                 <Typography noWrap sx={{ maxWidth: 180, fontSize: 13, fontWeight: 850 }}>{userLabel}</Typography>
                 <Typography sx={{ fontSize: 11, color: 'text.secondary' }}>{roleLabel}</Typography>
@@ -723,7 +726,8 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
 
         <Box
           sx={{
-            height: `calc(100vh - ${trovanLayout.headerHeight}px)`,
+            minHeight: 0,
+            flex: 1,
             overflow: 'auto',
             px: { xs: 1.5, md: isToday ? '28px' : `${trovanLayout.pagePaddingX}px` },
             py: { xs: 2, md: isToday ? '24px' : `${trovanLayout.pagePaddingY}px` },

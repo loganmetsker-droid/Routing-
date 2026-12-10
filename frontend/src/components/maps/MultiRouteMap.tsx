@@ -1,5 +1,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { MapContainer, Marker, Polygon, Polyline, Popup, TileLayer, useMap, useMapEvents } from 'react-leaflet';
+import { MapContainer, Marker, Polygon, Polyline, Popup, useMap, useMapEvents } from 'react-leaflet';
+import { FleetBasemap } from './FleetBasemap';
+import { FleetVehicleMarker } from './FleetVehicleMarker';
+import type { FleetMapVehicle } from './fleetIdentity';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Box, Button, Chip, MenuItem, Paper, Stack, TextField, Typography } from '@mui/material';
@@ -8,10 +11,7 @@ import { trovanColors } from '../../theme/designTokens';
 import { isPointInsidePolygon, type MapPoint } from './mapAreaSelection';
 import {
   MapStyleToggle,
-  MapFilmOverlay,
   mapFloatingPanelSx,
-  trovanMapLayers,
-  trovanOverviewMapLayer,
   usePersistedTrovanMapStyle,
   type TrovanMapStyle,
 } from './mapPresentation';
@@ -43,30 +43,6 @@ const escapeHtml = (value: string | number) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
-const createVehicleIcon = (color: string, muted = false, selected = false) =>
-  L.divIcon({
-    className: 'custom-vehicle-marker',
-    html: `
-      <div style="
-        background: linear-gradient(180deg, ${color}, ${color});
-        width: ${selected ? 40 : 34}px;
-        height: ${selected ? 40 : 34}px;
-        border-radius: 50%;
-        border: ${selected ? 3 : 2}px solid #FFF8F1;
-        box-shadow: ${selected ? `0 0 0 5px ${color}40, 0 16px 32px rgba(65, 42, 24, 0.26)` : '0 8px 14px rgba(65, 42, 24, 0.14)'};
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        opacity: ${muted ? 0.38 : 1};
-      ">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="#FFF8F1" viewBox="0 0 24 24" width="20" height="20">
-          <path d="M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h12v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-8l-2.08-5.99zM6.5 16c-.83 0-1.5-.67-1.5-1.5S5.67 13 6.5 13s1.5.67 1.5 1.5S7.33 16 6.5 16zm11 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zM5 11l1.5-4.5h11L19 11H5z"/>
-        </svg>
-      </div>
-    `,
-    iconSize: selected ? [40, 40] : [34, 34],
-    iconAnchor: selected ? [20, 20] : [17, 17],
-  });
 
 const createClusterIcon = ({
   color,
@@ -193,13 +169,7 @@ interface RouteData {
   color: string;
   polyline?: { coordinates?: [number, number][]; kind?: 'road' | 'sequence' } | null;
   hasException?: boolean;
-  vehicle?: {
-    id: string;
-    make: string;
-    model: string;
-    licensePlate: string;
-    currentLocation?: { lat: number; lng: number };
-  };
+  vehicle?: FleetMapVehicle;
   driver?: {
     firstName: string;
     lastName: string;
@@ -229,6 +199,9 @@ interface MultiRouteMapProps {
   showStopSelector?: boolean;
   overviewMode?: boolean;
   defaultMapStyle?: TrovanMapStyle;
+  independentView?: boolean;
+  independentScopeKey?: string;
+  standaloneVehicles?: FleetMapVehicle[];
   routes: RouteData[];
   height?: string;
   showLegend?: boolean;
@@ -292,8 +265,11 @@ function AreaSelectionController({
   return null;
 }
 
-function FitBounds({ routes }: { routes: RouteData[] }) {
+function FitBounds({ routes, standaloneVehicles, independentView, independentScopeKey }: {
+  routes: RouteData[]; standaloneVehicles: FleetMapVehicle[]; independentView: boolean; independentScopeKey?: string;
+}) {
   const map = useMap();
+  const lastScope = useRef<string>();
 
   useEffect(() => {
     const allPoints: [number, number][] = [];
@@ -312,7 +288,14 @@ function FitBounds({ routes }: { routes: RouteData[] }) {
       });
     });
 
+    for (const vehicle of standaloneVehicles) {
+      if (vehicle.currentLocation) allPoints.push([vehicle.currentLocation.lat, vehicle.currentLocation.lng]);
+    }
+    // A new telemetry sample must not yank the operator away from street detail.
+    const scope = independentScopeKey ?? JSON.stringify([routes.map(r => r.id).sort(), standaloneVehicles.map(v => v.id).sort()]);
+    if (independentView && scope === lastScope.current) return;
     if (allPoints.length > 0) {
+      lastScope.current = scope;
       map.fitBounds(L.latLngBounds(allPoints), {
         animate: false,
         padding: [38, 38],
@@ -320,7 +303,7 @@ function FitBounds({ routes }: { routes: RouteData[] }) {
       });
     }
 
-  }, [routes, map]);
+  }, [routes, standaloneVehicles, independentView, independentScopeKey, map]);
 
   return null;
 }
@@ -341,6 +324,8 @@ function MapZoomObserver({
   return null;
 }
 
+const EMPTY_VEHICLES: FleetMapVehicle[] = [];
+
 export default function MultiRouteMap({
   routes,
   height = '600px',
@@ -352,6 +337,9 @@ export default function MultiRouteMap({
   selectedJobIds = [],
   onAreaSelectionChange,
   defaultMapStyle,
+  independentView = false,
+  independentScopeKey,
+  standaloneVehicles = EMPTY_VEHICLES,
   overviewMode = false,
   showStopSelector = false,
 }: MultiRouteMapProps) {
@@ -360,12 +348,25 @@ export default function MultiRouteMap({
   const [selectedStopKey, setSelectedStopKey] = useState('');
   const [internalSelectedRoute, setInternalSelectedRoute] = useState<string | null>(null);
   const [zoom, setZoom] = useState(12);
-  const [mapStyle, setMapStyle] = usePersistedTrovanMapStyle(defaultMapStyle);
+  const [mapStyle, setMapStyle] = usePersistedTrovanMapStyle(defaultMapStyle, independentView);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [isDrawingArea, setIsDrawingArea] = useState(false);
   const [selectionPolygon, setSelectionPolygon] = useState<MapPoint[]>([]);
   const selectedJobIdSet = useMemo(() => new Set(selectedJobIds), [selectedJobIds]);
-  const activeMapLayer = overviewMode ? trovanOverviewMapLayer : trovanMapLayers[mapStyle];
   const selectedRoute = selectedRouteId ?? internalSelectedRoute;
+  const vehicleAssignments = useMemo(() => {
+    const groups = new Map<string, RouteData[]>();
+    for (const route of routes) {
+      if (!route.vehicle?.currentLocation || (displayMode === 'exceptions' && !route.hasException && route.id !== selectedRoute)) continue;
+      const group = groups.get(route.vehicle.id);
+      if (group) group.push(route); else groups.set(route.vehicle.id, [route]);
+    }
+    return groups;
+  }, [displayMode, routes, selectedRoute]);
   const boundsRoutes = useMemo(() => {
     const focused = displayMode === 'selected' && selectedRoute
       ? routes.filter((route) => route.id === selectedRoute)
@@ -399,7 +400,10 @@ export default function MultiRouteMap({
   };
 
   const getMapCenter = (): [number, number] => {
-    if (routes.length === 0) return defaultCenter;
+    if (routes.length === 0) {
+      const firstFix = standaloneVehicles.find(v => v.currentLocation)?.currentLocation;
+      return firstFix ? [firstFix.lat, firstFix.lng] : defaultCenter;
+    }
     const firstRoute = routes[0];
     if (firstRoute.vehicle?.currentLocation) {
       return [firstRoute.vehicle.currentLocation.lat, firstRoute.vehicle.currentLocation.lng];
@@ -500,9 +504,6 @@ export default function MultiRouteMap({
       sx={{
         position: 'relative',
         height,
-        '& .leaflet-tile-pane': {
-          filter: activeMapLayer.tileFilter,
-        },
         // Leaflet panes are zero-sized positioning origins. CSS filters on the
         // pane can clip its SVG children and make valid route paths disappear.
         '& .leaflet-overlay-pane, & .leaflet-overlay-pane path': { filter: 'none' },
@@ -675,20 +676,14 @@ export default function MultiRouteMap({
         style={{ height: '100%', width: '100%' }}
         className="z-0"
       >
-        <TileLayer
-          key={overviewMode ? 'overview-base' : `${mapStyle}-base`}
-          attribution={activeMapLayer.attribution}
-          url={activeMapLayer.url}
-          maxNativeZoom={overviewMode ? 16 : undefined}
-        />
-        {activeMapLayer.labelUrl ? (
-          <TileLayer
-            key={`${mapStyle}-labels`}
-            url={activeMapLayer.labelUrl}
-            opacity={activeMapLayer.labelOpacity ?? 0.82}
-            zIndex={280}
-          />
-        ) : null}
+        <FleetBasemap appearance={overviewMode ? 'clean' : mapStyle} />
+        {standaloneVehicles.map(vehicle => vehicle.currentLocation ? (
+          <FleetVehicleMarker key={vehicle.id} vehicle={vehicle} fix={vehicle.currentLocation} color="#4d616c"
+            routeLabel={vehicle.routeAssignments?.length ? `${vehicle.routeAssignments.length} route assignments` : undefined}
+            zoom={zoom} now={now}>
+            {vehicle.routeAssignments?.map(item => <div key={item.id}>Route {item.id} · {item.status.replace(/_/g, ' ')}</div>)}
+          </FleetVehicleMarker>
+        ) : null)}
         <MapZoomObserver onZoomChange={setZoom} />
         <AreaSelectionController
           enabled={isDrawingArea}
@@ -804,6 +799,10 @@ export default function MultiRouteMap({
           const groupedStopIndexes = new Set(nearbyStopGroups.flat());
           const routeFocus = isRouteSelected ? 'selected' : isRouteMuted || shouldClusterRoute ? 'muted' : 'default';
           const routeIsHiddenForExceptions = displayMode === 'exceptions' && !route.hasException && !isRouteSelected;
+          const routePath: [number, number][] = route.polyline?.coordinates?.map(([lng, lat]) => [lat, lng]) || [];
+          const assignments = route.vehicle ? vehicleAssignments.get(route.vehicle.id) || [] : [];
+          const markerOwner = assignments.find(r => r.id === selectedRoute) || assignments[0];
+          const multipleAssignments = assignments.length > 1;
 
           return (
           <div
@@ -814,16 +813,16 @@ export default function MultiRouteMap({
             data-map-display-mode={displayMode}
             data-map-render-level={renderLevel}
           >
-            {route.polyline?.coordinates && route.polyline.coordinates.length >= 2 && !routeIsHiddenForExceptions ? (
+            {routePath.length >= 2 && !routeIsHiddenForExceptions ? (<>
+              <Polyline positions={routePath} color="#ffffff" weight={routeLineWeight + 3}
+                opacity={routeLineOpacity} interactive={false} lineCap="round" lineJoin="round"
+                dashArray={route.polyline?.kind === 'sequence' ? '8 6' : undefined} className="fleet-route-outline" />
               <Polyline
-                positions={route.polyline.coordinates.map((coord: [number, number]) => [
-                  coord[1],
-                  coord[0],
-                ])}
+                positions={routePath}
                 color={route.color}
                 weight={routeLineWeight}
                 opacity={routeLineOpacity}
-                dashArray={route.polyline.kind === 'sequence' ? '8 6' : undefined}
+                dashArray={route.polyline?.kind === 'sequence' ? '8 6' : undefined}
                 lineCap="round"
                 lineJoin="round"
                 className={
@@ -839,41 +838,21 @@ export default function MultiRouteMap({
                   click: () => selectRoute(route.id),
                 }}
               />
-            ) : null}
+            </>) : null}
 
-            {route.vehicle?.currentLocation && !(shouldClusterRoute && !isRouteSelected) && !routeIsHiddenForExceptions && displayMode !== 'density' ? (
-              <Marker
-                title={`${route.vehicle.make} ${route.vehicle.model} on ${routeLabel(route)}`}
-                zIndexOffset={isRouteSelected ? 900 : 0}
-                position={[route.vehicle.currentLocation.lat, route.vehicle.currentLocation.lng]}
-                icon={createVehicleIcon(route.color, isRouteMuted, isRouteSelected)}
-                opacity={simplifyUnrelated ? 0.16 : isRouteMuted ? 0.46 : 1}
-                eventHandlers={{
-                  click: () => selectRoute(route.id),
-                }}
-              >
-                <Popup>
-                  <Box sx={{ p: 0.5 }}>
-                    <Typography variant="subtitle1" fontWeight={600}>
-                      {route.vehicle.make} {route.vehicle.model}
-                    </Typography>
-                    <Typography variant="body2" color="text.secondary">
-                      License: {route.vehicle.licensePlate}
-                    </Typography>
-                    {route.driver ? (
-                      <Typography variant="body2" color="text.secondary">
-                        Driver: {route.driver.firstName} {route.driver.lastName}
-                      </Typography>
-                    ) : null}
-                    <Chip
-                      label={route.status.replace(/_/g, ' ')}
-                      size="small"
-                      color={getStatusColor(route.status) as never}
-                      sx={{ mt: 1 }}
-                    />
-                  </Box>
-                </Popup>
-              </Marker>
+            {route.vehicle?.currentLocation && markerOwner?.id === route.id && !routeIsHiddenForExceptions && displayMode !== 'density' ? (
+              <FleetVehicleMarker vehicle={route.vehicle} fix={route.vehicle.currentLocation}
+                color={multipleAssignments && !isRouteSelected ? '#455b68' : route.color}
+                routeLabel={multipleAssignments ? `${assignments.length} route assignments` : `Route ${route.id}`}
+                zoom={zoom} now={now} selected={isRouteSelected} muted={isRouteMuted}
+                onSelect={multipleAssignments ? undefined : () => selectRoute(route.id)}>
+                {multipleAssignments ? assignments.map(item =>
+                  <div key={item.id}>Route {item.id} · {item.status.replace(/_/g, ' ')}</div>
+                ) : <>
+                  {route.driver && <div>Driver: {route.driver.firstName} {route.driver.lastName}</div>}
+                  <Chip label={route.status.replace(/_/g, ' ')} size="small" color={getStatusColor(route.status) as never} sx={{ mt: 1 }} />
+                </>}
+              </FleetVehicleMarker>
             ) : null}
 
             {shouldClusterRoute && !routeIsHiddenForExceptions ? (
@@ -1024,12 +1003,10 @@ export default function MultiRouteMap({
           );
         })}
 
-        <FitBounds routes={boundsRoutes} />
+        <FitBounds routes={boundsRoutes} standaloneVehicles={standaloneVehicles} independentView={independentView} independentScopeKey={independentScopeKey} />
       </MapContainer>
 
-      {!overviewMode && <MapFilmOverlay variant={mapStyle} />}
-
-      {routes.length === 0 ? (
+      {routes.length === 0 && !standaloneVehicles.some(v => v.currentLocation) ? (
         <Box
           sx={{
             position: 'absolute',

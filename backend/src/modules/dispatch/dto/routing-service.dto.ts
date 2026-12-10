@@ -45,6 +45,7 @@ export class JobInRoute {
 }
 
 export class RoutingServiceResponse {
+  cargoInputs?: Record<string, string | null>;
   success: boolean;
   route: JobInRoute[];
   total_distance_km: number;
@@ -72,6 +73,7 @@ export class GlobalRoutingServiceRequest {
 }
 
 export class RouteInfo {
+  cargoInputs?: Record<string, string | null>;
   route: JobInRoute[];
   total_distance_km: number;
   total_duration_minutes: number;

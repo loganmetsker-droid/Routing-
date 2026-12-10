@@ -3,8 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { restoreRunMarker, runRestoreAccessPhase } from './verify-first-fleet-restored-access.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const compose = resolve(root, 'infrastructure/docker/docker-compose.p0-audit.yml');
@@ -19,7 +20,7 @@ function run(command, args, options = {}) {
 function composeRun(...args) {
   return run('docker', ['compose', '--env-file', '/dev/null', '--project-name', project, '--file', compose, ...args]);
 }
-function rehearseLocalRestore() {
+async function rehearseLocalRestore(cwd, sourceUrl) {
   // Both names and the Unix socket are fixed to this invocation's disposable
   // container. No supplied backup path, connection URL, or hosted config.
   const source = 'trovan6_audit_p0';
@@ -41,6 +42,13 @@ function rehearseLocalRestore() {
       'sessionOwners', (SELECT md5(COALESCE(jsonb_agg(jsonb_build_array(id, organization_id, user_id, revoked_at) ORDER BY id)::text, '[]')) FROM auth_sessions)
     )
   `));
+  const nonce = randomUUID();
+  const marker = restoreRunMarker(nonce);
+  const markOwned = name => pg('psql', ...dbArgs, '-XAt', '-v', 'ON_ERROR_STOP=1', '-d', name, '-c',
+    `COMMENT ON DATABASE "${name}" IS '${marker}'`);
+  const credentials = { cwd, nonce, jwtSecret: randomBytes(32).toString('hex'), loginPassword: randomBytes(24).toString('hex') };
+  markOwned(source);
+  const challenge = await runRestoreAccessPhase({ ...credentials, phase: 'prepare', url: sourceUrl });
   const before = snapshot(source);
   assert.ok(before.migrations > 0 && before.organizations >= 2 && before.routes > 0 &&
     before.jobs > 0 && before.revokedSessions > 0, 'Restore input must contain representative synthetic records');
@@ -50,7 +58,11 @@ function rehearseLocalRestore() {
   pg('pg_restore', ...dbArgs, '--exit-on-error', '--no-owner', '-d', restored, dump);
   assert.deepEqual(snapshot(restored), before);
   assert.deepEqual(snapshot(source), before);
-  console.log(`Local restore rehearsal passed in ${Math.round(performance.now() - start)}ms: migrated schema, tenant ownership and revoked sessions matched in a separate database.`);
+  const restoredUrl = new URL(sourceUrl);
+  restoredUrl.pathname = '/' + restored;
+  markOwned(restored);
+  await runRestoreAccessPhase({ ...credentials, phase: 'verify', url: restoredUrl.href, challenge });
+  console.log(`Local restore rehearsal passed in ${Math.round(performance.now() - start)}ms: schema, tenant ownership and revocations matched; new restored app returned owner 200, valid foreign identity 200 / job 404, revoked pre-backup token 401.`);
 }
 run('docker', ['info', '--format', '{{.ServerVersion}}']);
 const endpoint = run('docker', ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], { stdio: 'pipe' });
@@ -84,7 +96,7 @@ try {
     ROUTING_SERVICE_INTERNAL_TOKEN: 'trovan6_p0_only_optimizer_token',
     GEOCODING_PROVIDER: 'disabled', STORAGE_MODE: 'local',
   } });
-  if (process.argv.includes('--restore-rehearsal')) rehearseLocalRestore();
+  if (process.argv.includes('--restore-rehearsal')) await rehearseLocalRestore(cwd, databaseUrl);
   // Run every database-backed regression against this disposable stack too.
   // The earlier CI unit pass intentionally has no database URL and skips them.
   run('npm', ['run', 'test', '--workspace=backend'], {

@@ -3,6 +3,11 @@ import { publicRouteShells, readPublicRouteCatalog } from './public-route-metada
 
 const viteBinary = '../node_modules/vite/bin/vite.js';
 
+export async function isExpectedMock(response) {
+  const body = await response.json().catch(() => null);
+  return response.ok && body?.status === 'ok' && body?.mode === 'mock-preview';
+}
+
 export function writePlaywrightPreviewMetadata(plan) {
   return publicRouteShells({ distRoot: plan.outDir, catalog: readPublicRouteCatalog() });
 }

@@ -1,5 +1,6 @@
 import { expect, type APIRequestContext, type Page } from '@playwright/test';
 import { requireStaffOrganizationPage } from '../../scripts/staging-smoke-contracts.mjs';
+import { isWorkosLogoutUrl, requireApplicationDenial } from '../../scripts/hosted-fleet-cases.mjs';
 import { completeWorkosLogin, pinnedStagingRequest, requireHttpsOrigin, requirePageOrigin } from './hosted-workos';
 
 type HostedStaffConfig = {
@@ -11,19 +12,6 @@ type HostedStaffConfig = {
   customerToken: string;
   driverToken: string;
 };
-
-// WorkosService constructs both SDK clients with the SDK's default API host.
-function isWorkosLogoutUrl(value: unknown, frontendOrigin: string): boolean {
-  if (typeof value !== 'string') return false;
-  try {
-    const url = new URL(value);
-    const returnTo = new URL(url.searchParams.get('return_to') || '');
-    return url.origin === 'https://api.workos.com' &&
-      url.pathname === '/user_management/sessions/logout' && !url.username && !url.password &&
-      Boolean(url.searchParams.get('session_id')) && returnTo.origin === frontendOrigin &&
-      !returnTo.username && !returnTo.password && ['/', '/login'].includes(returnTo.pathname);
-  } catch { return false; }
-}
 
 export async function exerciseHostedStaffWorkos(
   page: Page, rawRequest: APIRequestContext, config: HostedStaffConfig,
@@ -49,7 +37,7 @@ export async function exerciseHostedStaffWorkos(
     for (const [role, fixture] of [['customer', config.customerToken], ['driver', config.driverToken]]) {
       stage = `${role} denial`;
       const denied = await request.get(organizationsUrl, auth(fixture));
-      expect(denied.status()).toBe(403);
+      await requireApplicationDenial(denied, 403);
     }
 
     stage = 'staff sign-out and browser return';
@@ -76,7 +64,7 @@ export async function exerciseHostedStaffWorkos(
 
     stage = 'old staff session denial';
     const denied = await request.get(organizationsUrl, auth(token));
-    expect(denied.status()).toBe(401);
+    await requireApplicationDenial(denied, 401);
     revoked = true;
   } catch {
     // Fail with the named gate, not response bodies, tokens or callback URLs.
@@ -88,7 +76,8 @@ export async function exerciseHostedStaffWorkos(
         // provider-admin key or attempt to clean up a customer/driver fixture.
         await request.post(logoutUrl, auth(token));
         const denied = await request.get(organizationsUrl, auth(token));
-        revoked = denied.status() === 401;
+        await requireApplicationDenial(denied, 401);
+        revoked = true;
       } catch { /* Cleanup is unconfirmed. */ }
       if (!revoked) onUnconfirmedCleanup();
     }

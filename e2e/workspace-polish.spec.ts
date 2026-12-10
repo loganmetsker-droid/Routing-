@@ -22,7 +22,7 @@ for (const width of [1536, 898, 390]) {
       await expect(workspace).toBeVisible();
       await expect(workspace.locator('.MuiTypography-root').first()).toBeVisible();
       await expect(workspace).not.toContainText('Loading');
-      await expect(workspace.locator('.MuiTypography-root').first()).toHaveCSS('font-family', /Instrument Sans/);
+      await expect(workspace.locator('.MuiTypography-root').first()).toHaveCSS('font-family', /system-ui/);
       if (section === 'tracking') {
         await expect(workspace.locator('.leaflet-container')).toHaveCSS('overflow', 'hidden');
         await expect(workspace.locator('.leaflet-control-attribution')).toBeVisible();

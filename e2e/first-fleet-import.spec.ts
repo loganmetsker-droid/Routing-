@@ -107,7 +107,10 @@ test('a dispatcher can download and preview the actual starter template without 
   const copy = info.outputPath('downloaded-template.csv');
   await file.saveAs(copy);
   await page.locator('input[type=file]').setInputFiles(copy);
-  await expect(dialog.getByText('Sample Receiver', { exact: true })).toBeVisible();
+  await expect(dialog.getByText(/2 rows ready/)).toBeVisible();
+  for (const name of ['Synthetic Stop One', 'Synthetic Stop Two']) {
+    await expect(dialog.getByText(name, { exact: true })).toBeVisible();
+  }
   await expect(dialog.getByRole('button', { name: 'Import jobs', exact: true })).toBeEnabled();
   await dialog.getByRole('button', { name: 'Cancel' }).press('Enter');
   await expect(dialog).toHaveCount(0);

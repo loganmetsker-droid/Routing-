@@ -881,12 +881,12 @@ const normalizeRouteRunStop = (value: unknown): RouteRunStopRecord => {
     proofRequirements: normalizedProofRequirements,
     proofStatus: {
       proofRequired,
-      proofCaptured: Boolean(proofStatus.proofCaptured),
-      signatureCaptured: Boolean(proofStatus.signatureCaptured),
-      bolCaptured: Boolean(proofStatus.bolCaptured),
-      documentsCaptured: Boolean(proofStatus.documentsCaptured),
-      bolSkipped: Boolean(proofStatus.bolSkipped),
-      documentsSkipped: Boolean(proofStatus.documentsSkipped),
+      proofCaptured: proofStatus.proofCaptured === true,
+      signatureCaptured: proofStatus.signatureCaptured === true,
+      bolCaptured: proofStatus.bolCaptured === true,
+      documentsCaptured: proofStatus.documentsCaptured === true,
+      bolSkipped: proofStatus.bolSkipped === true,
+      documentsSkipped: proofStatus.documentsSkipped === true,
       requiredProofComplete:
         typeof proofStatus.requiredProofComplete === 'boolean'
           ? proofStatus.requiredProofComplete
@@ -1110,6 +1110,49 @@ export async function listRouteRuns(): Promise<RouteRunRecord[]> {
   return getFirstArray(data, ['routeRuns', 'items']).map(normalizeRouteRun);
 }
 
+const detailError = () => new ApiError('The route response did not contain verifiable stops and instructions.', 502);
+const detailRouteStatuses = new Set(['planned', 'assigned', 'draft', 'simulated', 'optimized', 'approved',
+  'dispatched', 'in_progress', 'completed', 'failed', 'cancelled']);
+const openDetailStops = new Set(['PENDING', 'DISPATCHED', 'ARRIVED']);
+const readableRule = (rule: unknown): rule is FleetOperatingRule =>
+  isRecord(rule) && typeof rule.id === 'string' && !!rule.id.trim() &&
+  typeof rule.label === 'string' && !!rule.label.trim() && typeof rule.instruction === 'string' && !!rule.instruction.trim() &&
+  (rule.severity === 'hard' || rule.severity === 'warning') && (rule.active === undefined || typeof rule.active === 'boolean');
+
+// The current Nest envelope moves the first array (operating rules) to items;
+// older responses moved stops there. An empty items array without a separate
+// named collection is ambiguous: it cannot establish that the route has no stops.
+function decodeDetailWork(data: Record<string, unknown>, route: RouteRunRecord) {
+  const namedStops = 'stops' in data, namedRules = 'vehicleOperatingRules' in data, list = 'items' in data;
+  if ((namedStops && !Array.isArray(data.stops)) || (namedRules && !Array.isArray(data.vehicleOperatingRules)) ||
+      (list && !Array.isArray(data.items))) throw detailError();
+  if (list && 'total' in data && data.total !== (data.items as unknown[]).length) throw detailError();
+  // No supported wire shape has three competing lists; do not arbitrarily choose one.
+  if (namedStops && namedRules && list) throw detailError();
+  const rows = namedStops ? data.stops : data.items;
+  if (!Array.isArray(rows) || (!namedStops && !namedRules && rows.length === 0)) throw detailError();
+  const rawRules = namedRules ? data.vehicleOperatingRules : namedStops && list ? data.items : [];
+  if (!Array.isArray(rawRules) || !rawRules.every(readableRule)) throw detailError();
+
+  const ids = new Set<string>(), sequences = new Set<number>();
+  const stops = rows.map((row: unknown) => {
+    if (!isRecord(row) || typeof row.id !== 'string' || !/^[a-z\d][a-z\d_-]*$/i.test(row.id) ||
+        typeof row.status !== 'string' || typeof row.stopSequence !== 'number' ||
+        !Number.isSafeInteger(row.stopSequence) || row.stopSequence < 1 ||
+        ('routeId' in row && row.routeId !== route.id) ||
+        (route.organizationId && row.organizationId != null && row.organizationId !== route.organizationId) ||
+        ids.has(row.id) || sequences.has(row.stopSequence)) throw detailError();
+    const status = row.status.toUpperCase();
+    const open = openDetailStops.has(status);
+    // COMPLETED is a legacy closed outcome; do not assert it was SERVICED.
+    if ((!open && !TERMINAL_PREVIEW_STOP_STATUSES.has(status) && status !== 'COMPLETED') ||
+        (open && route.status === 'completed')) throw detailError();
+    ids.add(row.id); sequences.add(row.stopSequence);
+    return normalizeRouteRunStop({ ...row, routeId: route.id, status });
+  });
+  return { stops, rules: rawRules.filter(rule => rule.active !== false) };
+}
+
 export async function getRouteRunDetail(
   routeRunId: string,
 ): Promise<RouteRunDetailRecord> {
@@ -1144,9 +1187,12 @@ export async function getRouteRunDetail(
   if (!isRecord(data.routeRun) || data.routeRun.id !== routeRunId) {
     throw new ApiError('The route response did not match the requested record.', 502);
   }
+  if (typeof data.routeRun.status !== 'string' || !detailRouteStatuses.has(data.routeRun.status.toLowerCase())) throw detailError();
+  const routeRun = normalizeRouteRun({ ...data.routeRun, status: data.routeRun.status.toLowerCase() });
+  const { stops, rules } = decodeDetailWork(data, routeRun);
   return {
-    routeRun: normalizeRouteRun(data.routeRun),
-    stops: getFirstArray(data, ['stops', 'items']).map(normalizeRouteRunStop),
+    routeRun,
+    stops,
     exceptions: Array.isArray(data.exceptions)
       ? data.exceptions.map(normalizeDispatchException)
       : [],
@@ -1162,15 +1208,7 @@ export async function getRouteRunDetail(
     messages: Array.isArray(data.messages)
       ? data.messages.map(normalizeRouteRunMessage)
       : [],
-    vehicleOperatingRules: Array.isArray(data.vehicleOperatingRules)
-      ? data.vehicleOperatingRules.filter(
-          (rule): rule is FleetOperatingRule =>
-            isRecord(rule) &&
-            typeof rule.id === 'string' &&
-            typeof rule.label === 'string' &&
-            typeof rule.instruction === 'string',
-        )
-      : [],
+    vehicleOperatingRules: rules,
     dispatchReadiness: normalizeDispatchReadiness(data.dispatchReadiness),
   };
 }

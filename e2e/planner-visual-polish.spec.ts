@@ -15,7 +15,7 @@ for (const width of [898, 390, 1536]) {
     await expect(planner).toBeVisible();
     const map = page.getByTestId('routing-map-panel');
     await expect(map).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Clean', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'Daylight', exact: true })).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByTestId('routing-map-geometry-note')).toContainText('Dashed lines connect stops');
     const selectedLine = map.locator('path.trovan-route-line.is-selected');
     await expect(selectedLine).toHaveCount(1);
@@ -30,9 +30,9 @@ for (const width of [898, 390, 1536]) {
       await expect(mode).toHaveValue(value);
     }
     await expect(selectedLine).toHaveCount(1);
-    await page.getByRole('button', { name: 'Satellite', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Satellite', exact: true })).toHaveAttribute('aria-pressed', 'true');
-    await page.getByRole('button', { name: 'Clean', exact: true }).click();
+    await page.getByRole('button', { name: 'Aerial', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Aerial', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await page.getByRole('button', { name: 'Daylight', exact: true }).click();
     await page.getByTestId('routing-map-draw-area').click();
     await expect(page.getByTestId('routing-map-draw-area')).toHaveAttribute('aria-pressed', 'true');
     await page.getByTestId('routing-map-draw-area').click();
@@ -45,7 +45,7 @@ for (const width of [898, 390, 1536]) {
     expect(bounds?.height).toBe(34);
     await expect(stop).toHaveCSS('border-radius', '6px');
     await expect(page.getByTestId('optimizer-provenance').getByRole('heading')).toHaveCSS('text-transform', 'none');
-    await expect(page.getByTestId('optimizer-provenance').getByRole('heading')).toHaveCSS('font-family', /Instrument Sans/);
+    await expect(page.getByTestId('optimizer-provenance').getByRole('heading')).toHaveCSS('font-family', /system-ui/);
     await expect(page.getByTestId('routing-planning-kpis')).toContainText('Planned coverage');
     await expect(page.getByTestId('routing-planning-kpis')).toContainText('4 of 54 jobs routed');
     await expect(page.getByTestId('routing-planning-kpis')).not.toContainText('SLA');

@@ -10,7 +10,7 @@ export function WorkspacePolish({ pathname, children }: { pathname: string; chil
   const section = pathname.split('/')[1];
   const theme = useMemo(() => createTheme(parent, {
     typography: {
-      fontFamily: "'Instrument Sans', 'Avenir Next', 'Segoe UI', sans-serif",
+      fontFamily: parent.typography.fontFamily,
       fontWeightRegular: 400, fontWeightMedium: 500, fontWeightBold: 600,
       body1: { fontSize: 14, lineHeight: 1.6 }, body2: { fontSize: 14, lineHeight: 1.5 },
       caption: { fontSize: 12, lineHeight: 1.5, letterSpacing: 0 },
@@ -21,7 +21,7 @@ export function WorkspacePolish({ pathname, children }: { pathname: string; chil
       h5: { fontSize: 18, fontWeight: 600 }, h6: { fontSize: 16, fontWeight: 600 },
     },
     components: {
-      MuiButton: { styleOverrides: { root: { borderRadius: 6, boxShadow: 'none', fontWeight: 500, textTransform: 'none' }, containedPrimary: { backgroundImage: 'none', backgroundColor: '#a96332', color: '#fff' } } },
+      MuiButton: { styleOverrides: { root: { borderRadius: 6, boxShadow: 'none', fontWeight: 500, textTransform: 'none' } } },
       MuiInputBase: { styleOverrides: { root: { fontSize: 14 } } },
       MuiChip: { styleOverrides: {
         root: { fontSize: 12, fontWeight: 500, textTransform: 'none', letterSpacing: 0, borderRadius: 16 },

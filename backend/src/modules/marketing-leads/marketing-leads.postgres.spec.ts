@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { ValidationPipe, type INestApplication } from '@nestjs/common';
@@ -9,7 +9,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const url = process.env.TROVAN6_TEST_DATABASE_URL;
 
@@ -60,15 +60,18 @@ describe.skipIf(!url)('Trovan marketing operator HTTP and PostgreSQL boundary', 
     const JwtAuthGuard = compiled('common/guards/jwt-auth.guard.js').JwtAuthGuard;
     const MarketingLeadsController = compiled('modules/marketing-leads/marketing-leads.controller.js').MarketingLeadsController;
     const MarketingLeadsService = compiled('modules/marketing-leads/marketing-leads.service.js').MarketingLeadsService;
+    const WebsiteLeadBridgeController = compiled('modules/marketing-leads/website-lead-bridge.controller.js').WebsiteLeadBridgeController;
+    const WebsiteLeadBridgeService = compiled('modules/marketing-leads/website-lead-bridge.service.js').WebsiteLeadBridgeService;
     const PlatformOperatorGuard = compiled('modules/marketing-leads/platform-operator.guard.js').PlatformOperatorGuard;
     const PostmarkEventsService = compiled('modules/marketing-leads/postmark-events.service.js').PostmarkEventsService;
     const module = await Test.createTestingModule({
-      controllers: [MarketingLeadsController],
+      controllers: [MarketingLeadsController, WebsiteLeadBridgeController],
       providers: [
         PlatformOperatorGuard,
         { provide: ConfigService, useValue: config },
         { provide: getRepositoryToken(User), useValue: db.getRepository(User) },
         { provide: MarketingLeadsService, useValue: new MarketingLeadsService(db.getRepository(Lead), config) },
+        { provide: WebsiteLeadBridgeService, useValue: new WebsiteLeadBridgeService(config) },
         { provide: PostmarkEventsService, useValue: { listBounces: async () => [] } },
         { provide: JwtStrategy, useFactory: () => new JwtStrategy(config, db.getRepository(Session)) },
         { provide: APP_GUARD, useFactory: (reflector: Reflector) => new JwtAuthGuard(reflector), inject: [Reflector] },
@@ -269,5 +272,73 @@ describe.skipIf(!url)('Trovan marketing operator HTTP and PostgreSQL boundary', 
     await request(app.getHttpServer()).patch(`/api/marketing-leads/${randomUUID()}`)
       .set('Authorization', `Bearer ${revoked.token}`)
       .send({ status: 'closed' }).expect(401);
+  });
+
+  it('keeps a website receipt unchanged for fleet roles and after the viewing staff login is revoked', async () => {
+    const { websiteIntakeMemory } = require('../scripts/fixtures/website-intake-memory.mjs');
+    const website = require('../workers/site.mjs').default;
+    const bridge = require('../workers/website-lead-bridge.mjs').default;
+    const local = websiteIntakeMemory();
+    const key = randomBytes(32).toString('hex');
+    const env = { LEADS_DB: local.binding, WEBSITE_LEAD_BRIDGE_ENV: 'staging',
+      WEBSITE_LEAD_BRIDGE_INERT: 'false', WEBSITE_LEAD_BRIDGE_SECRET: key }; // local worker objects only; no Postmark
+    const configForCase = { TROVAN_WEBSITE_LEAD_BRIDGE_ENABLED: 'true', TROVAN_WEBSITE_LEAD_BRIDGE_ENV: 'staging',
+      TROVAN_WEBSITE_LEAD_BRIDGE_SECRET: key, TROVAN_WEBSITE_LEAD_BRIDGE_ACCESS_ID: 'local-receipt-test',
+      TROVAN_WEBSITE_LEAD_BRIDGE_ACCESS_SECRET: 'only-used-in-memory' };
+    const seen: string[] = [];
+    const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const req = new Request(input, init);
+      if (new URL(req.url).origin !== 'https://intake-bridge-stage.trytrovan.com') throw new Error('No network in this fixture');
+      seen.push(req.method);
+      return bridge.fetch(req, env);
+    });
+    const fresh = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
+    try {
+      Object.assign(settings, configForCase);
+      const receipt = await website.fetch(new Request('https://fixture.example.test/api/marketing-leads', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
+        body: JSON.stringify({ name: 'Fixture Buyer', company: 'Synthetic Buyer Fleet', workEmail: 'buyer@example.test',
+          requestType: 'Support', fleetSize: '16–35', notes: 'Not for the read model' }),
+      }), env);
+      expect(receipt.status).toBe(201);
+      const { id } = await receipt.json();
+      const route = '/api/marketing-leads/website/' + id;
+      const server = app.getHttpServer();
+      const get = (token: string) => request(server).get(route).auth(token, { type: 'bearer' });
+      const close = (token: string, version: string) => request(server).patch(route)
+        .auth(token, { type: 'bearer' }).send({ updatedAt: version });
+
+      // A separately issued disposable login is the only one revoked.
+      const viewingStaff = await identity(settings.TROVAN_OPERATOR_ORGANIZATION_ID, 'workos', 'user_synthetic_trovan_operator');
+      const initial = (await get(viewingStaff.token).expect(200)).body.receipt;
+      expect(initial).toMatchObject({ id, source: 'website', company: 'Synthetic Buyer Fleet', status: 'new', notificationStatus: 'skipped' });
+      expect(initial).not.toHaveProperty('workEmail');
+      for (const user of [identities.owner, identities.admin]) {
+        const denied = await get(user.token).expect(403);
+        expect(denied.body.receipt).toBeUndefined();
+        expect(denied.headers['x-trovan-website-receipt-miss']).toBeUndefined();
+        await close(user.token, initial.updatedAt).expect(403);
+      }
+      await fresh.getRepository(Session).update(viewingStaff.session.id, { revokedAt: new Date() });
+      await get(viewingStaff.token).expect(401);
+      await close(viewingStaff.token, initial.updatedAt).expect(401);
+      expect(seen).toEqual(['GET']);
+      expect(local.db.prepare('SELECT status, updated_at AS version FROM marketing_leads WHERE id = ?').get(id))
+        .toMatchObject({ status: 'new', version: initial.updatedAt });
+      expect(local.db.prepare('SELECT COUNT(*) AS n FROM website_lead_close_audit WHERE receipt_id = ?').get(id).n).toBe(0);
+
+      // Positive control: the current, separately approved staff login can
+      // close *that same version*, and a new request sees one attributable audit.
+      await close(identities.staff.token, initial.updatedAt).expect(200);
+      expect((await get(identities.staff.token).expect(200)).body.receipt.status).toBe('closed');
+      expect(local.db.prepare('SELECT actor_id FROM website_lead_close_audit WHERE receipt_id = ?').all(id))
+        .toEqual([{ actor_id: identities.staff.user.id }]);
+      expect(seen).toEqual(['GET', 'PATCH', 'GET']);
+    } finally {
+      for (const name of Object.keys(configForCase)) delete settings[name];
+      transport.mockRestore();
+      await fresh.destroy();
+      local.db.close();
+    }
   });
 });

@@ -88,7 +88,7 @@ test.describe('Trovan self-service onboarding', () => {
     await preparePreviewSession(page, { role: 'owner' });
     await page.goto('/academy/guide');
     const team = page.locator('#guide-configure-team');
-    await expect(team.getByText(/Check Pending invitations/)).toBeVisible();
+    await expect(team.getByText(/Check Invitation records/)).toBeVisible();
     await team.getByRole('link', { name: 'Watch matching video' }).press('Enter');
     await expect(page).toHaveURL(/workspace-setup\?procedure=configure-team#training-video/);
     const video = page.locator('#training-video');

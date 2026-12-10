@@ -12,6 +12,7 @@ import {
 } from 'typeorm';
 import { ObjectType, Field, ID, Float, Int } from '@nestjs/graphql';
 import GraphQLJSON from 'graphql-type-json';
+import type { CargoConfirmation } from '../cargo-confirmation';
 import type {
   JobRoutingReadiness,
   JobRoutingRequirements,
@@ -209,6 +210,12 @@ export class Job {
   })
   @Field(() => GraphQLJSON, { nullable: true })
   routingRequirements?: JobRoutingRequirements;
+
+  @Column({name:'cargo_confirmation',type:'jsonb',nullable:true})
+  cargoConfirmation?: CargoConfirmation | null;
+
+  @Field(() => Boolean, { nullable: true })
+  cargoVerified?: boolean;
 
   @Field(() => GraphQLJSON, { nullable: true })
   routingReadiness?: JobRoutingReadiness;

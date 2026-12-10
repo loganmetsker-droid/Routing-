@@ -37,7 +37,9 @@ describe.skipIf(!url)('Authenticated Job HTTP isolation with PostgreSQL', () => 
     Membership = compiled('modules/organizations/entities/organization-membership.entity.js').OrganizationMembership;
     Organization = compiled('modules/organizations/entities/organization.entity.js').Organization;
     const Access = compiled('modules/organizations/entities/organization-service-access.entity.js').OrganizationServiceAccess;
-    entities = [Job, Customer, Route, Vehicle, Session, User, Membership, Organization, Access];
+    entities = [Job, Customer, Route, Vehicle, Session, User, Membership, Organization, Access,
+      compiled('modules/jobs/entities/fleet-cargo-profile.entity.js').FleetCargoProfile,
+      compiled('common/audit/audit-log.entity.js').AuditLog];
     db = new DataSource({ type: 'postgres', url, schema, entities });
     await db.initialize();
     await db.query('CREATE SCHEMA IF NOT EXISTS trovan6_jobs_http');
@@ -129,6 +131,37 @@ describe.skipIf(!url)('Authenticated Job HTTP isolation with PostgreSQL', () => 
     } finally { await fresh.destroy(); }
   });
 
+  it('only applies an explicitly approved fleet profile in its own company and records the actual dispatcher', async () => {
+    const owner = await identity(['OWNER']); const dispatcher = await identity(['DISPATCHER'],owner.organizationId);
+    const outsider = await identity(['OWNER']); const viewer = await identity(['VIEWER'],owner.organizationId);
+    const token = (await session(dispatcher)).token, other = (await session(outsider)).token;
+    const post = (url:string, bearer:string) => request(app.getHttpServer()).post(url).auth(bearer,{type:'bearer'});
+    const load = { palletCount:2,palletLengthIn:40,palletWidthIn:32,palletHeightIn:18,palletWeightLb:370,stackable:false };
+    const profiles = '/api/jobs/cargo-profiles';
+    const payload = {name:'Synthetic reviewed pallets',load};
+    await post(profiles,token).send(payload).expect(403);
+    const foreign = (await post(profiles,other).send(payload).expect(201)).body.profile;
+    const job = await createJob(token), url = '/api/jobs/'+job.id+'/confirm-cargo';
+    expect(job.cargoVerified).toBe(false);
+    const decision = {source:'fleet_profile',profileId:foreign.id,expectedRevision:job.revision};
+    await post(url,token).send(decision).expect(404);
+    await post(url,(await session(viewer)).token).send(decision).expect(403);
+    await post(url,other).send(decision).expect(404);
+    expect((await request(app.getHttpServer()).get(profiles).auth(token,{type:'bearer'}).expect(200)).body.profiles).toEqual([]);
+    const local = (await post(profiles,(await session(owner)).token).send(payload).expect(201)).body.profile;
+    await post(url,token).send({...decision, profileId:local.id,actorId:owner.user.id}).expect(400);
+    await post(url,token).send({source:'measured',load:{...load,stackable:null},expectedRevision:job.revision}).expect(400);
+    await request(app.getHttpServer()).patch('/api/jobs/'+job.id).auth(token,{type:'bearer'}).send({status:'assigned'}).expect(409);
+    const verified = await post(url,token).send({...decision,profileId:local.id}).expect(201);
+    expect(verified.body.job).toMatchObject({id:job.id,cargoVerified:true});
+    await post(url,token).send({...decision,profileId:local.id}).expect(409);
+    const current = await request(app.getHttpServer()).get('/api/jobs/'+job.id).auth((await session(dispatcher)).token,{type:'bearer'}).expect(200);
+    expect(current.body.job).toMatchObject({cargoVerified:true,status:'pending'});
+    expect(current.body.job).not.toHaveProperty('cargoConfirmation');
+    const rows = await db.query('SELECT actor_id, organization_id FROM trovan6_jobs_http.audit_logs WHERE action=$1 AND entity_id=$2',['cargo.confirmed',job.id]);
+    expect(rows).toEqual([{actor_id:dispatcher.user.id, organization_id:owner.organizationId}]);
+  });
+
   it('requires a revision for routing-critical edits but not a status-only lifecycle action', async () => {
     const operator = await identity(); const active = await session(operator); const job = await createJob(active.token);
     await request(app.getHttpServer()).patch(`/api/jobs/${job.id}`).auth(active.token, { type: 'bearer' })
@@ -136,6 +169,21 @@ describe.skipIf(!url)('Authenticated Job HTTP isolation with PostgreSQL', () => 
     await request(app.getHttpServer()).patch(`/api/jobs/${job.id}`).auth(active.token, { type: 'bearer' })
       .send({ status: 'cancelled' }).expect(200);
     expect(await db.getRepository(Job).findOneByOrFail({ id: job.id })).toMatchObject({ status: 'cancelled', weight: null });
+  });
+
+  it('attests an existing mixed manifest by revision, never by replacing or flattening its groups', async () => {
+    const operator = await identity(); const {token} = await session(operator); const job = await createJob(token);
+    const groups = [{quantity:1,lengthIn:40,widthIn:36,heightIn:24,weightLb:800,stackable:false},
+      {quantity:2,lengthIn:20,widthIn:30,heightIn:25,weightLb:120,stackable:false,fragile:true}];
+    await db.getRepository(Job).update(job.id,{routingRequirements:{load:{palletGroups:groups}}});
+    const row = await db.getRepository(Job).findOneByOrFail({id:job.id});
+    const post = (body:object) => request(app.getHttpServer()).post('/api/jobs/'+job.id+'/confirm-cargo').auth(token,{type:'bearer'}).send(body);
+    await post({source:'manifest',expectedRevision:row.revision,load:groups}).expect(400);
+    await post({source:'manifest',expectedRevision:row.revision}).expect(201);
+    const read = await request(app.getHttpServer()).get('/api/jobs/'+job.id).auth((await session(operator)).token,{type:'bearer'}).expect(200);
+    expect(read.body.job.cargoVerified).toBe(true);
+    expect(read.body.job.routingRequirements.load).toMatchObject({palletGroups:groups,palletCount:3,totalWeightKg:471.74});
+    expect(read.body.job.routingRequirements.load.palletWeightLb).toBeUndefined();
   });
 
   it('rejects generic routed-job completion and route transfer with fresh-session readback', async () => {

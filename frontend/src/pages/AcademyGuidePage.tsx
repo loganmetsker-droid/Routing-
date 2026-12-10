@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Box,
@@ -28,7 +28,7 @@ import {
   type ImplementationGuideSection,
   type TrainingModule,
 } from '@shared/contracts';
-import { Link as RouterLink } from '../router';
+import { Link as RouterLink, useLocation } from '../router';
 import { PageHeader } from '../components/PageHeader';
 import { SurfacePanel } from '../components/SurfacePanel';
 import { trovanColors } from '../theme/designTokens';
@@ -59,7 +59,7 @@ function GuideProcedure({ section }: { section: ImplementationGuideSection }) {
             Watch matching video
           </Button>
         </Stack>
-        <Typography variant="h4" sx={{ mt: 1, fontWeight: 600, fontSize: { xs: 25, md: 31 } }}>{section.title}</Typography>
+        <Typography id={`procedure-title-${section.id}`} tabIndex={-1} variant="h4" sx={{ mt: 1, scrollMarginTop: '6rem', fontWeight: 600, fontSize: { xs: 25, md: 31 } }}>{section.title}</Typography>
         <Typography color="text.secondary" sx={{ mt: 0.6, lineHeight: 1.65 }}>{section.goal}</Typography>
       </Box>
 
@@ -105,7 +105,7 @@ function GuideProcedure({ section }: { section: ImplementationGuideSection }) {
   );
 }
 
-export function ImplementationGuideSections({ moduleKey }: { moduleKey: string }) {
+export function ImplementationGuideSections({ moduleKey, driverHelp = false }: { moduleKey: string; driverHelp?: boolean }) {
   const sections = implementationGuideSections.filter((section) => section.moduleKey === moduleKey);
   if (!sections.length) return null;
   return (
@@ -115,7 +115,9 @@ export function ImplementationGuideSections({ moduleKey }: { moduleKey: string }
           <Typography variant="overline" color="text.secondary">Written implementation guide</Typography>
           <Typography variant="h4" sx={{ fontWeight: 600 }}>Exactly what to click</Typography>
         </Box>
-        <Button component={RouterLink} to="/academy/guide" endIcon={<ArrowForwardOutlined />}>Open index, Q&amp;A, and troubleshooting</Button>
+        <Button component={RouterLink} to={driverHelp ? '/support' : '/academy/guide'} endIcon={<ArrowForwardOutlined />}>
+          {driverHelp ? 'Open support and troubleshooting' : 'Open index, Q&A, and troubleshooting'}
+        </Button>
       </Stack>
       <Stack spacing={1.4}>{sections.map((section) => <GuideProcedure key={section.id} section={section} />)}</Stack>
     </Box>
@@ -123,6 +125,14 @@ export function ImplementationGuideSections({ moduleKey }: { moduleKey: string }
 }
 
 export default function AcademyGuidePage({ modules }: { modules: TrainingModule[] }) {
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (!hash.startsWith('#guide-')) return;
+    // Route navigation uses pushState, and the guide mounts after its catalog loads.
+    const heading = document.getElementById(`procedure-title-${hash.slice('#guide-'.length)}`);
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView({ block: 'start' });
+  }, [hash]);
   const [query, setQuery] = useState('');
   const allowedModuleKeys = useMemo(() => new Set(modules.map((module) => module.key)), [modules]);
   const normalizedQuery = query.trim().toLowerCase();

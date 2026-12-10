@@ -30,11 +30,11 @@ export function SurfacePanel({
   const theme = useTheme();
   const isDark = theme.palette.mode === 'dark';
   const surfaces = isDark ? trovanColors.dark : trovanColors.light;
-  const panelText = surfaces.text;
-  const secondaryText = surfaces.muted;
-  const panelBorder = surfaces.border;
+  const panelText = theme.palette.text.primary;
+  const secondaryText = theme.palette.text.secondary;
+  const panelBorder = theme.palette.divider;
   const panelBorderStrong = surfaces.borderStrong;
-  const panel = surfaces.surface;
+  const panel = theme.palette.background.paper;
   const muted = surfaces.surfaceAlt;
   const elevated = isDark ? trovanColors.dark.surfaceAlt : '#FFFFFF';
   const inverse = isDark ? trovanColors.dark.sidebar : trovanColors.brand.navy950;
@@ -57,10 +57,10 @@ export function SurfacePanel({
         borderColor: panelBorderStrong,
       },
       '&:hover fieldset': {
-        borderColor: isDark ? trovanColors.copper[300] : trovanColors.copper[500],
+        borderColor: theme.palette.primary.main,
       },
       '&.Mui-focused fieldset': {
-        borderColor: trovanColors.copper[500],
+        borderColor: theme.palette.primary.main,
       },
       '& .MuiSelect-icon': {
         color: secondaryText,
@@ -128,7 +128,7 @@ export function SurfacePanel({
     },
     accent: {
       bgcolor: panel,
-      border: `1px solid ${alpha(trovanColors.copper[500], 0.28)}`,
+      border: `1px solid ${alpha(theme.palette.primary.main, 0.28)}`,
       boxShadow: trovanShadows.soft,
       color: panelText,
       backgroundImage: 'none',

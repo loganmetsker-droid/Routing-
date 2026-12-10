@@ -1,9 +1,9 @@
-import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { getSessionRevision, onSessionChange } from './services/customerSessionBoundary';
 import { Box, CircularProgress } from '@mui/material';
 import Layout from './components/Layout';
 import { Navigate, RouteParamsProvider, matchPath, useLocation } from './router';
 import {
-  clearAuthSession,
   getSession,
   isDriverOnlyAuthUser,
   isAuthBypassed,
@@ -11,6 +11,7 @@ import {
   validateSessionState,
 } from './services/api';
 import ErrorBoundary from './components/ui/ErrorBoundary';
+import { OperationalThemeBoundary } from './theme/OperationalThemeBoundary';
 
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const DriversPage = lazy(() => import('./pages/DriversPage'));
@@ -19,6 +20,7 @@ const CustomersPage = lazy(() => import('./pages/CustomersPage'));
 const JobsPageEnhancedV2 = lazy(() => import('./pages/JobsPageEnhancedV2'));
 const TrackingEnhanced = lazy(() => import('./pages/TrackingEnhanced'));
 const DispatchBoardOpsPage = lazy(() => import('./pages/DispatchBoardOpsPage'));
+const FleetMapPage = lazy(() => import('./pages/fleet-map/FleetMapPage'));
 const RoutingWorkspacePage = lazy(() => import('./pages/RoutingWorkspacePage'));
 const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage'));
 const ProofOfDeliveryPage = lazy(() => import('./pages/ProofOfDeliveryPage'));
@@ -41,13 +43,15 @@ const OperationsV2PreviewPage = operationsV2PreviewEnabled
   ? lazy(() => import('./pages/OperationsV2PreviewPage'))
   : null;
 
-function AuthGate({
+type AuthGateProps = { children: ReactNode; redirectDriverOnly?: boolean };
+function AuthGate(props: AuthGateProps) {
+  const revision = useSyncExternalStore(onSessionChange, getSessionRevision);
+  return <CheckedSession key={revision} {...props} />;
+}
+function CheckedSession({
   children,
   redirectDriverOnly = false,
-}: {
-  children: React.ReactNode;
-  redirectDriverOnly?: boolean;
-}) {
+}: AuthGateProps) {
   const location = useLocation();
   const [checking, setChecking] = useState(true);
   const [valid, setValid] = useState(false);
@@ -96,7 +100,6 @@ function AuthGate({
   }
 
   if (!valid) {
-    clearAuthSession();
     return <Navigate to="/login" replace />;
   }
 
@@ -169,7 +172,7 @@ function DriverLayout({ children }: { children: ReactNode }) {
         title="Driver Workspace Failed To Render"
         message="The driver workspace hit a rendering problem. Reload to recover and inspect the current runtime if it repeats."
       >
-        {children}
+        <OperationalThemeBoundary>{children}</OperationalThemeBoundary>
       </ErrorBoundary>
     </AuthGate>
   );
@@ -208,6 +211,12 @@ function AppRoute() {
 
   if (pathname === '/login') return <LoginRoute />;
   if (pathname === '/auth/callback') return <AuthCallbackPage />;
+  if (pathname === '/fleet-map') return (
+    <AuthGate redirectDriverOnly><OperationalThemeBoundary><ErrorBoundary
+      title="Fleet map unavailable" message="Reload the window to reconnect to your workspace.">
+      <FleetMapPage />
+    </ErrorBoundary></OperationalThemeBoundary></AuthGate>
+  );
 
   const trackingParams = matchPath('/track/:token', pathname);
   if (trackingParams) return withParams(<PublicTrackingPage />, trackingParams);

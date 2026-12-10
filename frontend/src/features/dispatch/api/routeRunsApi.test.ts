@@ -13,6 +13,55 @@ import {
 import { previewState } from '../../../services/api.preview';
 
 describe('routeRunsApi driver execution contracts', () => {
+  it('recovers operating instructions from the real list envelope separately from named stops', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: {
+      routeRun: { id: 'route-wire', status: 'assigned' }, items: [{ id: 'glass', label: 'Glass', instruction: 'Do not stack.',
+        severity: 'hard', active: true }], total: 1, stops: [{ id: 'stop-wire', stopSequence: 1, status: 'DISPATCHED' }],
+    } }), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+    const result = await getRouteRunDetail('route-wire');
+    expect(result.stops.map(x => x.id)).toEqual(['stop-wire']);
+    expect(result.vehicleOperatingRules?.map(x => x.instruction)).toEqual(['Do not stack.']);
+  });
+  const route = { id: 'route-a', status: 'in_progress', organizationId: 'org-a' };
+  const stop = { id: 'stop-a', stopSequence: 1, status: 'ARRIVED', routeId: route.id, organizationId: 'org-a' };
+  const rule = { id: 'glass', label: 'Glass', instruction: 'Do not stack.', severity: 'hard' };
+  const detail = (data: Record<string, unknown>) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ data: { routeRun: route, ...data } })));
+    return getRouteRunDetail(route.id);
+  };
+  it('reads named and legacy lists without confusing an explicit empty stop list with empty operating instructions', async () => {
+    for (const value of [{ stops: [], vehicleOperatingRules: [rule] }, { items: [], total: 0, vehicleOperatingRules: [rule] },
+      { stops: [], items: [rule], total: 1 }]) {
+      const record = await detail(value);
+      expect(record.stops).toEqual([]);
+      expect(record.vehicleOperatingRules).toEqual([rule]);
+    }
+    for (const value of [{ stops: [stop] }, { items: [stop], total: 1 }, { items: [stop], vehicleOperatingRules: [] }]) {
+      expect((await detail(value)).stops).toMatchObject([{ id: stop.id, status: 'ARRIVED', routeId: route.id }]);
+    }
+    const older = await detail({ routeRun: { ...route, status: 'completed' }, stops: [{ ...stop, status: 'completed' }] });
+    expect(older.stops[0].status).toBe('COMPLETED');
+  });
+  it('rejects incomplete, mixed and contradictory lists; a rules array cannot turn into dummy work or zero remaining stops', async () => {
+    for (const value of [{}, { stops: null }, { items: [], total: 0 }, { items: [rule] },
+      { stops: [rule] }, { stops: [stop, null] }, { items: [stop, rule] }, { stops: null, items: [stop] },
+      { items: [stop], total: 0 }, { stops: [stop], items: [stop] },
+      { stops: [stop], vehicleOperatingRules: [{}] }, { stops: [], items: [], vehicleOperatingRules: [] },
+      { stops: [{ ...stop, id: '' }] }, { stops: [{ ...stop, stopSequence: 0 }] },
+      { stops: [{ ...stop, routeId: 'other-route' }] }, { stops: [{ ...stop, organizationId: 'org-b' }] },
+      { stops: [stop, { ...stop, id: 'another-stop' }] }, { stops: [stop, { ...stop, stopSequence: 2 }] },
+      { stops: [{ ...stop, status: 'UNRECOGNIZED' }] }, { routeRun: { id: route.id }, stops: [] },
+      { routeRun: { ...route, status: 'completed' }, stops: [stop] }]) {
+      await expect(detail(value)).rejects.toMatchObject({ status: 502 });
+    }
+  });
+  it('keeps a cancelled route’s unserved history and does not claim proof from truthy strings', async () => {
+    const record = await detail({ routeRun: { ...route, status: 'cancelled' }, stops: [{
+      ...stop, status: 'PENDING', proofStatus: { signatureCaptured: 'false', bolSkipped: 'false' },
+    }] });
+    expect(record.routeRun.status).toBe('cancelled');
+    expect(record.stops[0]).toMatchObject({ status: 'PENDING', proofStatus: { signatureCaptured: false, bolSkipped: false } });
+  });
   it.each([undefined, { id: 'another-route' }])('rejects a detail response without the requested identity: %j', async (routeRun) => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
       JSON.stringify({ data: { routeRun } }),

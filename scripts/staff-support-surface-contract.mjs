@@ -18,7 +18,9 @@ const fileParams = new Set(['UploadedFile', 'UploadedFiles']);
 // not a claim that these endpoints are safe for staff impersonation.
 // I02 adds only GET/PATCH marketing-leads/website/:id with PlatformOperatorGuard;
 // no customer-support impersonation surface or allowlisted write changes.
-export const INVENTORIED_SURFACE_SHA256 = 'c8fcd2752c002e0737877aa7349da1baed5baea60c3e35a9ae170fcd8e203be8';
+// Verified additions: customer cargo profiles (read/approve) and job cargo
+// confirmation. None grant staff support-session access to these operations.
+export const INVENTORIED_SURFACE_SHA256 = 'b9c09a3792b67b5aa65c8952fe6dbdbf611d042627fbd940a00c0c934ae9478c';
 
 export const APPROVED_SUPPORT_WRITE_IDS = [
   'HTTP_WRITE|backend/src/modules/staff-operations/staff-support-sessions.controller.ts|StaffSupportSessionsController.start|POST staff/support-sessions',

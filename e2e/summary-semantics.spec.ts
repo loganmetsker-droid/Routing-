@@ -10,7 +10,9 @@ for (const width of [1536, 898, 390]) for (const mode of ['light', 'dark']) {
     await expect(page.getByRole('group', { name: 'Dispatch summary', exact: true })).toBeVisible();
     if (width >= 900) await expect(page.getByRole('group', { name: /^Current operating date:/ })).toBeVisible();
     await page.goto('/dispatch', { waitUntil: 'domcontentloaded' });
-    await expect(page.getByRole('group', { name: /^Current dispatch date:/ })).toBeVisible();
+    // Only one copy of today's date: the global header on desktop, the dispatch bar on smaller screens.
+    await expect(page.getByRole('group', { name: /^Current (operating|dispatch) date:/ })).toHaveCount(1);
+    await expect(page.getByRole('group', { name: width >= 900 ? /^Current operating date:/ : /^Current dispatch date:/ })).toBeVisible();
     await page.goto('/tracking', { waitUntil: 'domcontentloaded' });
     const replay = page.getByRole('button', { name: /^(Play|Pause) replay$/ });
     await expect(replay).toHaveCount(1);

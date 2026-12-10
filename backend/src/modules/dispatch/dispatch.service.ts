@@ -70,6 +70,7 @@ import {
   isDispatchBlockedByRerouteState,
 } from './reroute-impact';
 import { validateRerouteActionPayload } from './reroute-action-validation';
+import { requireSolvedCargo, solvedCargoInputs } from './operational-cargo';
 import { assertSplitRouteConsistency, splitRouteJobIds } from './split-route';
 import { resolveAuthenticatedOverrideIdentity, validateRerouteOverride } from './reroute-override';
 import {
@@ -422,7 +423,9 @@ export class DispatchService {
       }
 
       const savedRoutes: Route[] = [];
+      const jobsById = new Map(jobs.map((job) => [job.id, job]));
       for (const route of routes) {
+        requireSolvedCargo(route.jobIds.map((id) => jobsById.get(id)!), route.routeData?.cargoInputs);
         const savedRoute = await manager.getRepository(Route).save(route);
         await this.seedPublishedRouteVersion(savedRoute, actor, manager);
         const claim = await manager.getRepository(Job).createQueryBuilder()
@@ -821,6 +824,10 @@ export class DispatchService {
   ): RouteInfo {
     const start = this.getVehicleCoordinates(vehicle);
     return {
+      cargoInputs: solvedCargoInputs(route.ordered_stops.flatMap((stop) => {
+        const job = jobsById.get(stop.stop_id);
+        return job ? [job] : [];
+      })),
       route: route.ordered_stops.map((stop) => {
         const job = jobsById.get(stop.stop_id);
         const location = job ? this.getJobCoordinates(job) : { lat: 0, lng: 0 };
@@ -973,6 +980,7 @@ export class DispatchService {
       return {
         success: true,
         route: mapped.route,
+        cargoInputs: mapped.cargoInputs,
         total_distance_km: mapped.total_distance_km,
         total_duration_minutes: mapped.total_duration_minutes,
         num_jobs: mapped.num_jobs,
@@ -1240,6 +1248,7 @@ export class DispatchService {
         routeData: {
           success: true,
           route: routeInfo.route,
+          cargoInputs: routeInfo.cargoInputs,
           total_distance_km: routeInfo.total_distance_km,
           total_duration_minutes: routeInfo.total_duration_minutes,
           num_jobs: routeInfo.num_jobs,
@@ -1808,6 +1817,7 @@ export class DispatchService {
       ].includes(job.status))) {
         throw new BadRequestException('ROUTE_JOB_STATUS_CHANGED');
       }
+      await this.requireOperationalCargo(manager, route, currentJobs, snapshotRouteData.cargoInputs);
       if (nextJobIds.length > 0) {
         const claimed = await manager.getRepository(Job).createQueryBuilder()
           .update()
@@ -1905,6 +1915,20 @@ export class DispatchService {
       if (found.length !== ids.length) throw new NotFoundException('One or more jobs were not found');
     }
     return vehicle;
+  }
+
+  private async requireOperationalCargo(manager: EntityManager, route: Route, jobs: Job[], inputs: unknown) {
+    requireSolvedCargo(jobs, inputs);
+    const manifest = new Set(jobs.map((job) => job.id));
+    // Historical skipped stops are not current cargo. An outstanding stop that
+    // is absent from the job manifest must not slip past the legacy start API.
+    const activeStops = await manager.getRepository(RouteRunStop).find({
+      select: { jobId: true }, where: { routeId: route.id, organizationId: route.organizationId,
+        status: In(['PENDING', 'DISPATCHED', 'ARRIVED']) },
+    });
+    if (activeStops.some((stop) => !manifest.has(stop.jobId))) {
+      throw new BadRequestException('ROUTE_STOP_JOB_SET_CHANGED: Review the active stop manifest before dispatch.');
+    }
   }
 
   private async lockRouteJobsForMutation(
@@ -2108,6 +2132,7 @@ export class DispatchService {
       ![JobStatus.PENDING, JobStatus.UNSCHEDULED, JobStatus.ASSIGNED].includes(job.status))) {
       throw new ConflictException('Route contains a job that is no longer assignable');
     }
+    await this.requireOperationalCargo(manager, route, lockedJobs, route.routeData?.cargoInputs);
     await this.ensurePlanningDraftVersion(route, actor, 'assign_driver', manager);
     route.driverId = driverId;
     if (route.status === RouteStatus.PLANNED) route.status = RouteStatus.ASSIGNED;
@@ -2202,7 +2227,8 @@ export class DispatchService {
       if (!driver || driver.employmentStatus !== 'active' || !vehicle) {
         throw new BadRequestException('ROUTE_START_NOT_READY: Assign an active driver and owned vehicle before starting');
       }
-      await this.lockRouteJobsForMutation(manager, route, route.jobIds);
+      const lockedJobs = await this.lockRouteJobsForMutation(manager, route, route.jobIds);
+      await this.requireOperationalCargo(manager, route, lockedJobs, route.routeData?.cargoInputs);
       route.status = RouteStatus.IN_PROGRESS;
       route.actualStart = new Date();
       this.syncPersistedWorkflowStatus(route);
@@ -2657,6 +2683,7 @@ export class DispatchService {
       }, manager);
       const lockedJobs = await this.lockRouteJobsForMutation(manager, lockedRoute, newJobOrder);
       this.assertOptimizerJobInputsUnchanged(optimizerJobInputs, lockedJobs);
+      requireSolvedCargo(lockedJobs, response?.cargoInputs);
       const beforeSnapshot = this.buildRouteSnapshot(lockedRoute);
       const saved = await this.applyJobOrderToRoute(
         lockedRoute,
@@ -2799,6 +2826,8 @@ export class DispatchService {
         if (!job) {
           throw new BadRequestException('Job is no longer assigned to the selected source route');
         }
+        requireSolvedCargo(sourceJobs.filter((candidate) => candidate.id !== job.id), sourceResponse?.cargoInputs);
+        requireSolvedCargo([...targetJobs, job], targetResponse.cargoInputs);
         const stops = manager.getRepository(RouteRunStop);
         const lockedStops = await stops.createQueryBuilder('stop')
           .where('stop.routeId = :routeId', { routeId: lockedSource.id })
@@ -3593,6 +3622,9 @@ export class DispatchService {
     if (targetRoute) {
       if (targetRoute.organizationId !== route.organizationId) throw new NotFoundException('Target route not found');
       await this.lockRouteJobsForMutation(manager, targetRoute, targetRoute.jobIds);
+    }
+    if (request.action === 'split_route' || request.action === 'reassign_stop_to_route') {
+      requireSolvedCargo(sourceJobs.filter((job) => selectedJobIds.includes(job.id)), route.routeData?.cargoInputs);
     }
     const simulatedAfterSnapshot = this.buildAfterSnapshotFromSimulation(
       beforeSnapshot,

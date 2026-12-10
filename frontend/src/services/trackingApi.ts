@@ -24,10 +24,13 @@ const normalizeTrackingLocation = (
 ): TrackingVehicleLocation | null => {
   const value = isRecord(location) ? location : {};
   const nestedLocation = isRecord(value.location) ? value.location : {};
-  const latitude = Number(
+  // A null or blank reading is not a reported position at zero degrees.
+  const numericCoordinate = (raw: unknown) =>
+    typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN;
+  const latitude = numericCoordinate(
     value.latitude ?? value.lat ?? nestedLocation.lat ?? nestedLocation.latitude,
   );
-  const longitude = Number(
+  const longitude = numericCoordinate(
     value.longitude ?? value.lng ?? nestedLocation.lng ?? nestedLocation.longitude,
   );
 
@@ -54,6 +57,8 @@ const normalizeTrackingLocation = (
     vehicleId: String(value.vehicleId ?? value.id ?? ''),
     latitude,
     longitude,
+    ...(typeof value.accuracyMeters === 'number' && Number.isFinite(value.accuracyMeters) && value.accuracyMeters >= 0
+      ? { accuracyMeters: value.accuracyMeters } : {}),
     speed: Number.isFinite(Number(value.speed)) ? Number(value.speed) : undefined,
     heading: Number.isFinite(Number(value.heading))
       ? Number(value.heading)

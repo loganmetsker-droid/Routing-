@@ -1,4 +1,4 @@
-import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nestjs/common';
+import { CallHandler, ExecutionContext, Injectable, NestInterceptor, StreamableFile } from '@nestjs/common';
 import { Observable, map } from 'rxjs';
 import { randomUUID } from 'crypto';
 import { Request } from 'express';
@@ -24,6 +24,9 @@ export class ApiResponseInterceptor implements NestInterceptor {
 
     return next.handle().pipe(
       map((value) => {
+        // Let the HTTP adapter stream authorized file downloads unchanged.
+        // Serializing a StreamableFile in a JSON envelope corrupts the attachment.
+        if (value instanceof StreamableFile) return value;
         const timestamp = new Date().toISOString();
         const meta = {
           request_id: requestId,

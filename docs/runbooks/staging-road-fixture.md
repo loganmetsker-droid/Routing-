@@ -43,9 +43,30 @@ Set `LOCAL_NODE_24_IMAGE` to an existing, trusted Linux/amd64 image with Node 24
 
 The November 21 local AMD64 run peaked at **164.4 MiB for OSRM** and **92.9 MiB for the optimizer**, with no OOM kills. The 100-point table took 77 ms, and the 24-stop solve took 10.0 s and assigned all stops. These are single-run local measurements, not latency targets or hosted benchmarks.
 
+### Use the already-reviewed images for the browser route-day
+
+The final sizing receipt (November 21 2026, 17:13:20 UTC) identified **image/config IDs** in argument order. These are not registry manifest digests, tags or proof of what a different host has installed.
+
+| Component | Reviewed local image ID |
+| --- | --- |
+| Prepared Kansas City OSRM | `sha256:9511aa757937f2f478c6e86a5e0ef7eb903f561ad71557561a6158408dbcc5f1` |
+| Optimizer | `sha256:5322f441f7a1f68baecd84a8bf97fd7763e83f636cf41bcb05bd366d685e9c54` |
+
+On a **local** Docker daemon with those exact existing images:
+
+```sh
+node scripts/with-first-fleet-road-fixture.mjs
+```
+
+The command is a preflight, not a fleet dispatch. The helper starts only these two images after checking their IDs, platform, road fixture role and extract-digest label. OSRM has no external network; the optimizer shares its network namespace. The host receives only ephemeral loopback access through the local Docker CLI, not published container ports. The helper exercises the authenticated readiness, real OSRM table and exact-stop road-plan tests before handing the optimizer URL and disposable token to its callback. It stops only resources owned by that invocation. Do not print or save the token.
+
+The graph check compares the input extract digest label on the immutable image; the original PBF is not in the runtime. A missing daemon, absent image, substituted tag/ID, failed plan or missing positive proof **blocks** the route-day. Do not pull another image, rebuild from a different graph, point at a public router or use an estimated result to clear this gate. The dated sizing receipt is not evidence that the helper or today's fleet dispatch ran against the real graph.
+
 Do not generalize the result to an actual fleet's area, larger load, live traffic or truck restrictions. Before any real route publication, verify the fleet's graph coverage and how far an input may snap to a road; the fixture's car profile and rectangular map extract do not establish either.
 
 ## Local API, queue and connector sizing
+
+**Recovering the reviewed images without changing another service:** on the original sizing machine, inspect the two `reviewedRoad` image IDs from `scripts/with-first-fleet-road-fixture.mjs` with `docker image inspect`. If both match, the artifact owner can use `docker image save --output trovan-road-reviewed.tar <exact-road-image-id> <exact-optimizer-image-id>` and record `shasum -a 256 trovan-road-reviewed.tar`. Transfer the archive privately and verify the digest on receipt. Load it only into an explicitly selected **disposable local** Docker engine, check both image IDs again and run the full planning rehearsal with `--road`. An archive hash or successful load is not a passing route rehearsal. If the original daemon is simply stopped, first inspect its existing images when the owner can start it safely; do not boot a shared engine under a no-unrelated-restarts restriction, contact a registry, or treat a new road dataset as equivalent.
 
 To verify the two-phase staging image rather than the standalone sizing supervisor:
 

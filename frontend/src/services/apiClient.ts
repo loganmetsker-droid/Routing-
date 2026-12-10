@@ -1,4 +1,5 @@
 import { isApiEnvelope } from '@shared/contracts';
+import { sessionChanged } from './customerSessionBoundary';
 
 export class ApiError extends Error {
   status: number;
@@ -39,11 +40,10 @@ export function getAuthToken(): string | null {
 
 export function setAuthToken(token: string | null) {
   if (typeof window === 'undefined') return;
-  if (!token) {
-    localStorage.removeItem(AUTH_TOKEN_KEY);
-    return;
-  }
-  localStorage.setItem(AUTH_TOKEN_KEY, token);
+  if (getAuthToken() === (token || null)) return;
+  if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
+  else localStorage.removeItem(AUTH_TOKEN_KEY);
+  sessionChanged();
 }
 
 export function clearAuthToken() {
@@ -96,6 +96,7 @@ export async function apiFetchResponse(
   );
 
   let response: Response;
+  const requestToken = getAuthToken();
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...init,
@@ -117,6 +118,8 @@ export async function apiFetchResponse(
 
   clearTimeout(timer);
 
+  // Neither a late success nor an old 401 belongs to the replacement session.
+  if (requestToken !== getAuthToken()) throw new ApiError('The active session changed. Retry this request.', 409);
   if (response.status === 401) {
     clearAuthToken();
   }

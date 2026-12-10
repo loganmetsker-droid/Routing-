@@ -25,7 +25,6 @@ import {
   MapContainer,
   Polyline,
   Popup,
-  TileLayer,
   useMap,
 } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -47,6 +46,7 @@ import {
   useVehicleTrackingHistoryQuery,
 } from '../services/trackingApi';
 import { trovanColors } from '../theme/designTokens';
+import { FleetBasemap } from '../components/maps/FleetBasemap';
 import {
   MapFilmOverlay,
   MapStyleToggle,
@@ -603,19 +603,7 @@ export default function TrackingEnhanced() {
                     zoom={10}
                     style={{ height: '100%', width: '100%' }}
                   >
-                    <TileLayer
-                      key={`${mapStyle}-base`}
-                      url={activeMapLayer.url}
-                      attribution={activeMapLayer.attribution}
-                    />
-                    {activeMapLayer.labelUrl ? (
-                      <TileLayer
-                        key={`${mapStyle}-labels`}
-                        url={activeMapLayer.labelUrl}
-                        opacity={activeMapLayer.labelOpacity ?? 0.82}
-                        zIndex={280}
-                      />
-                    ) : null}
+                    <FleetBasemap appearance={mapStyle} />
                     <TrackingMapViewport
                       positions={viewportPositions}
                       focusKey={`${selectedVehicleId}:${historyHours}:${traceMode}:${viewportPositions.length}`}

@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
+import { MapContainer, Marker, Popup, useMap } from 'react-leaflet';
 import L from 'leaflet';
-import { trovanMapLayer } from '../maps/mapPresentation';
+import { FleetBasemap } from '../maps/FleetBasemap';
 import 'leaflet/dist/leaflet.css';
 import { getTrackingSocket } from '../../services/socket';
 
@@ -213,11 +213,7 @@ export default function VehicleMap() {
         style={{ height: '100%', width: '100%' }}
         className="trovan-map z-0"
       >
-        <TileLayer
-          className="trovan-clean-tiles"
-          attribution={trovanMapLayer.attribution}
-          url={trovanMapLayer.url}
-        />
+        <FleetBasemap />
 
         {/* Vehicle Markers */}
         {vehicles.map((vehicle) => (

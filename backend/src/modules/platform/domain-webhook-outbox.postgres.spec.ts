@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { confirmedTestJob, testCargoInputs } from '../../../test/fixtures/confirmed-cargo';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
@@ -91,7 +92,7 @@ describe.skipIf(!url)('domain mutations stage webhook deliveries atomically', ()
     return { queue, service: new JobsService(db.getRepository(Job), db.getRepository(Customer), queue, service) };
   }
 
-  async function routeRun(organizationId: string, sender = platform()) {
+  async function routeRun(organizationId: string, sender = platform(), jobCount = 1) {
     const vehicle = await db.getRepository(Vehicle).save({ organizationId,
       make: 'Synthetic', model: 'Van', year: 2026, licensePlate: randomUUID().slice(0, 18) });
     const driver = await db.getRepository(Driver).save({
@@ -100,13 +101,18 @@ describe.skipIf(!url)('domain mutations stage webhook deliveries atomically', ()
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2028-01-01T00:00:00Z'),
       employmentStatus: 'active', status: 'available',
     });
+    const jobIds = Array.from({ length: jobCount }, () => randomUUID());
     const route = await db.getRepository(Route).save({
-      organizationId, driverId: driver.id, vehicleId: vehicle.id, jobIds: [], jobCount: 1,
+      organizationId, driverId: driver.id, vehicleId: vehicle.id, jobIds, jobCount,
       routeData: { data_quality: 'live', optimization_status: 'optimized', is_fallback: false,
+        cargoInputs: testCargoInputs(jobIds, organizationId),
         planner_diagnostics: { provenance: { matrix_mode: 'road_network', fallback_used: false } } },
     });
+    await db.getRepository(Job).save(jobIds.map((id) => ({
+      ...confirmedTestJob(id, organizationId), ...draft(), assignedRouteId: route.id, status: 'scheduled',
+    })));
     const stop = await db.getRepository(RouteRunStop).save({
-      organizationId, routeId: route.id, jobId: randomUUID(), jobStopId: randomUUID(),
+      organizationId, routeId: route.id, jobId: jobIds[0], jobStopId: randomUUID(),
       stopSequence: 1, status: 'DISPATCHED', proofRequired: false,
     });
     const audit = { record: vi.fn() };
@@ -240,13 +246,13 @@ describe.skipIf(!url)('domain mutations stage webhook deliveries atomically', ()
     received.length = 0;
     const f = await tenant();
     const sender = platform();
-    const { route, stop, service } = await routeRun(f.organization.id, sender);
+    const { route, stop, service } = await routeRun(f.organization.id, sender, 3);
     const failedStop = await db.getRepository(RouteRunStop).save({
-      organizationId: f.organization.id, routeId: route.id, jobId: randomUUID(), jobStopId: randomUUID(),
+      organizationId: f.organization.id, routeId: route.id, jobId: route.jobIds[1], jobStopId: randomUUID(),
       stopSequence: 2, status: 'DISPATCHED', proofRequired: false,
     });
     const rescheduledStop = await db.getRepository(RouteRunStop).save({
-      organizationId: f.organization.id, routeId: route.id, jobId: randomUUID(), jobStopId: randomUUID(),
+      organizationId: f.organization.id, routeId: route.id, jobId: route.jobIds[2], jobStopId: randomUUID(),
       stopSequence: 3, status: 'DISPATCHED', proofRequired: false,
     });
     await service.dispatchRoute(route.id, {}, f.actor);

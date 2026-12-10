@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { confirmedTestJob, testCargoInputs } from '../../../test/fixtures/confirmed-cargo';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
@@ -117,13 +118,14 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
       firstName: 'Synthetic', lastName: 'Driver', email: `${randomUUID()}@example.test`, phone: '5550100100',
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01') });
     const ownDriver = await driver(own.organizationId); const otherDriver = await driver(foreign.organizationId);
-    const job = (organizationId: string) => db.getRepository(Job).save({ organizationId, customerName: 'Synthetic customer',
+    const job = (organizationId: string) => db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organizationId), customerName: 'Synthetic customer',
       pickupAddress: 'Synthetic pickup', deliveryAddress: 'Synthetic delivery',
       deliveryLocation: { lat: 3, lng: 4 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'), timeWindowEnd: new Date('2030-01-01T12:00:00Z') });
     const ownJob = await job(own.organizationId); const otherJob = await job(foreign.organizationId);
     const route = await db.getRepository(Route).save({ organizationId: own.organizationId, vehicleId: first.id,
-      jobIds: [ownJob.id], jobCount: 1, notes: 'Original route', routeData: verifiedRouteData });
+      jobIds: [ownJob.id], jobCount: 1, notes: 'Original route',
+      routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs([ownJob.id], own.organizationId) } });
     return { own, foreign, first, second, other, ownDriver, otherDriver, ownJob, otherJob, route };
   }
   async function recordTerminalStop(
@@ -465,7 +467,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     await access.save({ organizationId: f.own.organizationId, status: 'suspended', version: 1 });
     const candidate = db.getRepository(Route).create({
       organizationId: f.own.organizationId, vehicleId: f.second.id,
-      jobIds: [f.ownJob.id], jobCount: 1, routeData: verifiedRouteData,
+      jobIds: [f.ownJob.id], jobCount: 1, routeData: f.route.routeData,
     });
     await expect((service() as any).persistOptimizedRoutes([candidate], f.own.organizationId, f.own))
       .rejects.toThrow('Customer service is unavailable');
@@ -812,7 +814,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     const published = await db.getRepository(Version).save({ routeId: f.route.id, organizationId: f.own.organizationId,
       versionNumber: 1, status: 'PUBLISHED', snapshot: { route: { jobIds: [f.ownJob.id] } } });
     const approved = await db.getRepository(Version).save({ routeId: f.route.id, organizationId: f.own.organizationId,
-      versionNumber: 2, status: 'APPROVED', snapshot: { routeData: verifiedRouteData, ...snapshot } });
+      versionNumber: 2, status: 'APPROVED', snapshot: { routeData: f.route.routeData, ...snapshot } });
     return { published, approved };
   }
 
@@ -1107,7 +1109,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
   it('publishes owned snapshot references through HTTP and proves fresh-session/database readback', async () => {
     const f = await fixture(); const principal = await identity(f.own.organizationId, 'ADMIN');
     const versions = await versionFixture(f, { route: { jobIds: [f.ownJob.id], totalDistanceKm: 8, totalDurationMinutes: 20 },
-      driverId: f.ownDriver.id, routeData: verifiedRouteData });
+      driverId: f.ownDriver.id, routeData: f.route.routeData });
     const path = `/api/dispatch/routes/${f.route.id}/versions/${versions.approved.id}/publish`;
     const token = await session(principal);
     await request(app.getHttpServer()).post(path).auth(token, { type: 'bearer' }).send({}).expect(201);
@@ -1283,7 +1285,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
 
   it('reorders two persisted stops without a unique sequence collision', async () => {
     const f = await moveFixture();
-    const secondJob = await db.getRepository(Job).save({ organizationId: f.own.organizationId,
+    const secondJob = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), f.own.organizationId),
       customerName: 'Synthetic second customer', pickupAddress: 'Second pickup', deliveryAddress: 'Second delivery',
       deliveryLocation: { lat: 5, lng: 6 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'), timeWindowEnd: new Date('2030-01-01T12:00:00Z') });
@@ -1386,7 +1388,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
 
   it('moves into a target with occupied legacy temporary sequences without collision', async () => {
     const f = await moveFixture();
-    const makeJob = (name: string) => db.getRepository(Job).save({ organizationId: f.own.organizationId,
+    const makeJob = (name: string) => db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), f.own.organizationId),
       customerName: name, pickupAddress: 'Synthetic pickup', deliveryAddress: 'Synthetic delivery',
       deliveryLocation: { lat: 5, lng: 6 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'), timeWindowEnd: new Date('2030-01-01T12:00:00Z') });
@@ -1459,6 +1461,36 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
   function optimizerSuccess() {
     optimizerPost.mockImplementationOnce(((_url: string, payload: any) => of({ data: verifiedOptimizerData(payload) })) as any);
   }
+
+  it('does not start with an outstanding job omitted from the legacy manifest, but preserves skipped history', async () => {
+    const f = await fixture();
+    await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id });
+    const stop = await db.getRepository(Stop).save({ organizationId: f.own.organizationId, routeId: f.route.id,
+      jobId: randomUUID(), jobStopId: randomUUID(), stopSequence: 1, status: 'PENDING' });
+    await expect(service().startRoute(f.route.id, f.own)).rejects.toThrow('ROUTE_STOP_JOB_SET_CHANGED');
+    await db.getRepository(Stop).update(stop.id, { status: 'SKIPPED' });
+    await expect(service().startRoute(f.route.id, f.own)).resolves.toMatchObject({ status: 'in_progress' });
+  });
+
+  it.each(['single', 'global', 'assign', 'start', 'publish-version'] as const)(
+    'refuses %s for a legacy unconfirmed job even with verified road evidence', async (action) => {
+      const f = await fixture();
+      await db.getRepository(Job).update(f.ownJob.id, { cargoConfirmation: null });
+      await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id });
+      const before = await db.getRepository(Route).findOneByOrFail({ id: f.route.id });
+      if (action === 'single' || action === 'global') optimizerSuccess();
+      const svc = service();
+      const ids = [f.ownJob.id];
+      const operation = action === 'single' ? svc.create({vehicleId: f.first.id, jobIds: ids}, f.own) :
+        action === 'global' ? svc.createGlobalRoutes({vehicleIds: [f.first.id], jobIds: ids}, f.own) :
+        action === 'assign' ? svc.assignDriver(f.route.id, f.ownDriver.id, f.own) :
+        action === 'start' ? svc.startRoute(f.route.id, f.own) :
+        svc.publishRouteVersion(f.route.id, (await versionFixture(f, {route: {jobIds: ids}})).approved.id, f.own);
+      await expect(operation).rejects.toMatchObject({response: {code: 'CARGO_CONFIRMATION_REQUIRED'}});
+      expect(await db.getRepository(Route).findOneByOrFail({id: f.route.id})).toEqual(before);
+      expect(await db.getRepository(Route).countBy({organizationId: f.own.organizationId})).toBe(1);
+      expect(await db.getRepository(Job).findOneByOrFail({id: f.ownJob.id})).toMatchObject({assignedRouteId: null, status: 'pending'});
+    });
 
   it.each(['reorder', 'move'] as const)(
     'rejects %s when a routing-critical job edit commits during optimizer latency', async (mode) => {

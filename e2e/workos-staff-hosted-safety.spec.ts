@@ -56,15 +56,18 @@ async function fixture(page: Page, failure?: 'missing-denial' | 'no-revocation' 
     reads.push({ method: options.method, token, maxRedirects: options.maxRedirects });
     if (options.method === 'POST') signedOut = true;
     const staff = token === staffToken;
-    return {
-      status: () => options.method === 'POST' ? 201
+    const status = options.method === 'POST' ? 201
         : staff ? signedOut && failure !== 'no-revocation' ? 401 : 200
-          : failure === 'missing-denial' && token === config.customerToken ? 200 : 403,
-      json: async () => ({ data: {
+          : failure === 'missing-denial' && token === config.customerToken ? 200 : 403;
+    return {
+      status: () => status,
+      json: async () => status === 401 || status === 403
+        ? { data: null, error: { code: status === 401 ? 'Unauthorized' : 'Forbidden' }, meta: { request_id: 'synthetic-request' } }
+        : ({ data: {
         items: failure === 'malformed-list' ? [{}] : [{ id: 'synthetic-organization' }],
         total: 1, nextCursor: null,
       } }),
-      headers: () => ({ 'cache-control': 'no-store' }),
+      headers: () => ({ 'cache-control': 'no-store', 'content-type': 'application/json' }),
     };
   } } as unknown as APIRequestContext;
   return { request, reads };

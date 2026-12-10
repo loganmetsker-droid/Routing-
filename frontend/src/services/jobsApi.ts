@@ -101,6 +101,7 @@ export const sanitizeJob = (job: unknown): JobRecord => {
     createdAt: typeof value.createdAt === 'string' ? value.createdAt : undefined,
     updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : undefined,
     revision: typeof value.revision === 'number' ? value.revision : undefined,
+    cargoVerified: value.cargoVerified === true,
   };
 };
 

@@ -11,6 +11,7 @@ import {
   type OrganizationSettingsRecord,
 } from './api.types';
 import { queryKeys } from './queryKeys';
+import { readOnboardingCollection } from './onboardingCollections';
 
 const normalizeBranding = (value: unknown): OrganizationBrandingRecord => {
   const record = isRecord(value) ? value : {};
@@ -214,8 +215,8 @@ const normalizeInvitation = (value: unknown): OrganizationInvitationRecord => {
     roles: Array.isArray(record.roles)
       ? record.roles.filter((item): item is string => typeof item === 'string')
       : [],
-    status: typeof record.status === 'string' ? record.status : 'PENDING',
-    provider: typeof record.provider === 'string' ? record.provider : 'local',
+    status: typeof record.status === 'string' ? record.status : 'UNKNOWN',
+    provider: typeof record.provider === 'string' ? record.provider : 'unknown',
     providerInvitationId:
       typeof record.providerInvitationId === 'string'
         ? record.providerInvitationId
@@ -365,8 +366,7 @@ export const getOrganizationMembers = async (): Promise<
     return previewMembers();
   }
   const response = await apiFetch('/api/organizations/current/members');
-  const data = unwrapApiData<{ members?: unknown[] }>(await response.json());
-  return Array.isArray(data.members) ? data.members.map(normalizeMember) : [];
+  return readOnboardingCollection<unknown>(await response.json(), 'members').map(normalizeMember);
 };
 
 export const getOrganizationInvitations = async (): Promise<
@@ -376,12 +376,7 @@ export const getOrganizationInvitations = async (): Promise<
     return previewInvitations();
   }
   const response = await apiFetch('/api/organizations/current/invitations');
-  const data = unwrapApiData<{ invitations?: unknown[] }>(
-    await response.json(),
-  );
-  return Array.isArray(data.invitations)
-    ? data.invitations.map(normalizeInvitation)
-    : [];
+  return readOnboardingCollection<unknown>(await response.json(), 'invitations').map(normalizeInvitation);
 };
 
 export const createOrganization = async (payload: {
@@ -515,6 +510,24 @@ export const createOrganizationInvitation = async (payload: {
   const data = unwrapApiData<{ invitation?: unknown }>(await response.json());
   return data.invitation ? normalizeInvitation(data.invitation) : null;
 };
+
+// Provider acknowledgement is not inbox delivery, identity acceptance or membership.
+// Never render provider exception text, a provider identifier or an acceptance URL.
+export function invitationDeliveryFeedback(record?: Pick<OrganizationInvitationRecord,
+  'provider' | 'providerInvitationId' | 'providerState' | 'lastError' | 'status'> | null) {
+  if (record?.status === 'REVOKED') return { severity: 'info' as const, message: 'Record revoked in Trovan. Provider revocation is not confirmed here.' };
+  if (record?.status === 'EXPIRED') return { severity: 'info' as const, message: 'Invitation record expired. Verify membership separately.' };
+  if (record?.status === 'ACCEPTED') return { severity: 'info' as const, message: 'Acceptance recorded. Check Team members and verify sign-in.' };
+  if (record?.status === 'PENDING' && !record.lastError) {
+    if (record.provider === 'local' && !record.providerInvitationId) {
+      return { severity: 'info' as const, message: 'Local record only. No email was sent. This does not grant workspace access.' };
+    }
+    if (record.provider === 'workos' && record.providerInvitationId?.trim() && record.providerState === 'PENDING') {
+      return { severity: 'info' as const, message: 'WorkOS accepted the invitation request. Inbox delivery and workspace access are not confirmed.' };
+    }
+  }
+  return { severity: 'warning' as const, message: 'Invitation outcome unconfirmed. Check the records with Trovan support before submitting again.' };
+}
 
 export const revokeOrganizationInvitation = async (invitationId: string) => {
   if (isPreview()) {

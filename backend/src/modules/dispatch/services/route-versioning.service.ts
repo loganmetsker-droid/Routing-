@@ -1,12 +1,14 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Repository } from 'typeorm';
+import { EntityManager, In, Repository } from 'typeorm';
 import { Route } from '../entities/route.entity';
 import { RouteVersion } from '../entities/route-version.entity';
 import { DispatchEventsService } from './dispatch-events.service';
 import { DispatchPresentationService } from './dispatch-presentation.service';
 import type { DispatchActorContext } from '../dispatch.types';
 import { assertRouteOperationallyVerified, hasVerifiedRoadNetworkRouteEvidence } from '../route-quality';
+import { cargoBlocker } from '../operational-cargo';
+import { Job } from '../../jobs/entities/job.entity';
 
 @Injectable()
 export class RouteVersioningService {
@@ -56,6 +58,7 @@ export class RouteVersioningService {
     route: Route,
     actor?: DispatchActorContext,
     manager?: EntityManager,
+    backfill = false,
   ) {
     assertRouteOperationallyVerified(route.routeData);
     const routeRepository = manager?.getRepository(Route) || this.routeRepository;
@@ -73,15 +76,25 @@ export class RouteVersioningService {
       return existingVersion;
     }
 
+    // Historical routes may have road evidence but no verified load. Preserve
+    // their editable history without minting a published version on a read.
+    const ids = [...new Set(route.jobIds || [])];
+    const jobs = manager && route.organizationId && ids.length ? await manager.getRepository(Job).find({
+      where: { organizationId: route.organizationId, id: In(ids) },
+      order: { id: 'ASC' }, lock: { mode: 'pessimistic_read' },
+    }) : [];
+    const publishable = !!ids.length && jobs.length === ids.length &&
+      jobs.every((job) => !cargoBlocker(job, route.routeData?.cargoInputs));
+    if (!publishable && !backfill) throw new BadRequestException('CARGO_CONFIRMATION_REQUIRED');
     const version = routeVersionRepository.create({
       routeId: route.id,
       organizationId: route.organizationId || null,
       versionNumber: 1,
-      status: 'PUBLISHED',
+      status: publishable ? 'PUBLISHED' : 'DRAFT',
       snapshot: this.routePresentation.buildRouteVersionSnapshot(route),
       createdByUserId: this.getActorUserId(actor),
-      publishedByUserId: this.getActorUserId(actor),
-      publishedAt: new Date(),
+      publishedByUserId: publishable ? this.getActorUserId(actor) : null,
+      publishedAt: publishable ? new Date() : null,
     });
     const saved = await routeVersionRepository.save(version);
     route.routeData = {
@@ -111,17 +124,17 @@ export class RouteVersioningService {
       if (!route.routeData?.route_version && hasVerifiedRoadNetworkRouteEvidence(route.routeData)) {
         route.routeData = {
           ...(route.routeData || {}),
-          route_version: this.buildRouteVersionMetadata(existingVersion, {
+          route_version: this.buildRouteVersionMetadata(existingVersion, existingVersion.status === 'PUBLISHED' ? {
             lastPublishedVersionId: existingVersion.id,
             lastPublishedVersionNumber: existingVersion.versionNumber,
-          }),
+          } : {}),
         };
         await routeRepository.save(route);
       }
       return existingVersion;
     }
 
-    const backfilled = await this.seedPublishedRouteVersion(route, actor, manager);
+    const backfilled = await this.seedPublishedRouteVersion(route, actor, manager, true);
     await this.dispatchEvents.log({
       routeId: route.id,
       organizationId: route.organizationId || null,
@@ -130,7 +143,7 @@ export class RouteVersioningService {
       eventType: 'ROUTE_VERSION_BACKFILLED',
       source: 'system',
       code: 'ROUTE_VERSION_BACKFILLED',
-      message: 'Published route version backfilled for existing route.',
+      message: `${backfilled.status} route version backfilled for existing route.`,
       actor: this.getActorLabel(actor) || 'system',
       actorUserId: this.getActorUserId(actor),
       payload: {

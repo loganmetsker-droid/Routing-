@@ -263,7 +263,7 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
     ],
     task: {
       label: 'Import the pilot route day',
-      href: '/jobs',
+      href: '/jobs?import=true',
       completionHint: 'Import the docket CSV, resolve location blockers, optimize, publish, dispatch, and capture proof.',
     },
     article: [

@@ -152,20 +152,20 @@ export const implementationGuideSections: readonly ImplementationGuideSection[] 
       {
         title: 'Open team settings',
         click: 'Settings → Team',
-        instruction: 'Review the people included in the pilot. Confirm the invited work email and organization membership before changing a role.',
+        instruction: 'Check the work email and role in Team members. An invitation record is not a membership; contact Trovan support to correct an existing assignment.',
         expected: 'The Champion, Dispatcher, and pilot Driver each appear once with the correct work identity.',
       },
       {
         title: 'Apply role boundaries',
-        click: 'Role selector beside each user',
+        click: 'Invite teammate → Email → Role',
         instruction: 'Use Owner/Admin for workspace administration, Dispatcher for planning and dispatch, Driver for assigned mobile work, and Viewer for read-only visibility.',
-        expected: 'Every person can reach the pages required for their track and cannot reach restricted actions.',
+        expected: 'The request lists the correct work email and least-privileged role. This alone does not give the person access.',
         caution: 'Use the least-privileged role. Do not give Admin access simply to work around an invitation or permissions problem.',
       },
       {
         title: 'Test access',
-        click: 'Invite teammate → Email → Role → Send invitation',
-        instruction: 'Check Pending invitations. Have each participant open the workspace sign-in page and use the invited work address with Continue with WorkOS. If sign-in is unavailable, use Request access/support instead of creating a second identity.',
+        click: 'Settings → Team → Invitation records',
+        instruction: 'Check Invitation records. Record invitation saves locally without email; Send invitation requests delivery through WorkOS. If the outcome is unconfirmed, check with Trovan support before submitting again. An approved participant must sign in with their own work identity and verify the correct workspace.',
         expected: 'Each participant can sign in and sees the correct workspace for their role.',
       },
     ],
@@ -432,15 +432,15 @@ export const implementationGuideSections: readonly ImplementationGuideSection[] 
     goal: 'Prove that the saved route day matches the source file and contains no hidden data-quality blocker.',
     route: '/jobs',
     screenshot: {
-      src: '/training/guides/jobs-import.png',
-      alt: 'Jobs page with import and validation controls identified by numbered callouts.',
+      src: '/training/guides/jobs-review.png',
+      alt: 'Jobs list with the Search jobs field marked for checking each imported stop.',
       caption: 'After import, compare the saved jobs with the source file before opening Routing.',
     },
     steps: [
       {
         title: 'Reconcile counts',
-        click: 'Jobs → service-date filter',
-        instruction: 'Filter to the practice date and compare saved, rejected, duplicate, and excluded counts with the import summary and source file.',
+        click: 'Jobs → List → Search jobs',
+        instruction: 'Keep All dates selected in Filters. Search by customer name or address from the source file, open the matching job, and check its appointment window. Account for each intended stop once; an import count alone does not identify which rows saved.',
         expected: 'Every source row has one explained outcome and no job appears twice.',
       },
       {
@@ -866,7 +866,7 @@ export const implementationTroubleshooting: readonly ImplementationTroubleshooti
   {
     symptom: 'Invitation or sign-in does not work',
     likelyCause: 'Wrong email, expired invitation, revoked membership, blocked pop-up, or stale browser session.',
-    resolution: ['Confirm the invited work email exactly.', 'Resend the invitation from Settings → Team.', 'Sign out, close other organization sessions, and retry in a current browser.', 'Record the visible request ID if the failure remains.'],
+    resolution: ['Confirm the invited work email and check Settings → Team → Invitation records.', 'A local record sent no email. If the outcome is unconfirmed, ask Trovan support to reconcile the request before submitting again.', 'Verify approved membership separately, then sign in with the correct work identity in a fresh browser session.', 'Record the visible request ID if the failure remains.'],
     escalateWhen: 'The correct active membership still fails in a clean browser session.',
   },
   {

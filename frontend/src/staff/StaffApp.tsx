@@ -53,7 +53,7 @@ export default function StaffApp() {
   return <Box component="main" sx={{ minHeight: '100vh', bgcolor: '#FBFAF7', display: 'grid', placeItems: 'center', px: 2 }}>
     <Box sx={{ width: '100%', maxWidth: 480, bgcolor: '#fff', border: '1px solid #E7E0D8', borderRadius: 2, overflow: 'hidden' }}>
       <Box sx={{ bgcolor: '#0B1324', px: { xs: 2.5, sm: 4 }, py: 2.5, display: 'flex', justifyContent: 'center' }}>
-        <Box component="img" src={trovanBrandAssets.primaryLockupCrop} alt="Trovan — Intelligent Routes. Delivered." sx={{ display: 'block', width: '100%', maxWidth: 360, height: 'auto' }} />
+        <Box component="img" src={trovanBrandAssets.halfScript} alt="Trovan" sx={{ display: 'block', width: 160, height: 41 }} />
       </Box>
       <Stack spacing={2.5} sx={{ p: { xs: 3, sm: 4 } }}>
         <Typography variant="h4" sx={{ fontFamily: 'Georgia, serif' }}>Company operations</Typography>

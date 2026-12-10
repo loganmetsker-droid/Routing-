@@ -1,6 +1,6 @@
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
 import { readHostedWorkosConfig } from '../scripts/hosted-workos-config.mjs';
-import { cleanupPersistenceKey, closeCredentialContext, completeWorkosLogin, newHostedWorkosContext, pinnedStagingRequest, requireHttpsOrigin } from './helpers/hosted-workos';
+import { cleanupPersistenceKey, closeCredentialContext, completeWorkosLogin, confirmDisposableLogout, newHostedWorkosContext, pinnedStagingRequest, requireHttpsOrigin } from './helpers/hosted-workos';
 
 // All browser requests are fulfilled in-memory. No WorkOS or staging host is used.
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
@@ -140,6 +140,28 @@ test('pins authenticated API calls, disables redirects and bounds request time',
   expect(calls[0][1]).toMatchObject({ method: 'GET', maxRedirects: 0, timeout: 15_000 });
   expect(() => api.post('https://unapproved.test/api/auth/me')).toThrow('approved backend');
   expect(calls).toHaveLength(1);
+});
+
+test('only real application revocation confirms cleanup of the one synthetic login', async () => {
+  const origin = 'https://api.staging.test';
+  const active = { data: { user: { sessionId: 'test-session' } } };
+  const denied = { data: null, error: { code: 'Unauthorized' }, meta: { request_id: 'test' } };
+  for (const [finalStatus, type, body, success] of [
+    [401, 'application/json', denied, true], [401, 'text/html', '<form>Sign in</form>', false],
+    [200, 'application/json', active, false], [302, 'text/html', '', false],
+  ] as const) {
+    let loggedOut = false;
+    const paths: string[] = [];
+    const request = {
+      get: async (target: string) => { paths.push(target); return {
+        status: () => loggedOut ? finalStatus : 200, json: async () => loggedOut ? body : active,
+        headers: () => ({ 'content-type': loggedOut ? type : 'application/json' }),
+      }; },
+      post: async (target: string) => { paths.push(target); loggedOut = true; return { status: () => 201 }; },
+    } as unknown as ReturnType<typeof pinnedStagingRequest>;
+    expect(await confirmDisposableLogout(request, origin, 'generated-by-this-case-only')).toBe(success);
+    expect(paths).toEqual([origin + '/api/auth/me', origin + '/api/auth/logout', origin + '/api/auth/me']);
+  }
 });
 
 test('cleanup retries only known sessions and reports unconfirmed cleanup', async () => {

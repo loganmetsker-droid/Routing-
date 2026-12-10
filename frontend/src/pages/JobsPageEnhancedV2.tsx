@@ -36,11 +36,13 @@ import {
   MoreHoriz,
 } from '@mui/icons-material';
 import { alpha, useTheme } from '@mui/material/styles';
-import { CircleMarker, MapContainer, Polyline, TileLayer } from 'react-leaflet';
+import { CircleMarker, MapContainer, Polyline } from 'react-leaflet';
+import { FleetBasemap } from '../components/maps/FleetBasemap';
 import 'leaflet/dist/leaflet.css';
 import './jobs-workspace.css';
 import { jobLane, jobAttentionLabel, type JobLane } from './jobsBoard';
 import { readImportCoordinate } from './jobsImportCoordinates';
+import JobCargoPanel from './jobs/JobCargoPanel';
 import { StatusPill, type StatusPillTone } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import LoadingState from '../components/ui/LoadingState';
@@ -600,14 +602,11 @@ function JobMiniMap({ job }: { job: JobRecord }) {
         zoomControl={false}
         style={{ height: '100%', width: '100%' }}
       >
-        <TileLayer url={layer.url} attribution={layer.attribution} />
-        {layer.labelUrl ? (
-          <TileLayer url={layer.labelUrl} attribution={layer.attribution} opacity={layer.labelOpacity ?? 0.65} />
-        ) : null}
+        <FleetBasemap />
         {line.length === 2 ? (
           <Polyline
             positions={line.map((point) => [point.lat, point.lng] as [number, number])}
-            pathOptions={{ color: '#B87333', weight: 4, opacity: 0.82 }}
+            pathOptions={{ color: '#08665e', weight: 3, dashArray: '5 7', opacity: 0.82 }}
           />
         ) : null}
         {pickup ? (
@@ -645,10 +644,36 @@ const parseImportFile = async (file: File): Promise<ImportCandidate[]> => {
   }
 
   const headers = parseCsvLine(lines[0]);
+  // Previously distributed CSVs had cargo headings without units or scope.
+  // Never let a populated, unconsumed value silently become a planning default.
+  const oldCargo = new Set(['weight', 'volume', 'palletlength', 'palletwidth', 'palletheight']);
   return lines
     .slice(1)
     .map((line, index) => {
       const values = parseCsvLine(line);
+      const ambiguous: string[] = [];
+      let hazmatFlag = false;
+      headers.forEach((header, column) => {
+        const value = values[column]?.trim();
+        if (!value) return;
+        const name = header.toLowerCase();
+        if (oldCargo.has(name)) ambiguous.push(header);
+        if (name === 'hazmat' || name === 'hazmatclass') {
+          // An explicitly labeled class 1 is not a boolean. Under the old
+          // "hazmat" heading the operator must disambiguate a standalone 1.
+          if (/^(?:true|false|yes|no|y|n|0)$/i.test(value) || (name === 'hazmat' && value === '1')) {
+            ambiguous.push(header);
+            hazmatFlag = true;
+          }
+        }
+      });
+      if (ambiguous.length) {
+        const cargoHint = ambiguous.some(key => oldCargo.has(key.toLowerCase()))
+          ? ' Confirm the units and load scope. Use palletLengthIn, palletWidthIn, palletHeightIn and palletWeightLb only for verified per-pallet measurements; do not guess from total weight or volume.'
+          : '';
+        const hazmatHint = hazmatFlag ? ' Use hazmatClass with the verified class, or leave it blank only if no class applies.' : '';
+        throw new Error(`Import blocked: Job ${index + 1} has ambiguous cargo columns: ${[...new Set(ambiguous)].join(', ')}.${cargoHint}${hazmatHint} Correct the CSV before importing; no jobs were created.`);
+      }
       const record = headers.reduce<Record<string, string>>((accumulator, header, index) => {
         accumulator[header] = values[index] || '';
         return accumulator;
@@ -843,7 +868,8 @@ export default function JobsPageEnhancedV2() {
   const selectableJobIds = visibleJobs.map((job) => job.id).filter(Boolean) as string[];
   const allVisibleJobsSelected = selectableJobIds.length > 0 && selectedJobIds.length === selectableJobIds.length;
   const activeView = savedViews.find((view) => view.id === activeViewId) || null;
-  const focusedJob = jobs.find((job) => job.id === inspectedJobId) || selectedJobs[0] || visibleJobs[0] || null;
+  const focusedJob = inspectedJobId ? jobs.find((job) => job.id === inspectedJobId) ?? null :
+    selectedJobs[0] || visibleJobs[0] || null;
   const filterCount = [statusFilter, priorityFilter, assignmentFilter, activeFilter, serviceTypeFilter, timeWindowFilter].filter((value) => value !== 'all').length;
   const routeGroups = plannerQuery.data?.groups ?? [];
   const routeStops = plannerQuery.data?.stops ?? [];
@@ -1641,6 +1667,11 @@ export default function JobsPageEnhancedV2() {
                   </SurfacePanel>
                 </Box>
 
+                {inspectedJobId && <JobCargoPanel key={focusedJob.id} job={focusedJob} readJob={async (id) => {
+                  const fresh = await refreshJobs();
+                  return fresh.isSuccess ? fresh.data.find(item => item.id === id) : undefined;
+                }} />}
+
                 <SurfacePanel variant="muted" padding={1}>
                   <Typography variant="subtitle2">Fleet fit estimate</Typography>
                   <Typography variant="caption" color="text.secondary">
@@ -2011,7 +2042,7 @@ export default function JobsPageEnhancedV2() {
           <Stack spacing={0.75} alignItems="flex-start">
             <Typography variant="body1">Use one row per job. Include customerName and deliveryAddress, then review the preview before you import.</Typography>
             <Button component="a" href="/downloads/trovan-job-import-template.csv" download size="small">Download CSV template</Button>
-            <Typography variant="body2" color="text.secondary">Replace the example row with your own stops. Up to {MAX_JOBS_PER_IMPORT} jobs per file, 512 KB maximum.</Typography>
+            <Typography variant="body2" color="text.secondary">Replace the example rows with your own stops. Up to {MAX_JOBS_PER_IMPORT} jobs per file, 512 KB maximum.</Typography>
           </Stack>
           <Box component="details">
             <Typography component="summary" sx={{ cursor: 'pointer' }}>Optional columns and JSON format</Typography>

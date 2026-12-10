@@ -19,12 +19,17 @@ import {
   CalendarTodayOutlined,
   PauseCircleOutlineOutlined,
   RefreshOutlined,
-  ReportGmailerrorredOutlined,
   SendOutlined,
   SwapHorizOutlined,
 } from '@mui/icons-material';
 import { alpha, useTheme } from '@mui/material/styles';
 import MultiRouteMap from '../components/maps/MultiRouteMap';
+import FleetMapLink from './fleet-map/FleetMapLink';
+import { useQuery } from '@tanstack/react-query';
+import { queryKeys } from '../services/queryKeys';
+import { getTrackingLocations } from '../services/trackingApi';
+import { fleetMapSnapshot } from './fleet-map/fleetMapSnapshot';
+import { usePublishDeskSelection } from './fleet-map/monitorSession';
 import { runDispatchBatch } from './dispatchBatch';
 import { ApiError } from '../services/apiClient';
 import { StatusPill as BaseStatusPill, type StatusPillTone } from '../components/StatusPill';
@@ -153,9 +158,6 @@ function routeLabel(route: RouteRunRecord) {
   return /^RT-/i.test(compact) ? compact : `Route ${compact}`;
 }
 
-function routeZone(index: number) {
-  return ['North Zone', 'East Zone', 'South Zone', 'West Zone', 'Downtown'][index % 5];
-}
 
 function formatMiles(value?: number | null) {
   if (!value || !Number.isFinite(value)) return '0 mi';
@@ -214,9 +216,8 @@ export default function DispatchBoardOpsPage() {
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const [exceptionDialogOpen, setExceptionDialogOpen] = useState(false);
   const [exceptionForm, setExceptionForm] = useState<ExceptionFormState>(emptyExceptionForm);
-  const [depotFilter, setDepotFilter] = useState('all');
-  const [dispatcherFilter, setDispatcherFilter] = useState('all');
-  const [regionFilter, setRegionFilter] = useState('all');
+  const [driverFilter, setDriverFilter] = useState('all');
+  const [mapFocus, setMapFocus] = useState<string | null>(null);
   const [jobStatusFilter, setJobStatusFilter] = useState('all');
   const [executionFilter, setExecutionFilter] = useState<ExecutionFilter>('all');
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true);
@@ -227,6 +228,10 @@ export default function DispatchBoardOpsPage() {
   const [notice, setNotice] = useState<NoticeState | null>(null);
 
   const boardQuery = useDispatchBoardQuery(autoRefreshEnabled ? 30_000 : false);
+  const locationQuery = useQuery({
+    queryKey: queryKeys.trackingOverview, queryFn: getTrackingLocations, retry: false,
+    refetchInterval: autoRefreshEnabled ? 30_000 : false,
+  });
   const routesQuery = useRoutesQuery();
   const jobsQuery = useJobsQuery();
   const driversQuery = useDriversQuery();
@@ -328,17 +333,13 @@ export default function DispatchBoardOpsPage() {
     null;
   const selectedRouteMessagesQuery = useRouteRunMessagesQuery(selectedLane?.route.id || '');
   const selectedRouteMessages = selectedRouteMessagesQuery.data?.messages || [];
+  usePublishDeskSelection(boardQuery.isSuccess && routesQuery.isSuccess ? selectedRouteId : null);
 
-  const mapRoutes = useMemo(
-    () =>
-      buildDispatchMapRoutes({
-        routes,
-        jobs,
-        drivers,
-        vehicles,
-      }),
-    [drivers, jobs, routes, vehicles],
-  );
+  const mapSnapshot = useMemo(() => fleetMapSnapshot(
+    buildDispatchMapRoutes({ routes, jobs, drivers, vehicles }),
+    locationQuery.isError ? [] : (locationQuery.data?.vehicles ?? []),
+  ), [drivers, jobs, routes, vehicles, locationQuery.isError, locationQuery.data]);
+  const mapRoutes = mapSnapshot.allRoutes;
 
   const routedJobIds = useMemo(
     () => new Set(routeRunStops.map((stop) => stop.jobId)),
@@ -355,13 +356,9 @@ export default function DispatchBoardOpsPage() {
     });
   }, [jobStatusFilter, jobs, routedJobIds]);
 
-  const routesMatchingDispatchFilters = useMemo(() => {
-    return orderedRouteLanes.filter((lane, index) => {
-      if (regionFilter !== 'all' && routeZone(index) !== regionFilter) return false;
-      if (dispatcherFilter !== 'all' && lane.route.driverId !== dispatcherFilter) return false;
-      return depotFilter === 'all';
-    });
-  }, [depotFilter, dispatcherFilter, orderedRouteLanes, regionFilter]);
+  const routesMatchingDispatchFilters = useMemo(() =>
+    orderedRouteLanes.filter(lane => driverFilter === 'all' || lane.route.driverId === driverFilter),
+  [driverFilter, orderedRouteLanes]);
 
   const visibleRoutes = useMemo(
     () =>
@@ -389,23 +386,6 @@ export default function DispatchBoardOpsPage() {
     [routesMatchingDispatchFilters],
   );
 
-  const boardSummary = useMemo(
-    () => ({
-      ready: routeRuns.filter((route) =>
-        ['assigned', 'planned', 'ready_for_dispatch'].includes(
-          String(route.workflowStatus || route.status || '').toLowerCase(),
-        ),
-      ).length,
-      inProgress: routeRuns.filter((route) =>
-        ['in_progress'].includes(String(route.status || '').toLowerCase()),
-      ).length,
-      completed: routeRuns.filter((route) =>
-        ['completed'].includes(String(route.status || '').toLowerCase()),
-      ).length,
-      exceptions: exceptions.filter((item) => item.status === 'OPEN').length,
-    }),
-    [exceptions, routeRuns],
-  );
 
   const getAssignmentPayload = (routeId: string) => {
     const lane = orderedRouteLanes.find((item) => item.route.id === routeId);
@@ -581,9 +561,8 @@ export default function DispatchBoardOpsPage() {
   };
 
   const handleResetFilters = () => {
-    setDepotFilter('all');
-    setDispatcherFilter('all');
-    setRegionFilter('all');
+    setDriverFilter('all');
+    setMapFocus(null);
     setJobStatusFilter('all');
     setExecutionFilter('all');
     setNotice({ severity: 'info', message: 'Dispatch filters reset.' });
@@ -643,18 +622,10 @@ export default function DispatchBoardOpsPage() {
   } as const;
 
   const openExceptions = exceptions.filter((item) => item.status === 'OPEN');
-  const missedWindowExceptions = openExceptions.filter((item) =>
-    `${item.code} ${item.message}`.toLowerCase().includes('window'),
-  );
-  const highSignalExceptions = missedWindowExceptions.length
-    ? missedWindowExceptions
-    : openExceptions;
   const activeDrivers = drivers.filter((driver) =>
     ['active', 'available', 'en_route', 'on_route'].includes(String(driver.status || '').toLowerCase()),
   ).length;
-  const jobsInProgress = jobs.filter((job) =>
-    ['in_progress', 'assigned', 'ready'].includes(String(job.status || '').toLowerCase()),
-  ).length;
+  const jobsInProgress = jobs.filter((job) => String(job.status || '').toLowerCase() === 'in_progress').length;
   const currentDateLabel = new Date().toLocaleDateString([], {
     month: 'short',
     day: 'numeric',
@@ -687,7 +658,7 @@ export default function DispatchBoardOpsPage() {
           <FooterMetric label="Auto-refresh" value={autoRefreshEnabled ? 'On' : 'Paused'} color={autoRefreshEnabled ? trovanColors.semantic.success : trovanColors.black[500]} />
           <FooterMetric label="Active drivers" value={`${activeDrivers} / ${drivers.length || 0}`} />
           <FooterMetric label="Jobs in progress" value={String(jobsInProgress)} />
-          <FooterMetric label="Exceptions" value={String(boardSummary.exceptions)} color={boardSummary.exceptions ? trovanColors.semantic.danger : trovanColors.semantic.success} />
+          <FooterMetric label="Exceptions" value={String(openExceptions.length)} color={openExceptions.length ? trovanColors.semantic.danger : trovanColors.semantic.success} />
           <FooterMetric label="Last updated" value={boardQuery.dataUpdatedAt ? formatClock(new Date(boardQuery.dataUpdatedAt).toISOString()) : 'Not updated'} />
         </Box>
       </SurfacePanel>
@@ -752,16 +723,6 @@ export default function DispatchBoardOpsPage() {
           >
             Hold
           </Button>
-          <Button
-            component={RouterLink}
-            to="/exceptions"
-            variant="outlined"
-            color="error"
-            startIcon={<ReportGmailerrorredOutlined />}
-            sx={actionButtonSx}
-          >
-            Accept Risk
-          </Button>
         </Stack>
         <Stack direction="row" spacing={0.9} alignItems="center" justifyContent={{ xs: 'flex-start', xl: 'flex-end' }}>
           <Box
@@ -769,7 +730,7 @@ export default function DispatchBoardOpsPage() {
             aria-label={`Current dispatch date: ${currentDateLabel}`}
             sx={{
               ...actionButtonSx,
-              display: 'inline-flex',
+              display: { xs: 'inline-flex', md: 'none' },
               alignItems: 'center',
               gap: 0.8,
               border: '1px solid',
@@ -810,31 +771,83 @@ export default function DispatchBoardOpsPage() {
           minWidth: 0,
         }}
       >
-        <SurfacePanel variant="panel" padding={1.1}>
+        <Box sx={{ display: 'grid', gap: 1.2, gridTemplateColumns: { xs: 'minmax(0,1fr)', md: 'minmax(0,2fr) minmax(240px,1fr)' } }}>
+        <SurfacePanel variant="canvas" padding={0} sx={{ overflow: 'hidden', minWidth: 0 }}>
+          <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" useFlexGap gap={1} sx={{ p: 1.25 }}>
+            <Typography component="h2" variant="h6">Fleet map</Typography>
+            <Stack direction="row" alignItems="center" gap={1}>
+              {mapFocus && <Button size="small" onClick={() => setMapFocus(null)}>Show whole fleet</Button>}
+              <FleetMapLink />
+            </Stack>
+          </Stack>
+          {mapRoutes.length || mapSnapshot.standalone.length ? (
+            <MultiRouteMap
+              standaloneVehicles={mapSnapshot.standalone}
+              showStopSelector
+              routes={mapRoutes}
+              height="clamp(290px, 41vh, 540px)"
+              showLegend={false}
+              selectedRouteId={mapFocus || selectedRouteId}
+              displayMode={mapFocus ? 'selected' : 'all'}
+              onRouteSelect={(routeId) => {
+                if (routeId) setSelectedRouteId(routeId);
+              }}
+            />
+          ) : (
+            <Box sx={{ p: 2 }}>
+              <Typography variant="body2" color="text.secondary">
+                No mapped routes or reporting vehicles are available.
+              </Typography>
+            </Box>
+          )}
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            sx={{ display: 'block', px: 1.1, py: 0.55, borderTop: '1px solid', borderColor: 'divider' }}
+          >
+            {locationQuery.isError ? 'Vehicle locations unavailable. Planned stops are still shown.' : 'Vehicle markers use reported coordinates. Stop pins remain visible when GPS is unavailable.'}
+            {locationQuery.isError && <Button size="small" disabled={locationQuery.isFetching} onClick={() => void locationQuery.refetch()}>Retry vehicle locations</Button>}
+          </Typography>
+        </SurfacePanel>
+        <Stack gap={1.2} sx={{ minWidth: 0 }}>
+        <SurfacePanel variant="panel" padding={1.5}>
+          <Stack component="section" aria-label="Exceptions inbox" spacing={1}>
+            <Stack direction="row" justifyContent="space-between" alignItems="center">
+              <Typography component="h2" variant="h6">Exceptions inbox</Typography>
+              <StatusPill label={String(openExceptions.length)} tone={openExceptions.length ? 'danger' : 'success'} />
+            </Stack>
+            {openExceptions.slice(0, 4).map(item => {
+              const routeId = item.routeId;
+              const mapped = routeId && mapRoutes.some(route => route.id === routeId &&
+                (route.vehicle?.currentLocation || route.stops?.length || route.polyline?.coordinates?.length));
+              return <Box key={item.id} sx={{ pt: 1, borderTop: 1, borderColor: 'divider' }}>
+                <Stack direction="row" gap={1} justifyContent="space-between">
+                  <Typography variant="subtitle2">{item.code}</Typography>
+                  {item.createdAt && <Typography variant="caption" color="text.secondary">{formatClock(item.createdAt)}</Typography>}
+                </Stack>
+                <Typography variant="body2">{item.message}</Typography>
+                {mapped && <Button size="small" onClick={() => { setSelectedRouteId(routeId); setMapFocus(routeId); }}>Locate route on map</Button>}
+              </Box>;
+            })}
+            {!openExceptions.length && <Typography color="text.secondary" variant="body2">No open exceptions.</Typography>}
+            <Button component={RouterLink} to="/exceptions" size="small" sx={{ alignSelf: 'flex-start' }}>View all exceptions</Button>
+          </Stack>
+        </SurfacePanel>
+        <SurfacePanel variant="panel" padding={1.5}>
+          <Typography component="h2" variant="h6" sx={{ mb: 1 }}>Work filters</Typography>
           <Box
             sx={{
               display: 'grid',
-              gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))', lg: '1fr 1fr 1fr 1.4fr auto' },
+              gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr', md: '1fr' },
               gap: 1,
               alignItems: 'end',
             }}
           >
-            <TextField SelectProps={{ MenuProps: { className: "dispatch-menu" } }} select size="small" label="Depot" value={depotFilter} onChange={(event) => setDepotFilter(event.target.value)}>
-              <MenuItem value="all">All Depots</MenuItem>
-            </TextField>
-            <TextField SelectProps={{ MenuProps: { className: "dispatch-menu" } }} select size="small" label="Dispatcher" value={dispatcherFilter} onChange={(event) => setDispatcherFilter(event.target.value)}>
-              <MenuItem value="all">All Dispatchers</MenuItem>
+            <TextField SelectProps={{ MenuProps: { className: "dispatch-menu" } }} select size="small" label="Route driver" value={driverFilter} onChange={(event) => setDriverFilter(event.target.value)}>
+              <MenuItem value="all">All drivers</MenuItem>
               {drivers.map((driver) => (
                 <MenuItem key={driver.id} value={driver.id}>
                   {driverNameById[driver.id]}
-                </MenuItem>
-              ))}
-            </TextField>
-            <TextField SelectProps={{ MenuProps: { className: "dispatch-menu" } }} select size="small" label="Region" value={regionFilter} onChange={(event) => setRegionFilter(event.target.value)}>
-              <MenuItem value="all">All Regions</MenuItem>
-              {['North Zone', 'East Zone', 'South Zone', 'West Zone', 'Downtown'].map((region) => (
-                <MenuItem key={region} value={region}>
-                  {region}
                 </MenuItem>
               ))}
             </TextField>
@@ -854,34 +867,8 @@ export default function DispatchBoardOpsPage() {
             </Button>
           </Box>
         </SurfacePanel>
-        <SurfacePanel variant="canvas" padding={0} sx={{ overflow: 'hidden', minHeight: 184 }}>
-          {mapRoutes.length ? (
-            <MultiRouteMap
-              showStopSelector
-              routes={mapRoutes}
-              defaultMapStyle="clean"
-              height="280px"
-              showLegend={false}
-              selectedRouteId={selectedRouteId}
-              onRouteSelect={(routeId) => {
-                if (routeId) setSelectedRouteId(routeId);
-              }}
-            />
-          ) : (
-            <Box sx={{ p: 2 }}>
-              <Typography variant="body2" color="text.secondary">
-                Publish routes to populate the live map preview.
-              </Typography>
-            </Box>
-          )}
-          <Typography
-            variant="caption"
-            color="text.secondary"
-            sx={{ display: 'block', px: 1.1, py: 0.55, borderTop: '1px solid', borderColor: 'divider' }}
-          >
-            Vehicle markers use reported coordinates. Stop pins remain visible when GPS is unavailable.
-          </Typography>
-        </SurfacePanel>
+        </Stack>
+        </Box>
       </Box>
 
       <SurfacePanel
@@ -960,8 +947,8 @@ export default function DispatchBoardOpsPage() {
         <SurfacePanel variant="panel" padding={0} className="dispatch-routes-panel" sx={{ overflow: 'hidden', minWidth: 0, order: 1, gridRow: { xl: 'span 2' } }}>
           <PanelHeader title="Routes by Execution Priority" count={visibleRoutes.length} action="Confirmed variance first" />
           <Stack spacing={1.25} sx={{ p: 1.5 }}>
-            {visibleRoutes.map((lane, index) => {
-              const accent = trovanColors.copper[500];
+            {visibleRoutes.map((lane) => {
+              const accent = mapRoutes.find(route => route.id === lane.route.id)?.color || theme.palette.primary.main;
               const execution = lane.execution;
               const completed = execution.processedStops;
               const progress = execution.progressPercent;
@@ -1006,9 +993,6 @@ export default function DispatchBoardOpsPage() {
                         >
                           {routeLabel(lane.route)}
                         </Button>
-                        <Typography variant="body2" color="text.secondary" noWrap>
-                          {routeZone(index)}
-                        </Typography>
                         <StatusPill label={routeState.label} tone={routeState.tone} />
                         <Box data-testid={`dispatch-execution-status-${lane.route.id}`}>
                           <StatusPill label={execution.label} tone={execution.tone} />
@@ -1239,50 +1223,8 @@ export default function DispatchBoardOpsPage() {
             order: 3,
           }}
         >
-          <PanelHeader title="Exceptions & communications" count={openExceptions.length} action="" />
+          <PanelHeader title="Communications" action="" />
           <Stack className="dispatch-communications" spacing={1} sx={{ p: 1.5 }}>
-            <SurfacePanel variant="subtle" padding={1}>
-              <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.8 }}>
-                <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
-                  {missedWindowExceptions.length ? 'Missed window alerts' : 'Open exceptions'}
-                </Typography>
-                <StatusPill label={String(highSignalExceptions.length)} tone={highSignalExceptions.length ? 'danger' : 'success'} />
-              </Stack>
-              <Stack spacing={0.7}>
-                {highSignalExceptions.slice(0, 4).map((item) => (
-                  <Box
-                    key={item.id}
-                    sx={{
-                      borderLeft: `3px solid ${trovanColors.semantic.danger}`,
-                      pl: 0.9,
-                      py: 0.35,
-                    }}
-                  >
-                    <Stack direction="row" justifyContent="space-between" spacing={1}>
-                      <Box sx={{ minWidth: 0 }}>
-                        <Typography variant="body2" noWrap sx={{ fontWeight: 500 }}>
-                          {item.code}
-                        </Typography>
-                        <Typography variant="caption" color="error" noWrap sx={{ display: 'block' }}>
-                          {item.message}
-                        </Typography>
-                      </Box>
-                      <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>
-                        {formatClock(item.createdAt)}
-                      </Typography>
-                    </Stack>
-                  </Box>
-                ))}
-                {highSignalExceptions.length === 0 ? (
-                  <Typography variant="body2" color="text.secondary">
-                    No active exceptions are blocking dispatch.
-                  </Typography>
-                ) : null}
-                <Button component={RouterLink} to="/exceptions" size="small" variant="text" sx={{ justifyContent: 'flex-start', fontWeight: 500 }}>
-                  View all
-                </Button>
-              </Stack>
-            </SurfacePanel>
 
             <SurfacePanel variant="subtle" padding={1}>
               <Typography variant="subtitle2" sx={{ mb: 1, fontWeight: 600 }}>Route conversation</Typography>
@@ -1361,18 +1303,6 @@ export default function DispatchBoardOpsPage() {
               </Stack>
             </SurfacePanel>
 
-            <SurfacePanel variant="subtle" padding={1}>
-              <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 0.8 }}>
-                Acknowledgment status
-              </Typography>
-              <Stack spacing={0.9}>
-                <StatusProgress label="All drivers" value={routeRuns.length ? Math.max(routeRuns.length - boardSummary.ready, 0) : 0} total={routeRuns.length || 1} tone={trovanColors.semantic.success} />
-                <StatusProgress label="Pending" value={boardSummary.ready} total={routeRuns.length || 1} tone={trovanColors.semantic.warning} />
-              </Stack>
-              <Button component={RouterLink} to={selectedLane ? `/route-runs/${selectedLane.route.id}` : '/dispatch'} size="small" variant="text" sx={{ mt: 1, fontWeight: 500 }}>
-                View details
-              </Button>
-            </SurfacePanel>
           </Stack>
         </SurfacePanel>
       </Box>
@@ -1612,6 +1542,7 @@ function ExecutionFilterButton({
   tone?: 'default' | 'danger' | 'warning' | 'success';
   onClick: () => void;
 }) {
+  const theme = useTheme();
   const color =
     tone === 'danger'
       ? trovanColors.semantic.danger
@@ -1619,7 +1550,7 @@ function ExecutionFilterButton({
         ? trovanColors.semantic.warning
         : tone === 'success'
           ? trovanColors.semantic.success
-          : trovanColors.copper[500];
+          : theme.palette.primary.main;
 
   return (
     <Button
@@ -1631,7 +1562,7 @@ function ExecutionFilterButton({
         minHeight: 34,
         borderColor: alpha(color, active ? 0.9 : 0.4),
         bgcolor: active ? color : 'transparent',
-        color: active ? '#fff' : 'text.primary',
+        color: active ? theme.palette.getContrastText(color) : 'text.primary',
         fontWeight: 500,
         '&:hover': {
           borderColor: color,
@@ -1653,7 +1584,7 @@ function StatusPill({ label, tone = 'default' }: { label: string; tone?: StatusP
     danger: dark ? '#ffa29e' : '#b42318',
     warning: dark ? '#ffd08a' : '#925400',
     info: dark ? '#9dccff' : '#175cd3',
-    accent: dark ? '#e7b181' : '#925422',
+    accent: dark ? '#7edbca' : '#09665e',
   };
   return <BaseStatusPill label={label} tone={tone} sx={{ '& .MuiTypography-root': { color: colors[tone], fontWeight: 500 } }} />;
 }
@@ -1664,7 +1595,7 @@ function PanelHeader({
   action,
 }: {
   title: string;
-  count: number;
+  count?: number;
   action: string;
 }) {
   return (
@@ -1680,7 +1611,7 @@ function PanelHeader({
         <Typography variant="h6" sx={{ fontWeight: 600 }}>
           {title}
         </Typography>
-        <StatusPill label={String(count)} tone={count ? 'info' : 'default'} />
+        {count != null && <StatusPill label={String(count)} tone={count ? 'info' : 'default'} />}
       </Stack>
       {action ? (
         <Stack direction="row" spacing={0.4} alignItems="center">
@@ -1706,46 +1637,6 @@ function InfoBlock({ label, value }: { label: string; value: string }) {
   );
 }
 
-function StatusProgress({
-  label,
-  value,
-  total,
-  tone,
-}: {
-  label: string;
-  value: number;
-  total: number;
-  tone: string;
-}) {
-  const percent = total ? Math.min(100, Math.round((value / total) * 100)) : 0;
-  return (
-    <Stack direction="row" spacing={1} alignItems="center">
-      <Typography variant="body2" sx={{ width: 96, fontWeight: 500 }}>
-        {label}
-      </Typography>
-      <Box sx={{ flex: 1 }}>
-        <LinearProgress
-          aria-label={`${label} acknowledgements`}
-          aria-valuetext={`${value} of ${total}`}
-          variant="determinate"
-          value={percent}
-          sx={{
-            height: 6,
-            borderRadius: 999,
-            bgcolor: alpha(tone, 0.12),
-            '& .MuiLinearProgress-bar': {
-              bgcolor: tone,
-              borderRadius: 999,
-            },
-          }}
-        />
-      </Box>
-      <Typography variant="body2" sx={{ width: 52, textAlign: 'right', fontWeight: 500 }}>
-        {value} / {total}
-      </Typography>
-    </Stack>
-  );
-}
 
 function FooterMetric({
   label,

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { confirmedTestJob, testCargoInputs } from '../../../test/fixtures/confirmed-cargo';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
@@ -51,13 +52,14 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
       name: 'Synthetic customer', slug: randomUUID() });
     const vehicle = await db.getRepository(Vehicle).save({ organizationId,
       make: 'Synthetic', model: 'Van', year: 2026, licensePlate: randomUUID().slice(0, 12) });
-    const job = await db.getRepository(Job).save({ organizationId,
+    const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organizationId),
       customerName: 'Synthetic planned job', status: 'pending',
       pickupAddress: '100 Test Street', deliveryAddress: '200 Test Street',
       timeWindowStart: new Date('2030-01-01T10:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T11:00:00Z') });
     const plan = await db.getRepository(RoutePlan).save({ organizationId,
-      serviceDate: '2030-01-01', status: 'READY', objective: 'distance', warnings: [warning] });
+      serviceDate: '2030-01-01', status: 'READY', objective: 'distance', warnings: [warning],
+      metrics: { cargoInputs: testCargoInputs([job.id], organizationId) } });
     const group = await db.getRepository(RoutePlanGroup).save({ routePlanId: plan.id,
       groupIndex: 1, label: 'Synthetic route', vehicleId: vehicle.id });
     const stop = await db.getRepository(RoutePlanStop).save({ routePlanId: plan.id,
@@ -142,6 +144,31 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     } finally {
       await db.query(`DROP TRIGGER reject_publish_stop ON "${schema}"."route_run_stops"`);
       await db.query(`DROP FUNCTION "${schema}".reject_publish_stop()`);
+    }
+  });
+
+  it('rechecks a confirmed load changed while publication waits for the job lock', async () => {
+    const f = await fixture();
+    const runner = db.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    try {
+      const changed = confirmedTestJob(f.job.id, f.organizationId, { quantity: 2 });
+      await runner.manager.getRepository(Job).update(f.job.id, { quantity: 2, cargoConfirmation: changed.cargoConfirmation });
+      let settled = false;
+      const publish = f.service.publish(f.plan.id, {userId: randomUUID(), organizationId: f.organizationId})
+        .finally(() => { settled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(settled).toBe(false);
+      await runner.commitTransaction();
+      await expect(publish).rejects.toMatchObject({response: {code: 'CARGO_REOPTIMIZATION_REQUIRED'}});
+      const state = await freshState(f);
+      expect(state.plan.status).toBe('READY');
+      expect(state.routes).toHaveLength(0);
+      expect(state.assignments).toHaveLength(0);
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      await runner.release();
     }
   });
 

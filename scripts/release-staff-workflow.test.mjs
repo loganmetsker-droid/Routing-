@@ -200,7 +200,17 @@ test('staging preflights both WorkOS browser gates before provider changes and r
   assert.equal(customer.env.STAFF_WORKOS_TEST_PASSWORD, undefined);
   assert.equal(staff.env.WORKOS_TEST_PASSWORD, undefined);
   assert.match(preflight.run, /node scripts\/verify-hosted-workos-config\.mjs/);
-  assert.equal(customer.run, 'npm run test:e2e -- e2e/workos-hosted.spec.ts --project=chromium');
+  for (const step of [preflight, customer, staff]) {
+    assert.equal(step.env.TROVAN_RELEASE_TARGET, '${{ inputs.target }}');
+    assert.equal(step.env.TROVAN_STAGING_ACCESS_ORIGINS, '${{ vars.TROVAN_STAGING_ACCESS_ORIGINS }}');
+    assert.equal(step.env.STAGING_FIXTURE_PRIMARY_ORG_ID, '${{ vars.STAGING_FIXTURE_PRIMARY_ORG_ID }}');
+  }
+  for (const step of [preflight, customer]) {
+    assert.equal(step.env.TROVAN_REQUIRE_HOSTED_PERSISTENCE, 'true');
+    assert.equal(step.env.RELEASE_SHA, '${{ inputs.release_sha }}');
+    assert.equal(step.env.TROVAN_ALLOW_STAGING_PERSISTENCE_WRITES, '${{ vars.TROVAN_ALLOW_STAGING_PERSISTENCE_WRITES }}');
+  }
+  assert.equal(customer.run, 'npm run test:e2e -- e2e/workos-hosted.spec.ts e2e/live-persistence.spec.ts --project=chromium');
   assert.match(staff.run, /e2e\/workos-staff-hosted\.spec\.ts/);
 
   const ci = load(readFileSync(new URL('../.github/workflows/ci-cd.yml', import.meta.url), 'utf8'));

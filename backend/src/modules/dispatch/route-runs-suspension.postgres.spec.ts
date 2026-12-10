@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { confirmedTestJob, testCargoInputs } from '../../../test/fixtures/confirmed-cargo';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -66,12 +67,17 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2028-01-01T00:00:00Z'),
       employmentStatus: 'active', status: 'available',
     });
+    const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organization.id),
+      customerName: 'Synthetic cargo', pickupAddress: 'Test pickup', deliveryAddress: 'Test dock',
+      timeWindowStart: new Date('2030-01-01T10:00Z'), timeWindowEnd: new Date('2030-01-01T11:00Z') });
     const route = await db.getRepository(Route).save({ organizationId: organization.id, vehicleId: vehicle.id,
-      driverId: driver.id, jobIds: [], jobCount: 1, routeData: verifiedRouteData });
+      driverId: driver.id, jobIds: [job.id], jobCount: 1,
+      routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs([job.id], organization.id) } });
+    await db.getRepository(Job).update(job.id, { assignedRouteId: route.id, status: 'scheduled' });
     const audit = { record: vi.fn() };
     const service = new RouteRunsService(db.getRepository(Route),
       { find: async () => [{ id: randomUUID(), organizationId: organization.id, routeId: route.id,
-        jobId: randomUUID(), jobStopId: randomUUID(), status: 'PENDING', stopSequence: 1 }] },
+        jobId: job.id, jobStopId: randomUUID(), status: 'PENDING', stopSequence: 1 }] },
       {}, {}, { find: async () => [] }, {}, audit);
     Object.assign(service, { routeRunMessages: db.getRepository(RouteRunMessage) });
     return { organization, vehicle, driver, route, service, audit, actor: {
@@ -83,7 +89,7 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     const f = await fixture();
     const stop = await db.getRepository(RouteRunStop).save({
       organizationId: f.organization.id, routeId: f.route.id,
-      jobId: randomUUID(), jobStopId: randomUUID(), stopSequence: 1,
+      jobId: f.route.jobIds[0], jobStopId: randomUUID(), stopSequence: 1,
       status: 'DISPATCHED', proofRequired: false,
     });
     Object.assign(f.service, {

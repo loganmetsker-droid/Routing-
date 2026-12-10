@@ -3,9 +3,16 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, copyFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { createPlaywrightPreviewPlan, writePlaywrightPreviewMetadata } from './playwright-preview-plan.mjs';
+import { createPlaywrightPreviewPlan, writePlaywrightPreviewMetadata, isExpectedMock } from './playwright-preview-plan.mjs';
 
 const rootDir = resolve('/tmp', 'trovan-preview-plan-contract');
+
+test('a 200 SPA fallback or unrelated healthy API cannot satisfy the mock readiness check', async () => {
+  assert.equal(await isExpectedMock(new Response('<html>Staff</html>')), false);
+  assert.equal(await isExpectedMock(Response.json({ status: 'ok' })), false);
+  assert.equal(await isExpectedMock(Response.json({ status: 'ok', mode: 'mock-preview' }, { status: 503 })), false);
+  assert.equal(await isExpectedMock(Response.json({ status: 'ok', mode: 'mock-preview' })), true);
+});
 
 test('Playwright build and server share an ignored output distinct from production dist', () => {
   const plan = createPlaywrightPreviewPlan(rootDir, '5185', '127.0.0.1');

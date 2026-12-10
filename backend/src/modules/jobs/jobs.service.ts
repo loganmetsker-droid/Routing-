@@ -42,10 +42,14 @@ import { AuditService } from '../../common/audit/audit.service';
 import { AccessCodeCryptoService, maskJobAccessCode } from '../../common/security/access-code-crypto.service';
 import { Organization } from '../organizations/entities/organization.entity';
 import { assertOrganizationServiceActive } from '../organizations/service-access';
+import { AuditLog } from '../../common/audit/audit-log.entity';
+import { FleetCargoProfile } from './entities/fleet-cargo-profile.entity';
+import { cleanCargoLoad, hasConfirmedCargo, makeCargoConfirmation, measuredCargo, measuredManifest } from './cargo-confirmation';
 
 type Actor = {
   userId?: string;
   organizationId?: string;
+  roles?: string[];
 };
 
 type StructuredAddress = {
@@ -319,10 +323,11 @@ export class JobsService {
 
   private async stageJobWebhook(manager: EntityManager, job: Job, eventType: 'job.created' | 'job.updated') {
     if (!job.organizationId) return;
+    const {cargoConfirmation: _receipt, ...visible} = job;
     await this.platformService?.dispatchWebhookEvent({
       organizationId: job.organizationId,
       eventType,
-      payload: { job: maskJobAccessCode(job) },
+      payload: { job: maskJobAccessCode(visible) },
     }, manager);
   }
 
@@ -339,6 +344,9 @@ export class JobsService {
     current: Job,
     update: Pick<UpdateJobDto, 'assignedRouteId' | 'status' | 'completedAt'>,
   ) {
+    if (update.status && update.status !== current.status && this.operationalCargoStatus(update.status) && !hasConfirmedCargo(current)) {
+      throw new ConflictException('Cargo confirmation required before operational assignment or dispatch.');
+    }
     if (update.assignedRouteId !== undefined &&
         update.assignedRouteId !== current.assignedRouteId) {
       throw new ConflictException('Route assignment changes require planning or dispatch');
@@ -347,6 +355,71 @@ export class JobsService {
         (update.status === JobStatus.COMPLETED || update.completedAt !== undefined)) {
       throw new ConflictException('Routed job completion requires the route stop/proof workflow');
     }
+  }
+
+  private operationalCargoStatus(status: string) {
+    return [JobStatus.ASSIGNED, JobStatus.IN_PROGRESS].includes(normalizeLifecycleJobStatus(status));
+  }
+
+  private cargoActor(actor: Actor | undefined, roles: string[]) {
+    if (!actor?.organizationId || !actor.userId || !roles.some(role => actor.roles?.includes(role))) {
+      throw new ForbiddenException('A scoped fleet operator is required.');
+    }
+    return { organizationId: actor.organizationId, actorId: actor.userId };
+  }
+
+  async listCargoProfiles(actor?: Actor) {
+    const { organizationId } = this.cargoActor(actor, ['OWNER','ADMIN','DISPATCHER']);
+    return this.jobRepository.manager.getRepository(FleetCargoProfile).find({where:{organizationId},order:{name:'ASC',id:'ASC'}});
+  }
+
+  async approveCargoProfile(body: Record<string, unknown>, actor?: Actor) {
+    const { organizationId, actorId } = this.cargoActor(actor, ['OWNER','ADMIN']);
+    if (!body || Object.keys(body).some(k => !['name','load'].includes(k)) ||
+        typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 100) throw new BadRequestException('A profile name of 1–100 characters and measured load are required.');
+    const name = body.name.trim(), load = cleanCargoLoad(body.load);
+    return this.withActiveJobWrite(organizationId, async manager => {
+      const profiles = manager.getRepository(FleetCargoProfile);
+      let profile: FleetCargoProfile;
+      try { profile = await profiles.save(profiles.create({organizationId, name, load, approvedBy:actorId})); }
+      catch (error) { if ((error as {code?:string}).code === '23505') throw new ConflictException('That fleet profile name already exists.'); throw error; }
+      await manager.getRepository(AuditLog).insert({ organizationId, actorId, actorType:'user', entityType:'cargo_profile',
+        entityId:profile.id, source:'fleet', action:'cargo.profile.approved', newValue:{profileId:profile.id, load} });
+      return profile;
+    });
+  }
+
+  async confirmCargo(id: string, body: Record<string, unknown>, actor?: Actor) {
+    const { organizationId, actorId } = this.cargoActor(actor, ['OWNER','ADMIN','DISPATCHER']);
+    const source = body?.source;
+    if (!body || !Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 1 ||
+        !(source === 'measured' || source === 'fleet_profile' || source === 'manifest') ||
+        Object.keys(body).some(k => !['source','expectedRevision',...(source === 'manifest' ? [] : [source === 'measured' ? 'load' : 'profileId'])].includes(k))) {
+      throw new BadRequestException('Select exactly one confirmation method and supply the current job revision.');
+    }
+    const profileId = source === 'fleet_profile' ? body.profileId : undefined;
+    if (source === 'fleet_profile' && !(typeof profileId === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(profileId))) throw new BadRequestException('Select an approved fleet profile.');
+    return this.withActiveJobWrite(organizationId, async manager => {
+      const job = await this.findJobForWrite(manager,id,organizationId);
+      if (job.revision !== body.expectedRevision) throw new ConflictException('Job changed. Refresh and review the current measurements before confirming.');
+      if (job.assignedRouteId || ![JobStatus.PENDING,JobStatus.UNSCHEDULED].includes(job.status)) throw new ConflictException('Only pending, unassigned work can be confirmed. Replan assigned work first.');
+      const profile = typeof profileId === 'string' ? await manager.getRepository(FleetCargoProfile).findOneBy({id:profileId,organizationId}) : null;
+      if (source === 'fleet_profile' && !profile) throw new NotFoundException('Approved fleet profile not found.');
+      const load = source === 'manifest' ? measuredManifest(job.routingRequirements?.load) :
+        measuredCargo(job.routingRequirements?.load,cleanCargoLoad(profile ? profile.load : body.load));
+      if (load.totalWeightKg! > this.MAX_WEIGHT_KG || load.totalVolumeM3! > this.MAX_VOLUME_M3) throw new BadRequestException('Measured cargo exceeds the supported job capacity; review the load.');
+      const previous = job.cargoConfirmation ?? null;
+      job.routingRequirements = {...job.routingRequirements,load};
+      // Legacy scalar weight/volume drive some capacity readers. Never confuse package count with pallet count.
+      job.weight = load.totalWeightKg!;
+      job.volume = load.totalVolumeM3!;
+      job.cargoConfirmation = makeCargoConfirmation(job,actorId,source,profile?.id);
+      const saved = await manager.getRepository(Job).save(job);
+      await manager.getRepository(AuditLog).insert({organizationId, actorId, actorType:'user',entityType:'job',entityId:id,
+        source:'fleet',action:'cargo.confirmed',previousValue:previous ? {confirmationId:previous.id} : null,
+        newValue:{confirmationId:saved.cargoConfirmation!.id,source,profileId:profile?.id ?? null,load,revision:saved.revision}});
+      return this.withRoutingReadiness(saved);
+    });
   }
 
   private requireCustomerScope(customer: Customer, actor?: Actor) {
@@ -360,6 +433,7 @@ export class JobsService {
   }
 
   private withRoutingReadiness<T extends Job>(job: T): T {
+    job.cargoVerified = hasConfirmedCargo(job);
     job.routingReadiness = evaluateJobRoutingReadiness({
       deliveryAddress: job.deliveryAddress,
       timeWindowStart: job.timeWindowStart,
@@ -370,6 +444,12 @@ export class JobsService {
       quantity: job.quantity,
       routingRequirements: job.routingRequirements,
     }) as JobRoutingReadiness;
+    if (!job.cargoVerified) {
+      const existing = job.routingReadiness;
+      job.routingReadiness = { ...existing, status: 'missing_data', severity: 'blocked', routable: false,
+        reasonCodes: [...existing.reasonCodes, 'CARGO_CONFIRMATION_REQUIRED'],
+        summary: 'Draft only: confirm the cargo measurements or an approved fleet profile before dispatch.' };
+    }
     return job;
   }
 
@@ -378,6 +458,9 @@ export class JobsService {
   }
 
   async create(createJobDto: CreateJobDto, actor?: Actor): Promise<Job> {
+    if (('assignedRouteId' in createJobDto && createJobDto.assignedRouteId) || (createJobDto.status && this.operationalCargoStatus(createJobDto.status))) {
+      throw new ConflictException('Create unassigned work first; confirm cargo before operational assignment or dispatch.');
+    }
     const scope = this.organizationWhere(actor);
     const now = new Date();
     const oneHourLater = new Date(now.getTime() + 60 * 60 * 1000);
@@ -494,6 +577,7 @@ export class JobsService {
       timeWindowStart,
       timeWindowEnd,
       routingRequirements,
+      cargoConfirmation: null,
       status: this.normalizeLifecycleStatus(createJobDto.status || JobStatus.PENDING),
       priority: createJobDto.priority || JobPriority.NORMAL,
     });
@@ -624,6 +708,9 @@ export class JobsService {
   }
 
   async update(id: string, updateJobDto: UpdateJobDto, actor?: Actor): Promise<Job> {
+    if ('cargoConfirmation' in updateJobDto || 'cargoVerified' in updateJobDto) {
+      throw new BadRequestException('Use the cargo confirmation action.');
+    }
     const job = await this.findOne(id, actor);
     const routingCriticalEdit = Object.keys(updateJobDto).some((key) =>
       ROUTING_CRITICAL_JOB_FIELDS.has(key as keyof UpdateJobDto),
@@ -813,6 +900,10 @@ export class JobsService {
     const { savedJob, previousStatus } = await this.withActiveJobWrite(scope.organizationId, async (manager) => {
       const current = await this.findJobForWrite(manager, id, scope.organizationId);
       const previousStatus = current.status;
+      if (safeUpdateDto.status && this.operationalCargoStatus(safeUpdateDto.status) &&
+          ['routingRequirements','weight','volume','quantity'].some(k => k in safeUpdateDto)) {
+        throw new ConflictException('Save the cargo edit and confirm it before operational assignment.');
+      }
       this.assertGenericJobRouteIntegrity(current, safeUpdateDto);
       if (safeUpdateDto.status) {
         safeUpdateDto.status = this.ensureValidStatusTransition(current.status, safeUpdateDto.status);

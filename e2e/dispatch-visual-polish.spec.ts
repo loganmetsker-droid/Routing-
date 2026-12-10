@@ -19,10 +19,10 @@ for (const width of [1536, 1280, 898, 390]) {
     const statusBounds = await status.boundingBox();
     const actionBounds = await action.boundingBox();
     expect(statusBounds!.y + statusBounds!.height).toBeLessThanOrEqual(actionBounds!.y);
-    await expect(action).toHaveCSS('background-color', 'rgb(169, 99, 50)');
-    await expect(board).toHaveCSS('font-family', '"Instrument Sans", "Avenir Next", "Segoe UI", sans-serif');
-    await expect(page.getByRole('button', { name: 'Clean', exact: true })).toHaveAttribute('aria-pressed', 'true');
-    await expect(board.locator('.leaflet-tile-pane')).toHaveCSS('filter', 'grayscale(1) brightness(1.06) contrast(0.88)');
+    await expect(action).toHaveCSS('background-color', 'rgb(9, 102, 94)');
+    await expect(board).toHaveCSS('font-family', /system-ui/);
+    await expect(page.getByRole('button', { name: 'Daylight', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(board.locator('.leaflet-tile-pane')).toHaveCSS('filter', 'none');
     await expect(board.locator('.leaflet-control-attribution')).toBeVisible();
     const cards = page.locator('[data-testid^="dispatch-route-card-"]');
     await expect(cards).toHaveCount(3);
@@ -39,7 +39,7 @@ for (const width of [1536, 1280, 898, 390]) {
     await page.screenshot({ path: `.tmp/playwright/dispatch-polish-${width}.png`, fullPage: true });
     await page.getByRole('heading', { name: 'Routes by Execution Priority', exact: true }).evaluate(element => element.scrollIntoView({ block: 'center' }));
     await page.screenshot({ path: `.tmp/playwright/dispatch-priority-${width}.png` });
-    await page.getByRole('heading', { name: 'Exceptions & communications', exact: true }).evaluate(element => element.scrollIntoView({ block: 'center' }));
+    await page.getByRole('heading', { name: 'Communications', exact: true }).evaluate(element => element.scrollIntoView({ block: 'center' }));
     await page.screenshot({ path: `.tmp/playwright/dispatch-communications-${width}.png` });
     expect(errors).toEqual([]);
   });
@@ -73,18 +73,18 @@ test('execution filters, assignment and dispatch confirmation remain accessible'
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
-test('Clean default replaces legacy satellite; workspace map preferences stay shared', async ({ page }) => {
+test('Daylight replaces legacy satellite; desk preferences stay shared', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('trovan.map.baseStyle', 'satellite'));
   for (const route of ['/dispatch', '/routing', '/dashboard', '/tracking']) {
     await page.goto(route);
-    await expect(page.getByRole('button', { name: 'Clean', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'Daylight', exact: true })).toHaveAttribute('aria-pressed', 'true');
   }
-  await page.getByRole('button', { name: 'Streets', exact: true }).click();
+  await page.getByRole('button', { name: 'Dusk', exact: true }).click();
   await page.goto('/dispatch');
-  await expect(page.getByRole('button', { name: 'Streets', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await page.getByRole('button', { name: 'Clean', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Dusk', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Daylight', exact: true }).click();
   await page.getByRole('button', { name: 'Switch to dark mode' }).click();
   await expect(page.getByTestId('dispatch-live-status')).toBeVisible();
-  await expect(page.getByTestId('dispatch-live-status')).toHaveCSS('background-color', 'rgb(32, 34, 37)');
+  await expect(page.getByTestId('dispatch-live-status')).toHaveCSS('background-color', 'rgb(27, 42, 48)');
   await page.screenshot({ path: '.tmp/playwright/dispatch-polish-dark.png', fullPage: true });
 });

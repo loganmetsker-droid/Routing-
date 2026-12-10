@@ -1,4 +1,4 @@
-.workspace-polish { font-family: 'Instrument Sans', 'Avenir Next', 'Segoe UI', sans-serif; min-width: 0; --polish-border: #e4e6e9; }
+.workspace-polish { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; min-width: 0; --polish-border: #e4e6e9; }
 .workspace-polish .MuiTypography-root { font-family: inherit; letter-spacing: 0; text-transform: none; }
 .workspace-polish .MuiTypography-root.MuiTypography-h1,
 .workspace-polish .MuiTypography-root.MuiTypography-h2,
@@ -23,7 +23,7 @@
 .workspace-polish .workspace-map-heading .MuiTypography-root { color: #182230; }
 .workspace-polish .workspace-map-heading .MuiToggleButtonGroup-root { background: #f5f4f2; }
 .workspace-polish .workspace-map-heading .MuiToggleButton-root { color: #525c6b; border-color: #ddd; text-transform: none; }
-.workspace-polish .workspace-map-heading .MuiToggleButton-root.Mui-selected { color: #91481f; background: #f4e5d9; }
+.workspace-polish .workspace-map-heading .MuiToggleButton-root.Mui-selected { color: #095e56; background: #d9f1ea; }
 .workspace-polish[data-color-mode="dark"] .workspace-map-heading { background: #252a30; }
 .workspace-polish[data-color-mode="dark"] .workspace-map-heading .MuiTypography-root { color: #eef1f5; }
 .workspace-polish[data-color-mode="dark"] .workspace-map-heading .MuiToggleButtonGroup-root { background: #30363d; }
@@ -36,7 +36,7 @@
 .workspace-polish [data-testid="map-style-toggle"] .MuiButton-root { min-width: 0; font-size: 12px; padding: 4px 8px; border-radius: 0; flex: 1; }
 .workspace-polish[data-section="customers"] table,
 .workspace-polish[data-section="drivers"] table { min-width: 920px; }
-.workspace-polish .MuiTableRow-hover:hover { background-color: #a9633207; }
+.workspace-polish .MuiTableRow-hover:hover { background-color: #09665e09; }
 .workspace-polish .workspace-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 0; border: 1px solid var(--polish-border); border-radius: 10px; overflow: hidden; margin-bottom: 20px; }
 .workspace-polish .workspace-metrics > * { min-width: 0; border: 0; border-right: 1px solid var(--polish-border); border-radius: 0; box-shadow: none; }
 .workspace-polish .workspace-toolbar { flex-wrap: wrap; gap: 12px; }

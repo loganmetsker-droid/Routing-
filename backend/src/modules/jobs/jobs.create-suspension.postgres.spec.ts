@@ -31,7 +31,7 @@ describe.skipIf(!url)('Job mutation service-off boundary with PostgreSQL', () =>
     JobsService = compiled('modules/jobs/jobs.service.js').JobsService;
     const Route = compiled('modules/dispatch/entities/route.entity.js').Route;
     const Vehicle = compiled('modules/vehicles/entities/vehicle.entity.js').Vehicle;
-    entities = [Job, Customer, Organization, ServiceAccess, Route, Vehicle];
+    entities = [Job, Customer, Organization, ServiceAccess, Route, Vehicle,compiled('common/audit/audit-log.entity.js').AuditLog];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
     await db.synchronize();
@@ -149,6 +149,11 @@ describe.skipIf(!url)('Job mutation service-off boundary with PostgreSQL', () =>
     it(`preserves active ${operation} behavior with fresh-session readback`, async () => {
       const f = await fixture();
       const job = await f.service.create(f.draft, f.actor);
+      if (operation === 'lifecycle') {
+        await f.service.confirmCargo(job.id,{source:'measured',expectedRevision:job.revision,
+          load:{palletCount:1,palletLengthIn:40,palletWidthIn:36,palletHeightIn:24,palletWeightLb:370,stackable:false}},
+          {...f.actor,roles:['DISPATCHER']});
+      }
       const result = await (async () => {
         switch (operation) {
           case 'update': return f.service.update(job.id, { notes: 'Approved note' }, f.actor);

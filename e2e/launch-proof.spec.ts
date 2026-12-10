@@ -421,9 +421,7 @@ test.describe('launch calculation and control proof', () => {
     const activeDrivers = seed.drivers.filter((driver) =>
       ['active', 'available', 'en_route', 'on_route'].includes(String(driver.status || '').toLowerCase()),
     ).length;
-    const jobsInProgress = seed.jobs.filter((job) =>
-      ['in_progress', 'assigned', 'ready'].includes(String(job.status || '').toLowerCase()),
-    ).length;
+    const jobsInProgress = seed.jobs.filter((job) => String(job.status || '').toLowerCase() === 'in_progress').length;
 
     await expect(page.getByTestId('dispatch-execution-summary')).toContainText('Live execution');
     await expect(page.getByTestId('dispatch-execution-summary')).toContainText(
@@ -443,7 +441,7 @@ test.describe('launch calculation and control proof', () => {
       'data-execution-health',
       'awaiting',
     );
-    await page.getByRole('button', { name: /Delayed/i }).click();
+    await page.getByTestId('dispatch-execution-summary').getByRole('button', { name: /^Delayed/i }).click();
     await expect(page.locator('[data-testid^="dispatch-route-card-"]')).toHaveCount(1);
     await expect(page.locator('[data-testid^="dispatch-route-card-"]').first()).toHaveAttribute(
       'data-execution-health',
@@ -825,19 +823,19 @@ test.describe('launch calculation and control proof', () => {
     await expect(page.getByRole('alert').filter({ hasText: 'Webhook signing secret rotated.' })).toBeVisible();
 
     await page.getByRole('button', { name: /^Team Members/i }).click();
-    const sendInvitation = page.getByRole('button', { name: 'Send invitation' });
+    const sendInvitation = page.getByRole('button', { name: 'Record invitation' });
     await expect(sendInvitation).toBeDisabled();
     const invitationEmail = `launch-proof-${unique}@example.com`;
     await page.getByLabel('Email', { exact: true }).fill(invitationEmail);
     await sendInvitation.click();
-    await expect(page.getByRole('alert').filter({ hasText: 'Invitation created.' })).toBeVisible();
+    await expect(page.getByRole('alert').filter({ hasText: /local record only.*no email was sent/i })).toBeVisible();
     const invitationItem = page.getByRole('listitem').filter({ hasText: invitationEmail });
     await expect(invitationItem).toBeVisible();
     await invitationItem.getByRole('button', { name: 'Revoke' }).click();
-    await expect(page.getByRole('alert').filter({ hasText: 'Invitation revoked.' })).toBeVisible();
+    await expect(page.getByRole('alert').filter({ hasText: 'Invitation record revoked in Trovan.' })).toBeVisible();
     conditionalControlProof.push({
       area: 'settings',
-      controls: ['Create API key', 'Revoke key', 'Create webhook', 'Pause webhook', 'Rotate webhook', 'Send invitation', 'Revoke invitation'],
+      controls: ['Create API key', 'Revoke key', 'Create webhook', 'Pause webhook', 'Rotate webhook', 'Record invitation', 'Revoke invitation record'],
       status: 'passed',
     });
   });

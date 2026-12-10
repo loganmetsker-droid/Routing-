@@ -1,4 +1,5 @@
 import { ConfigService } from '@nestjs/config';
+import { confirmedTestJob, testCargoInputs } from '../../../test/fixtures/confirmed-cargo';
 import { DispatchService } from './dispatch.service';
 import { RouteStatus, RouteWorkflowStatus } from './entities/route.entity';
 import { DispatchEventsService } from './services/dispatch-events.service';
@@ -7,6 +8,7 @@ import { DispatchPresentationService } from './services/dispatch-presentation.se
 import { RouteVersioningService } from './services/route-versioning.service';
 import { Route } from './entities/route.entity';
 import { RouteVersion } from './entities/route-version.entity';
+import { RouteRunStop } from './entities/route-run-stop.entity';
 import { DispatchEvent } from './entities/dispatch-event.entity';
 import { Organization } from '../organizations/entities/organization.entity';
 import { OrganizationServiceAccess } from '../organizations/entities/organization-service-access.entity';
@@ -25,6 +27,7 @@ function createQueryBuilder() {
 
 describe('DispatchService route versioning', () => {
   const verifiedRouteData = {
+    cargoInputs: testCargoInputs(['job-1', 'job-2'], 'org-1'),
     data_quality: 'live', optimization_status: 'optimized', is_fallback: false,
     planner_diagnostics: { provenance: { matrix_mode: 'road_network', fallback_used: false } },
   };
@@ -70,7 +73,7 @@ describe('DispatchService route versioning', () => {
     };
     const jobRepository = {
       findByIds: jest.fn().mockResolvedValue([{ id: 'job-1', status: 'pending' }]),
-      find: jest.fn(async ({ where }: any) => where.id._value.map((id: string) => ({ id }))),
+      find: jest.fn(async ({ where }: any) => where.id._value.map((id: string) => confirmedTestJob(id, 'org-1'))),
       createQueryBuilder: jest.fn().mockImplementation(() => {
         let jobIds: string[] = [];
         const query: any = {
@@ -83,7 +86,7 @@ describe('DispatchService route versioning', () => {
           andWhere: jest.fn().mockReturnThis(),
           orderBy: jest.fn().mockReturnThis(),
           setLock: jest.fn().mockReturnThis(),
-          getMany: jest.fn(async () => jobIds.map((id) => ({ id, assignedRouteId: null }))),
+          getMany: jest.fn(async () => jobIds.map((id) => confirmedTestJob(id, 'org-1', { assignedRouteId: null }))),
           execute: jest.fn().mockResolvedValue({ affected: 2 }),
         };
         return query;
@@ -112,6 +115,7 @@ describe('DispatchService route versioning', () => {
       [OrganizationServiceAccess, { findOne: jest.fn().mockResolvedValue(null) }],
       [Route, routeRepository],
       [RouteVersion, routeVersionRepository],
+      [RouteRunStop, { find: jest.fn(async () => []) }],
       [DispatchEvent, dispatchEventRepository],
       [Vehicle, vehicleRepository],
       [Driver, driverRepository],
@@ -224,6 +228,13 @@ describe('DispatchService route versioning', () => {
         aggregateType: 'ROUTE_VERSION',
       }),
     );
+  });
+
+  it('backfills legacy cargo without manufacturing a published version', async () => {
+    const harness = createServiceHarness();
+    harness.jobRepository.find.mockResolvedValue([{id: 'job-1'}, {id: 'job-2'}]);
+    await harness.service.listRouteVersions('route-1');
+    expect(harness.routeVersionRepository.save).toHaveBeenCalledWith(expect.objectContaining({ status: 'DRAFT', publishedAt: null }));
   });
 
   it('creates a draft route version snapshot and inserts an audit event', async () => {

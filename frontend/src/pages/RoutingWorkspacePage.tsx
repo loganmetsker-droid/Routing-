@@ -40,6 +40,7 @@ import {
 } from '@mui/icons-material';
 import { alpha, useTheme } from '@mui/material/styles';
 import MultiRouteMap, { type MapDisplayMode } from '../components/maps/MultiRouteMap';
+import FleetMapLink from './fleet-map/FleetMapLink';
 import {
   isConfirmedPublishedPlan,
   resolveRoutingWorkspaceMode,
@@ -59,6 +60,7 @@ import { useJobsQuery } from '../services/jobsApi';
 import {
   acceptRoutePlanPublishRisk,
   batchMoveRoutePlanStops,
+  freshlyCheckedPublishReadiness,
   generateDraftRoutePlan,
   insertJobIntoRoutePlan,
   publishRoutePlan,
@@ -1953,11 +1955,8 @@ export default function RoutingWorkspacePage() {
       setSaving(true);
       setError(null);
       try {
-        const latestReadiness = await publishReadinessQuery.refetch();
-        if (!latestReadiness.data) {
-          throw new Error('Publish readiness could not be verified.');
-        }
-        if (!latestReadiness.data.ready) {
+        const latestReadiness = freshlyCheckedPublishReadiness(plan.id, await publishReadinessQuery.refetch());
+        if (!latestReadiness.ready) {
           setWarningsExpanded(true);
           return;
         }
@@ -1986,8 +1985,8 @@ export default function RoutingWorkspacePage() {
       let publishResult: PublishRoutePlanResult | null = null;
       if (!isLocalPlannerScenario) {
         if (routingWorkspaceCapabilities.publishReadinessApi) {
-          const latestReadiness = await publishReadinessQuery.refetch();
-          if (latestReadiness.data && !latestReadiness.data.ready) {
+          const latestReadiness = freshlyCheckedPublishReadiness(plan.id, await publishReadinessQuery.refetch());
+          if (!latestReadiness.ready) {
             throw new Error('Route plan is not ready to publish.');
           }
         }
@@ -4231,13 +4230,14 @@ export default function RoutingWorkspacePage() {
         justifyContent="space-between"
         alignItems="center"
         gap={1}
-        sx={{ px: 1.35, py: 0.95, borderBottom: '1px solid', borderColor: 'divider' }}
+        sx={{ px: 1.35, py: 0.95, borderBottom: '1px solid', borderColor: 'divider', flexWrap: 'wrap' }}
       >
         <Box sx={{ minWidth: 0 }}>
           <Typography variant="h6" noWrap sx={{ fontSize: 15 }}>
             {selectedGroup ? selectedGroup.label : 'Route map'}
           </Typography>
         </Box>
+        <FleetMapLink />
         <Box component="label" sx={{ display: 'flex', gap: 1, alignItems: 'center', fontSize: 12, color: 'text.secondary' }}>
           View
           <Box
@@ -4450,14 +4450,14 @@ export default function RoutingWorkspacePage() {
       sx={{
         display: 'grid',
         gap: 1.5,
-        fontFamily: "'Instrument Sans', 'Avenir Next', 'Segoe UI', system-ui, -apple-system, sans-serif",
+        fontFamily: theme.typography.fontFamily,
         '& .MuiTypography-root, & .MuiButtonBase-root, & .MuiInputBase-root, & .MuiInputLabel-root, & .MuiChip-root': { fontFamily: 'inherit' },
         '& .MuiTypography-subtitle2': { textTransform: 'none', letterSpacing: 0, fontSize: 14, fontWeight: 600 },
         '& .MuiTypography-caption': { textTransform: 'none', letterSpacing: 0 },
         '& .MuiChip-root': { textTransform: 'none', letterSpacing: 0, fontWeight: 500 },
         '& .MuiPaper-root': { boxShadow: 'none', borderRadius: '6px' },
         '& .MuiButton-root': { fontWeight: 600, borderRadius: '6px' },
-        '& .MuiButton-containedPrimary': { background: '#A96432', boxShadow: 'none' },
+        '& .MuiButton-containedPrimary': { boxShadow: 'none' },
         ...(isMarketingCapture
           ? {
               '& *': {
@@ -4636,21 +4636,26 @@ export default function RoutingWorkspacePage() {
                       xl: 'minmax(218px, 248px) minmax(0, 1fr) minmax(270px, 310px)',
                     }
                   : {
-                      md: '190px minmax(360px, 1fr) 280px',
-                      xl: 'minmax(228px, 286px) minmax(0, 1fr) minmax(300px, 360px)',
+                      md: 'minmax(280px, .85fr) minmax(0, 1.65fr)',
+                      xl: 'minmax(320px, .8fr) minmax(0, 1.7fr)',
                     },
               alignItems: 'stretch',
               minHeight: 0,
               overflow: 'visible',
             }}
           >
-            {isHeroMarketingCapture ? null : planningUnassignedPanel}
+            {isMarketingCapture ? (isHeroMarketingCapture ? null : planningUnassignedPanel) : (
+              <Stack component="section" aria-label="Planning board" spacing={1.2} sx={{ minWidth: 0 }}>
+                {routeSummariesPanel}
+                {planningUnassignedPanel}
+              </Stack>
+            )}
 
             <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
               <Box
                 sx={{
                   minHeight: 238,
-                  height: isMarketingCapture ? '41vh' : 'clamp(250px, 31vh, 380px)',
+                  height: isMarketingCapture ? '41vh' : 'clamp(360px, 44vh, 560px)',
                   minWidth: 0,
                 }}
               >
@@ -4685,12 +4690,16 @@ export default function RoutingWorkspacePage() {
               )}
             </Stack>
 
-            <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
+            {isMarketingCapture && <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
               {routeSummariesPanel}
               {planningAlertsPanel}
               {inspectorPanel}
-            </Stack>
+            </Stack>}
           </Box>
+          {!isMarketingCapture && <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: 1.2, alignItems: 'start' }}>
+            {planningAlertsPanel}
+            {inspectorPanel}
+          </Box>}
           <Box sx={{ display: { xs: 'none', xl: 'block' } }}>
             {scenarioCardsPanel}
           </Box>

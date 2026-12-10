@@ -10,6 +10,7 @@ import {
   TextField,
 } from '@mui/material';
 import { trovanBrandAssets, trovanColors } from '../theme/designTokens';
+import { fleetDesk } from '../theme/operationalTheme';
 import {
   beginWorkosLogin,
   isAuthBypassed,
@@ -104,15 +105,15 @@ export default function LoginPage() {
         color: 'text.primary',
         '& .MuiButton-root': { minHeight: 44, fontSize: '0.9375rem' },
         '& .MuiButton-contained:not(.Mui-disabled)': {
-          background: trovanColors.copper[700],
+          background: fleetDesk.accent,
           color: trovanColors.stone[0],
           boxShadow: 'none',
-          '&:hover': { background: trovanColors.copper[800] },
+          '&:hover': { background: fleetDesk.accentHover },
         },
         '& :is(a, button):focus-visible': {
           outlineStyle: 'solid',
           outlineWidth: 2,
-          outlineColor: (theme) => theme.palette.mode === 'dark' ? trovanColors.copper[200] : trovanColors.copper[700],
+          outlineColor: (theme) => theme.palette.mode === 'dark' ? fleetDesk.mint : fleetDesk.accent,
           outlineOffset: 3,
         },
       }}
@@ -125,18 +126,18 @@ export default function LoginPage() {
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: 2,
-          '& a:focus-visible': { outlineColor: trovanColors.copper[200] },
+          '& a:focus-visible': { outlineColor: fleetDesk.mint },
           px: { xs: 2.5, sm: 5 },
           py: 1.5,
         }}
       >
           <Box
             component="img"
-            src={trovanBrandAssets.primaryLockupCrop}
+            src={trovanBrandAssets.halfScript}
             alt="Trovan"
-            width={1000}
-            height={261}
-            sx={{ width: { xs: 144, sm: 168 }, maxWidth: '50%', height: 'auto', display: 'block', mixBlendMode: 'lighten' }}
+            width={778}
+            height={200}
+            sx={{ width: { xs: 144, sm: 168 }, maxWidth: '50%', height: 'auto', display: 'block' }}
           />
           <Box component="a" href="/" sx={{ display: 'inline-flex', alignItems: 'center', minHeight: 44,
             color: trovanColors.stone[100], fontSize: '0.9375rem', textDecoration: 'underline', textUnderlineOffset: '0.22em' }}>

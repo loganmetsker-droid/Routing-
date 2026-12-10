@@ -60,6 +60,7 @@ export type JobRecord = Omit<
   assignedVehicleId?: string | null;
   stopSequence?: number | null;
   revision?: number;
+  cargoVerified?: boolean;
 };
 
 export type RouteStopLocation = {
@@ -243,6 +244,7 @@ export type TrackingVehicleLocation = {
   vehicleId: string;
   latitude: number;
   longitude: number;
+  accuracyMeters?: number;
   speed?: number;
   heading?: number;
   timestamp: string;

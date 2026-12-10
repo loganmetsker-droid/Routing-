@@ -1,12 +1,15 @@
 import { expect, test, type BrowserContext } from '@playwright/test';
 import { readHostedWorkosConfig } from '../scripts/hosted-workos-config.mjs';
 import { requireApiList } from '../scripts/staging-smoke-contracts.mjs';
-import { cleanupPersistenceKey, closeCredentialContext, completeWorkosLogin, newHostedWorkosContext, pinnedStagingRequest, requirePageOrigin } from './helpers/hosted-workos';
+import { checkWorkspaceResponse, getCaseJson, isWorkosLogoutUrl, requireApplicationDenial, requireFleetDriver, requireFleetPin, requireHostedTargets, requirePersistenceActor } from '../scripts/hosted-fleet-cases.mjs';
+import { cleanupPersistenceKey, closeCredentialContext, completeWorkosLogin, confirmDisposableLogout, newHostedWorkosContext, pinnedStagingRequest, requirePageOrigin } from './helpers/hosted-workos';
 
 // Provider credentials, tokens and one-time API secrets must not enter traces.
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
 
 const config = readHostedWorkosConfig(process.env, 'customer');
+if (config) requireHostedTargets(process.env, 'customer', config.frontendOrigin, config.backendOrigin);
+const fixtureOrganization = config ? requireFleetPin(process.env) : null;
 
 function decodeExpiry(token: string) {
   try {
@@ -54,7 +57,7 @@ test.describe('hosted WorkOS session lifecycle', () => {
     const expiredResponse = await request.get(`${backendUrl}/api/auth/me`, {
       headers: { Authorization: `Bearer ${expiredToken}` },
     });
-    expect(expiredResponse.status()).toBe(401);
+    await requireApplicationDenial(expiredResponse, 401);
 
     const logoutContext = await newContext();
     const logoutPage = await logoutContext.newPage();
@@ -65,8 +68,7 @@ test.describe('hosted WorkOS session lifecycle', () => {
     });
     expect(me.status()).toBe(200);
     const firstIdentityPayload = await me.json();
-    const firstIdentity = firstIdentityPayload.data?.user || firstIdentityPayload.user;
-    expect(Boolean(firstIdentity?.sessionId)).toBe(true);
+    const firstIdentity = requirePersistenceActor(firstIdentityPayload, fixtureOrganization);
     const persistenceKeyResponse = await request.post(
       `${backendUrl}/api/platform/api-keys`,
       {
@@ -83,22 +85,21 @@ test.describe('hosted WorkOS session lifecycle', () => {
       persistenceKeyPayload?.data?.apiKey?.id ||
       persistenceKeyPayload?.apiKey?.id;
     expect(persistenceKeyId).toBeTruthy();
-    const logoutResponsePromise = logoutPage.waitForResponse(response =>
-      response.url() === `${backendUrl}/api/auth/logout` && response.request().method() === 'POST');
     await logoutPage.getByRole('button', { name: /^Open account menu for/ }).click();
-    await logoutPage.getByRole('menuitem', { name: 'Sign out' }).click();
-    const logoutUrlResponse = await logoutResponsePromise;
+    const [logoutUrlResponse, providerLogout] = await Promise.all([
+      logoutPage.waitForResponse(response => response.url() === backendUrl + '/api/auth/logout' && response.request().method() === 'POST'),
+      logoutPage.waitForResponse(response => response.request().isNavigationRequest() && isWorkosLogoutUrl(response.url(), frontendOrigin)),
+      logoutPage.getByRole('menuitem', { name: 'Sign out' }).click(),
+    ]);
     expect([200, 201]).toContain(logoutUrlResponse.status());
-    const logoutPayload = await logoutUrlResponse.json();
-    const logoutUrl = logoutPayload?.data?.url || logoutPayload?.url;
-    expect(typeof logoutUrl === 'string' && logoutUrl.startsWith('https://')).toBe(true);
+    expect(providerLogout.status() >= 200 && providerLogout.status() < 400).toBe(true);
     await logoutPage.waitForURL(/\/login(?:[/?#]|$)/, { timeout: 45_000 });
     requirePageOrigin(logoutPage, frontendOrigin);
     expect(await logoutPage.evaluate(() => Boolean(localStorage.getItem('authToken')))).toBe(false);
     const loggedOutMe = await request.get(`${backendUrl}/api/auth/me`, {
       headers: { Authorization: `Bearer ${logoutToken}` },
     });
-    expect(loggedOutMe.status()).toBe(401);
+    await requireApplicationDenial(loggedOutMe, 401);
     await closeCredentialContext(logoutContext);
 
     const freshContext = await newContext();
@@ -112,9 +113,8 @@ test.describe('hosted WorkOS session lifecycle', () => {
       });
       expect(freshMe.status()).toBe(200);
       const freshIdentityPayload = await freshMe.json();
-      const freshIdentity = freshIdentityPayload.data?.user || freshIdentityPayload.user;
+      const freshIdentity = requirePersistenceActor(freshIdentityPayload, fixtureOrganization);
       expect(freshIdentity.id).toBe(firstIdentity.id);
-      expect(freshIdentity.organizationId).toBe(firstIdentity.organizationId);
       expect(Boolean(freshIdentity.sessionId && freshIdentity.sessionId !== firstIdentity.sessionId)).toBe(true);
       const persistedKeysResponse = await request.get(
         `${backendUrl}/api/platform/api-keys`,
@@ -158,7 +158,7 @@ test.describe('hosted WorkOS session lifecycle', () => {
     const revokedMe = await request.get(`${backendUrl}/api/auth/me`, {
       headers: { Authorization: `Bearer ${revocationToken}` },
     });
-    expect(revokedMe.status()).toBe(401);
+    await requireApplicationDenial(revokedMe, 401);
     } finally {
     await closeCredentialContext(revocationContext);
     }
@@ -171,9 +171,13 @@ test.describe('hosted WorkOS session lifecycle', () => {
           description: `Revoke synthetic WorkOS persistence key ${persistenceKeyId}; cleanup not confirmed.`,
         });
       }
+      let loginsClosed = true;
+      for (const token of new Set(tokens)) {
+        if (!await confirmDisposableLogout(request, backendUrl, token)) loginsClosed = false;
+      }
       const closed = await Promise.allSettled(contexts.map(closeCredentialContext));
-      if (closed.some(result => result.status === 'rejected')) {
-        test.info().annotations.push({ type: 'cleanup-required', description: 'A credential-bearing browser context did not close successfully.' });
+      if (!loginsClosed || (persistenceKeyId && !keyCleanedUp) || closed.some(result => result.status === 'rejected')) {
+        throw new Error('Cleanup of a disposable customer session, key or context is unconfirmed; reconcile without retrying.');
       }
     }
   });
@@ -188,6 +192,8 @@ test.describe('hosted WorkOS session lifecycle', () => {
     const { frontendOrigin, backendOrigin } = config;
     const contexts: BrowserContext[] = [];
     let stage = 'dispatcher readback';
+    let boardPairs: Set<string> | undefined;
+    let primary: { id: string; organizationId: string; sessionId: string } | undefined;
     try {
       for (const surface of [
         { role: 'dispatcher', token: config.customerToken, path: '/dispatch', dataPath: '/api/dispatch/board' },
@@ -196,6 +202,11 @@ test.describe('hosted WorkOS session lifecycle', () => {
         stage = `${surface.role} readback`;
         const context = await newHostedWorkosContext(browser, config.accessCookies);
         contexts.push(context);
+        const identity = await getCaseJson(context.request, backendOrigin + '/api/auth/me', { Authorization: 'Bearer ' + surface.token });
+        if (surface.role === 'dispatcher') {
+          requirePersistenceActor(identity, fixtureOrganization);
+          primary = identity.data.user;
+        } else requireFleetDriver(identity, primary);
         const page = await context.newPage();
         // Use only a real disposable staging session, scoped to this origin.
         // Do not seed preview users, routes, or other local fixture data.
@@ -208,7 +219,16 @@ test.describe('hosted WorkOS session lifecycle', () => {
           page.goto(frontendOrigin + '/dispatch', { waitUntil: 'domcontentloaded', timeout: 30_000 }),
         ]);
         expect(data.status()).toBe(200);
+        const pairs = checkWorkspaceResponse(surface.role, data.status(), data.headers()['content-type'], await data.json(), boardPairs);
         await page.waitForURL(url => url.origin === frontendOrigin && url.pathname === surface.path);
+        const prefix = surface.role === 'dispatcher' ? '/route-runs/' : '/driver/route-runs/';
+        const visibleRoutes = page.locator('a[href^="' + prefix + '"]:visible');
+        await expect(visibleRoutes.first()).toBeVisible();
+        const rendered = new Set(await visibleRoutes.evaluateAll((links, prefix) =>
+          links.map(link => new URL((link as HTMLAnchorElement).href).pathname.slice(prefix.length)), prefix));
+        const renderedPairs = new Set([...pairs].filter(pair => rendered.has(JSON.parse(pair)[0])));
+        expect(renderedPairs.size).toBeGreaterThan(0);
+        if (surface.role === 'dispatcher') boardPairs = renderedPairs;
         if (surface.role === 'dispatcher') {
           await expect(page.getByTestId('dispatch-board-page')).toBeVisible();
         } else {

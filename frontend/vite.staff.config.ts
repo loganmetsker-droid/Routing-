@@ -7,7 +7,7 @@ import { assertProtectedProductionBuild, assertProtectedStagingBuild } from './s
 
 const staffRoot = path.resolve(__dirname, 'staff');
 const frontendRoot = __dirname;
-const assets = ['trovan-primary-lockup-crop.png'];
+const assets = ['trovan-half-script.png'];
 
 export default defineConfig(({ mode }) => {
   const staging = mode === 'staff-staging';

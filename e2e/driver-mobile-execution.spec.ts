@@ -116,8 +116,10 @@ test.describe('driver mobile execution flow', () => {
     await expect(page.getByRole('button', { name: /^Depart$/i })).toBeEnabled();
     await page.getByRole('button', { name: /^Depart$/i }).click();
 
-    await expect(page.getByText(/Departed. Next stop loaded/i)).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Route complete' }).first()).toBeVisible();
+    await expect(page.getByText('Departure recorded.', { exact: true })).toBeVisible();
+    // Preview explicitly closes this route. Real dispatch may still have
+    // follow-up work; its distinct state is covered by the live local rehearsal.
+    await expect(page.getByRole('heading', { level: 1, name: 'Route complete' })).toBeVisible();
     await expectNoHorizontalOverflow(page);
     expect(failedResponses).toEqual([]);
   });

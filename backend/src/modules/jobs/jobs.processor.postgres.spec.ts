@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { makeCargoConfirmation } from './cargo-confirmation';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type { Job as BullJob } from 'bull';
@@ -53,12 +54,20 @@ describe.skipIf(!url)('queued route assignment with isolated PostgreSQL', () => 
     const job = await db.getRepository(JobEntity).save({
       organizationId,
       customerName: 'Synthetic queued job',
+      routingRequirements: { load: { palletCount: 1, palletLengthIn: 36, palletWidthIn: 32,
+        palletHeightIn: 18, palletWeightLb: 70, stackable: false } },
       status: 'unscheduled',
       pickupAddress: '100 Test Street', deliveryAddress: '200 Test Street',
       timeWindowStart: new Date('2030-01-01T10:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T11:00:00Z'),
     });
     const processor = new JobsProcessor(db.getRepository(JobEntity));
+    const persisted = await db.getRepository(JobEntity).findOneByOrFail({id:job.id});
+    persisted.cargoConfirmation = makeCargoConfirmation(persisted, randomUUID(), 'measured');
+    await db.getRepository(JobEntity).save(persisted);
+    route.routeData = { ...route.routeData, cargoInputs: { ...route.routeData?.cargoInputs, [job.id]:persisted.cargoConfirmation.fingerprint } };
+    route.jobIds = [...route.jobIds,job.id];
+    await db.getRepository(Route).save(route);
     const queued = { data: { jobId: job.id } } as BullJob;
     return { job, route, processor, queued };
   }
@@ -75,7 +84,7 @@ describe.skipIf(!url)('queued route assignment with isolated PostgreSQL', () => 
       await expect(f.processor.handleRouteAssignment(f.queued))
         .rejects.toThrow('synthetic queued job update failure');
       expect(await db.getRepository(Route).findOneByOrFail({ id: f.route.id }))
-        .toMatchObject({ jobIds: [], jobCount: 0 });
+        .toMatchObject({ jobIds: [f.job.id], jobCount: 0 });
       expect(await db.getRepository(JobEntity).findOneByOrFail({ id: f.job.id }))
         .toMatchObject({ assignedRouteId: null, status: 'unscheduled' });
     } finally {
@@ -89,7 +98,7 @@ describe.skipIf(!url)('queued route assignment with isolated PostgreSQL', () => 
     await expect(f.processor.handleRouteAssignment({ data: {} } as BullJob))
       .rejects.toThrow('Queued job ID is invalid');
     expect(await db.getRepository(Route).findOneByOrFail({ id: f.route.id }))
-      .toMatchObject({ jobIds: [], jobCount: 0 });
+      .toMatchObject({ jobIds: [f.job.id], jobCount: 0 });
     expect(await db.getRepository(JobEntity).findOneByOrFail({ id: f.job.id }))
       .toMatchObject({ assignedRouteId: null, status: 'unscheduled' });
   });
@@ -100,7 +109,7 @@ describe.skipIf(!url)('queued route assignment with isolated PostgreSQL', () => 
       status: 'suspended', version: 1, reason: 'Synthetic manual suspension', changedAt: new Date() });
     await expect(f.processor.handleRouteAssignment(f.queued)).rejects.toThrow('Customer service is unavailable');
     expect(await db.getRepository(Route).findOneByOrFail({ id: f.route.id }))
-      .toMatchObject({ jobIds: [], jobCount: 0 });
+      .toMatchObject({ jobIds: [f.job.id], jobCount: 0 });
     expect(await db.getRepository(JobEntity).findOneByOrFail({ id: f.job.id }))
       .toMatchObject({ assignedRouteId: null, status: 'unscheduled' });
   });
@@ -124,7 +133,7 @@ describe.skipIf(!url)('queued route assignment with isolated PostgreSQL', () => 
       await runner.commitTransaction();
       await expect(assignment).rejects.toThrow('Customer service is unavailable');
       expect(await db.getRepository(Route).findOneByOrFail({ id: f.route.id }))
-        .toMatchObject({ jobIds: [], jobCount: 0 });
+        .toMatchObject({ jobIds: [f.job.id], jobCount: 0 });
       expect(await db.getRepository(JobEntity).findOneByOrFail({ id: f.job.id }))
         .toMatchObject({ assignedRouteId: null, status: 'unscheduled' });
     } finally {

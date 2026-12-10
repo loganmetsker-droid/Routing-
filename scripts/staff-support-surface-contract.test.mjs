@@ -17,7 +17,13 @@ import {
 
 test('current backend entry points match the frozen inventory and narrow support allowlist', () => {
   const surfaces = verifyRepositorySurfaceContract();
-  assert.equal(surfaces.length, 258);
+  assert.equal(surfaces.length, 261);
+  const cargo = surfaces.filter(({ route }) => route.startsWith('GET jobs/cargo-profiles') ||
+    route === 'POST jobs/cargo-profiles' || route === 'POST jobs/:id/confirm-cargo');
+  assert.deepEqual(cargo.map(({ route }) => route).sort(),
+    ['GET jobs/cargo-profiles', 'POST jobs/:id/confirm-cargo', 'POST jobs/cargo-profiles']);
+  assert.ok(cargo.every(({ file, id }) => file.endsWith('/jobs/jobs.controller.ts') &&
+    !APPROVED_SUPPORT_WRITE_IDS.includes(id)));
   assert.equal(surfaceDigest(surfaces), INVENTORIED_SURFACE_SHA256);
   assert.deepEqual(
     surfaces.filter(({ kind, file }) => kind === 'HTTP_WRITE' &&

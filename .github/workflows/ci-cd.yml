@@ -107,6 +107,9 @@ jobs:
       - name: Verify raw website and login metadata
         run: npm run verify:site-build
 
+      - name: Verify the customer job template and downloadable launch docket agree
+        run: python3 scripts/test_launch_job_template.py -v
+
       - name: Build the Render backend image from monorepo root
         run: docker build -f backend/Dockerfile.render -t trovan-render-backend:ci .
 

@@ -1,6 +1,7 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { JobPriority, JobStatus, type Job } from './entities/job.entity';
 import { JobsService } from './jobs.service';
+import { confirmedTestJob } from '../../../test/fixtures/confirmed-cargo';
 import { MAX_JOBS_PER_IMPORT } from './dto/import-jobs.dto';
 import { Organization } from '../organizations/entities/organization.entity';
 import { OrganizationServiceAccess } from '../organizations/entities/organization-service-access.entity';
@@ -123,7 +124,7 @@ describe('JobsService organization scoping', () => {
   for (const field of ['customerId', 'assignedRouteId'] as const) {
     for (const target of ['foreign', 'missing', 'own']) {
       it(`checks ${field} ownership before any update side effects (${target})`, async () => {
-        const original = { id: 'job-1', organizationId: 'org-1', customerName: 'Own job',
+        const original = { ...confirmedTestJob('job-1','org-1'), customerName: 'Own job',
           deliveryAddress: 'One St', status: JobStatus.PENDING, priority: JobPriority.NORMAL, revision: 1 };
         const jobs = createJobRepo([original]);
         const references = createCustomerRepo([

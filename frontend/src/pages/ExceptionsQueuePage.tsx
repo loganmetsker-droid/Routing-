@@ -38,7 +38,8 @@ import {
   useRouteRunsQuery,
   useUpdateExceptionMutation,
 } from '../features/dispatch/api/routeRunsApi';
-import { extractRoutePolyline } from '../features/dispatch/utils/routeMap';
+import { routeLine } from '../features/dispatch/utils/routeMap';
+import { operationalRouteColors } from '../components/maps/fleetIdentity';
 import {
   estimateTrailerLoadFit,
   formatConstraintLabel,
@@ -162,7 +163,8 @@ function buildRouteMap(routeRun?: RouteRunRecord) {
     ? ((routeRun.routeData as { route?: Array<Record<string, unknown>> | undefined } | null)?.route ?? [])
     : [];
 
-  const polyline = extractRoutePolyline(routeRun as any).map(([lat, lng]) => [lng, lat] as [number, number]);
+  const line = routeLine(routeRun as any);
+  const polyline = line.points.map(([lat, lng]) => [lng, lat] as [number, number]);
   const stops = routeStops
     .map((stop) => {
       const latitude = typeof stop.latitude === 'number' ? stop.latitude : null;
@@ -184,12 +186,12 @@ function buildRouteMap(routeRun?: RouteRunRecord) {
   return [
     {
       id: routeRun.id,
-      color: trovanColors.copper[500],
+      color: operationalRouteColors([routeRun]).get(routeRun.id)!,
       status: String(routeRun.workflowStatus || routeRun.status || 'planned'),
       totalDistanceKm: routeRun.totalDistanceKm ?? undefined,
       totalDurationMinutes: routeRun.totalDurationMinutes ?? undefined,
       jobCount: routeRun.jobCount ?? stops.length,
-      polyline: polyline.length ? { coordinates: polyline } : undefined,
+      polyline: polyline.length ? { coordinates: polyline, kind: line.kind } : undefined,
       stops,
     },
   ];

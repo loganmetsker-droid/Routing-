@@ -1,4 +1,6 @@
 import { Processor, Process } from '@nestjs/bull';
+import { hasConfirmedCargo } from './cargo-confirmation';
+import { cargoBlocker } from '../dispatch/operational-cargo';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bull';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -111,6 +113,7 @@ export class JobsProcessor {
         };
       }
 
+      if (!hasConfirmedCargo(queuedJob)) return { success: false, jobId: queuedJob.id, reason: 'cargo-confirmation-required' };
       const candidateRoutes = await routes.find({
         where: { organizationId: queuedJob.organizationId },
         order: { createdAt: 'ASC' },
@@ -119,6 +122,8 @@ export class JobsProcessor {
         .filter((route) =>
           route.organizationId === queuedJob.organizationId &&
           [RouteStatus.PLANNED, RouteStatus.ASSIGNED].includes(route.status) &&
+          route.jobIds?.includes(queuedJob.id) &&
+          !cargoBlocker(queuedJob, route.routeData?.cargoInputs) &&
           hasVerifiedRoadNetworkRouteEvidence(route.routeData),
         )
         .sort((left, right) => (left.jobCount || left.jobIds?.length || 0) - (right.jobCount || right.jobIds?.length || 0));
@@ -135,13 +140,13 @@ export class JobsProcessor {
         lock: { mode: 'pessimistic_write' },
       });
       if (!targetRoute || ![RouteStatus.PLANNED, RouteStatus.ASSIGNED].includes(targetRoute.status) ||
-        !hasVerifiedRoadNetworkRouteEvidence(targetRoute.routeData)) {
+        !targetRoute.jobIds?.includes(queuedJob.id) || !hasVerifiedRoadNetworkRouteEvidence(targetRoute.routeData) ||
+        cargoBlocker(queuedJob, targetRoute.routeData?.cargoInputs)) {
         return { success: false, jobId: queuedJob.id, reason: 'no-open-route-available' };
       }
 
-      const nextJobIds = Array.from(new Set([...(targetRoute.jobIds || []), queuedJob.id]));
-      targetRoute.jobIds = nextJobIds;
-      targetRoute.jobCount = nextJobIds.length;
+      // Reconcile only membership already present in the solved route; never append a new stop here.
+      targetRoute.jobCount = targetRoute.jobIds.length;
       await routes.save(targetRoute);
 
       queuedJob.assignedRouteId = targetRoute.id;

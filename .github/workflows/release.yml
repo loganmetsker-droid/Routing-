@@ -161,6 +161,12 @@ jobs:
       - name: Require hosted WorkOS browser inputs
         if: steps.release_plan.outputs.verify_staging == 'true'
         env:
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ vars.TROVAN_STAGING_ACCESS_ORIGINS }}
+          TROVAN_REQUIRE_HOSTED_PERSISTENCE: 'true'
+          TROVAN_ALLOW_STAGING_PERSISTENCE_WRITES: ${{ vars.TROVAN_ALLOW_STAGING_PERSISTENCE_WRITES }}
+          STAGING_FIXTURE_PRIMARY_ORG_ID: ${{ vars.STAGING_FIXTURE_PRIMARY_ORG_ID }}
           PLAYWRIGHT_BASE_URL: ${{ vars.FRONTEND_URL }}
           PLAYWRIGHT_SKIP_WEBSERVER: 'true'
           LAUNCH_AUDIT_API_URL: ${{ vars.BACKEND_URL }}
@@ -462,8 +468,16 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Run authenticated hosted Playwright gate
+        id: hosted_customer
         if: steps.release_plan.outputs.verify_staging == 'true'
         env:
+          TROVAN_H04_CI_RECEIPT: 'true'
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ vars.TROVAN_STAGING_ACCESS_ORIGINS }}
+          TROVAN_REQUIRE_HOSTED_PERSISTENCE: 'true'
+          TROVAN_ALLOW_STAGING_PERSISTENCE_WRITES: ${{ vars.TROVAN_ALLOW_STAGING_PERSISTENCE_WRITES }}
+          STAGING_FIXTURE_PRIMARY_ORG_ID: ${{ vars.STAGING_FIXTURE_PRIMARY_ORG_ID }}
           PLAYWRIGHT_BASE_URL: ${{ vars.FRONTEND_URL }}
           PLAYWRIGHT_SKIP_WEBSERVER: 'true'
           LAUNCH_AUDIT_API_URL: ${{ vars.BACKEND_URL }}
@@ -477,11 +491,33 @@ jobs:
           TROVAN_STAGING_CUSTOMER_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_CUSTOMER_ACCESS_SESSION }}
           TROVAN_STAGING_API_ACCESS_SESSION: ${{ secrets.TROVAN_STAGING_API_ACCESS_SESSION }}
           PLAYWRIGHT_OUTPUT_DIR: .tmp/launch-audit/hosted-results
-        run: npm run test:e2e -- e2e/workos-hosted.spec.ts --project=chromium
+        run: npm run test:e2e -- e2e/workos-hosted.spec.ts e2e/live-persistence.spec.ts --project=chromium
+
+      - name: Prepare redacted H04 reconciliation receipt
+        id: h04_receipt
+        if: "!cancelled() && steps.release_plan.outputs.verify_staging == 'true' && (steps.hosted_customer.outcome == 'success' || steps.hosted_customer.outcome == 'failure')"
+        env:
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_H04_CI_RECEIPT: 'true'
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          H04_BROWSER_OUTCOME: ${{ steps.hosted_customer.outcome }}
+        run: node scripts/retain-hosted-h04-receipt.mjs
+
+      - name: Retain redacted H04 reconciliation receipt
+        if: "!cancelled() && steps.release_plan.outputs.verify_staging == 'true' && steps.h04_receipt.outputs.ready == 'true'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-h04-${{ inputs.release_sha }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: release-evidence/h04/staging-h04.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Run hosted staff WorkOS gate
         if: steps.release_plan.outputs.verify_staging == 'true'
         env:
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ vars.TROVAN_STAGING_ACCESS_ORIGINS }}
+          STAGING_FIXTURE_PRIMARY_ORG_ID: ${{ vars.STAGING_FIXTURE_PRIMARY_ORG_ID }}
           PLAYWRIGHT_BASE_URL: ${{ vars.FRONTEND_URL }}
           PLAYWRIGHT_SKIP_WEBSERVER: 'true'
           LAUNCH_AUDIT_API_URL: ${{ vars.BACKEND_URL }}

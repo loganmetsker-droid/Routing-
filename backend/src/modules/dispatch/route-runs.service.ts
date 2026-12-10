@@ -54,6 +54,7 @@ import { NotificationDelivery } from '../notifications/entities/notification-del
 import { AccessCodeCryptoService } from '../../common/security/access-code-crypto.service';
 import { NoticeServiceVersionChangedError, PublicTrackingLifetimeService, TimedNoticeIneligibleError } from './services/public-tracking-lifetime.service';
 import { assertRouteOperationallyVerified, hasVerifiedRoadNetworkRouteEvidence } from './route-quality';
+import { cargoBlocker } from './operational-cargo';
 import { hasDrawableSignature } from './signature-proof';
 import { reconcileRouteCompletion } from './route-completion';
 import { PROOF_UPLOAD_OPTIONS } from '../../common/files/proof-upload-options';
@@ -751,10 +752,41 @@ export class RouteRunsService {
     });
   }
 
+  private isOutstandingStop(stop: RouteRunStop) {
+    return !['SKIPPED', 'FAILED', 'RESCHEDULED', 'SERVICED'].includes(stop.status);
+  }
+
+  private cargoJobIds(route: Route, stops: RouteRunStop[]) {
+    // Removed jobs retain a SKIPPED stop for audit. Only outstanding stops
+    // participate in the operational cargo gate alongside the active manifest.
+    return [...new Set([...(route.jobIds || []), ...stops.filter((stop) => this.isOutstandingStop(stop)).map((stop) => stop.jobId)])];
+  }
+
+  private async loadCargoJobs(
+    routes: Route[], stopsByRoute: Record<string, RouteRunStop[]>, manager?: EntityManager, lock = false,
+  ) {
+    const idsByOrganization = new Map<string, Set<string>>();
+    for (const route of routes) {
+      if (!route.organizationId) continue;
+      const ids = idsByOrganization.get(route.organizationId) || new Set<string>();
+      for (const id of this.cargoJobIds(route, stopsByRoute[route.id] || [])) {
+        if (id) ids.add(id);
+      }
+      if (ids.size) idsByOrganization.set(route.organizationId, ids);
+    }
+    const where = [...idsByOrganization].map(([organizationId, ids]) => ({ organizationId, id: In([...ids]) }));
+    if (!where.length) return new Map<string, Job>();
+    const repo = manager?.getRepository(Job) || this.jobs;
+    const jobs = repo ? await repo.find({ where: where.length === 1 ? where[0] : where,
+      order: { id: 'ASC' }, ...(lock ? { lock: { mode: 'pessimistic_read' as const } } : {}) }) : [];
+    return new Map(jobs.map((job) => [job.id, job]));
+  }
+
   private buildDispatchReadiness(
     route: Route,
     stops: RouteRunStop[],
     exceptions: DispatchException[],
+    cargoJobs: Map<string, Job>,
   ): DispatchReadiness {
     const blockers: DispatchReadiness['blockers'] = [];
     const routeId = route.id;
@@ -796,13 +828,25 @@ export class RouteRunsService {
       });
     }
 
-    if (stops.length === 0) {
+    if (!stops.some((stop) => this.isOutstandingStop(stop))) {
       blockers.push({
         code: 'NO_STOPS',
         message: 'Add at least one stop before dispatch.',
         severity: 'blocking',
         routeId,
       });
+    }
+
+    const manifest = new Set(route.jobIds || []);
+    for (const id of this.cargoJobIds(route, stops)) {
+      if (!manifest.has(id)) {
+        blockers.push({ code: 'ROUTE_STOP_JOB_SET_CHANGED',
+          message: 'Review the active stop manifest before dispatch.', jobId: id, severity: 'blocking', routeId });
+      }
+      const job = cargoJobs.get(id);
+      const cargo = cargoBlocker(job && job.organizationId === route.organizationId ? job : undefined,
+        route.routeData?.cargoInputs);
+      if (cargo) blockers.push({ ...cargo, jobId: id, severity: 'blocking', routeId });
     }
 
     exceptions
@@ -834,7 +878,8 @@ export class RouteRunsService {
       where: this.exceptionRouteWhere(route.id, route.organizationId || actor?.organizationId),
     });
 
-    const readiness = this.buildDispatchReadiness(route, stops, exceptions);
+    const jobs = await this.loadCargoJobs([route], { [route.id]: stops }, manager, true);
+    const readiness = this.buildDispatchReadiness(route, stops, exceptions, jobs);
     if (route.driverId) {
       const organizationId = route.organizationId || actor?.organizationId;
       const driver = organizationId
@@ -1217,6 +1262,7 @@ export class RouteRunsService {
       },
       {},
     );
+    const cargoJobs = await this.loadCargoJobs(routes, stopsByRoute);
     const dispatchReadiness = Object.fromEntries(
       routes.map((route) => [
         route.id,
@@ -1224,6 +1270,7 @@ export class RouteRunsService {
           route,
           stopsByRoute[route.id] || [],
           exceptionsByRoute[route.id] || [],
+          cargoJobs,
         ),
       ]),
     );
@@ -1327,7 +1374,8 @@ export class RouteRunsService {
       proofArtifacts,
       notificationDeliveries,
       messages,
-      dispatchReadiness: this.buildDispatchReadiness(route, stops, exceptions),
+      dispatchReadiness: this.buildDispatchReadiness(route, stops, exceptions,
+        await this.loadCargoJobs([route], { [route.id]: stops }, manager)),
     };
   }
 
@@ -2398,11 +2446,9 @@ export class RouteRunsService {
         actor,
         manager,
       );
-      const completedStops = stops.filter((stop) =>
-        ['SERVICED', 'FAILED', 'SKIPPED'].includes(stop.status),
-      ).length;
+      const completedStops = stops.filter((stop) => TERMINAL_STOP_STATUSES.has(stop.status)).length;
       const nextStop =
-        presentedStops.find((stop) => !['SERVICED', 'FAILED', 'SKIPPED'].includes(stop.status)) ||
+        presentedStops.find((stop) => !TERMINAL_STOP_STATUSES.has(stop.status)) ||
         null;
       const vehicle = await this.getRouteVehicle(route, manager);
 

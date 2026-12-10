@@ -1052,7 +1052,7 @@ export default function StaffPortalPage({ onSignOut }: { onSignOut: () => void }
 
   return <Box sx={{ minHeight: '100vh', bgcolor: '#FBFAF7', color: '#303937', fontFamily: trovanTypography.uiFontFamily }}>
     <Box component="header" sx={{ bgcolor: '#08131E', color: 'white', px: { xs: 2, md: 6 }, py: 1.3, display: 'flex', alignItems: 'center', gap: 4, minHeight: 80 }}>
-      <Box component="img" src={trovanBrandAssets.primaryLockupCrop} alt="Trovan" sx={{ width: 165, maxHeight: 56, objectFit: 'contain' }} />
+      <Box component="img" src={trovanBrandAssets.halfScript} alt="Trovan" sx={{ width: 144, height: 37, objectFit: 'contain' }} />
       <Typography fontWeight={700} sx={{ display: { xs: 'none', sm: 'block' } }}>Company operations</Typography>
       <Typography variant="body2" sx={{ color: '#C4CDC9', ml: 'auto', display: { xs: 'none', sm: 'block' } }}>Trovan staff</Typography>
       <Button size="small" onClick={onSignOut} sx={{ color: '#E8EFEC', ml: { xs: 'auto', sm: 0 }, whiteSpace: 'nowrap', textTransform: 'none' }}>Sign out</Button>

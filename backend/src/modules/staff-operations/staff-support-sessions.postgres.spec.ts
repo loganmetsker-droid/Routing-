@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { confirmedTestJob, testCargoInputs } from '../../../test/fixtures/confirmed-cargo';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
@@ -104,12 +105,13 @@ describe.skipIf(!url)('staff support-session persistence with isolated PostgreSQ
     const driver = await db.getRepository(Driver).save({ organizationId: f.customer.id,
       firstName: 'Test', lastName: 'Driver', email: `${randomUUID()}@example.test`, phone: '555-0101',
       licenseNumber: `TEST-${randomUUID()}`, licenseExpiryDate: new Date('2031-01-01') });
-    const job = await db.getRepository(Job).save({ organizationId: f.customer.id,
+    const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), f.customer.id),
       customerName: 'Synthetic assignment job', pickupAddress: 'Synthetic pickup',
       deliveryAddress: 'Synthetic delivery', timeWindowStart: new Date('2030-01-01T12:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T14:00:00Z') });
     const route = await db.getRepository(Route).save({ organizationId: f.customer.id,
-      vehicleId: vehicle.id, jobIds: [job.id], jobCount: 1, routeData: verifiedRouteData });
+      vehicleId: vehicle.id, jobIds: [job.id], jobCount: 1, routeData: {
+        ...verifiedRouteData, cargoInputs: testCargoInputs([job.id], f.customer.id) } });
     const started = await f.service.start(f.actor.id, f.auth.id, input(f.customer.id));
     const dto = { driverId: driver.id, expectedUpdatedAt: route.updatedAt.toISOString() };
     return { vehicle, driver, job, route, started, dto };

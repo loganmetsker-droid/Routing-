@@ -180,11 +180,15 @@ export type DispatchReadinessBlocker = {
     | 'NO_STOPS'
     | 'OPEN_EXCEPTION'
     | 'ROUTE_NOT_EDITABLE'
+    | 'CARGO_CONFIRMATION_REQUIRED'
+    | 'CARGO_REOPTIMIZATION_REQUIRED'
+    | 'ROUTE_STOP_JOB_SET_CHANGED'
     | 'ROUTE_QUALITY_NOT_DISPATCHABLE';
   message: string;
   severity: 'blocking';
   routeId: string;
   exceptionId?: string | null;
+  jobId?: string;
 };
 
 export type DispatchReadiness = {

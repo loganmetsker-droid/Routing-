@@ -48,8 +48,9 @@ export class JobsController {
   ) {}
 
   private maskJob(job: Job): Job {
+    const {cargoConfirmation: _receipt, ...visible} = job;
     return {
-      ...job,
+      ...visible,
       routingRequirements: this.accessCodes.mask(job.routingRequirements),
     } as Job;
   }
@@ -101,6 +102,24 @@ export class JobsController {
   ): Promise<{ jobs: Job[] }> {
     return this.jobsService.findAll(status, priority, undefined, undefined, undefined, req.user)
       .then((jobs) => ({ jobs: jobs.map((job) => this.maskJob(job)) }));
+  }
+
+  @Get('cargo-profiles')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
+  async cargoProfiles(@Req() req: AuthenticatedRequest) {
+    return { profiles: await this.jobsService.listCargoProfiles(req.user) };
+  }
+
+  @Post('cargo-profiles')
+  @Roles('OWNER', 'ADMIN')
+  async approveCargoProfile(@Req() req: AuthenticatedRequest, @Body() body: Record<string,unknown>) {
+    return {profile: await this.jobsService.approveCargoProfile(body,req.user)};
+  }
+
+  @Post(':id/confirm-cargo')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
+  async confirmCargo(@Req() req: AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,@Body() body:Record<string,unknown>) {
+    return {job:this.maskJob(await this.jobsService.confirmCargo(id,body,req.user))};
   }
 
   @Get('statistics')

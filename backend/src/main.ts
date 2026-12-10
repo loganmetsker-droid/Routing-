@@ -173,7 +173,7 @@ async function bootstrap() {
       'x-request-id',
       'x-trovan-support-capability',
     ],
-    exposedHeaders: ['x-request-id'],
+    exposedHeaders: ['x-request-id', 'Content-Disposition'],
   });
 
   const swaggerEnabled = isSwaggerEnabled();

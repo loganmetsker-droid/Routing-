@@ -9,6 +9,7 @@ import { getTrovanDataMode, usesPreviewDataMode } from './services/dataMode';
 import './services/api.preview';
 import { installGlobalClientErrorReporting } from './services/clientErrorReporting';
 import { shouldRetryApiQuery } from './services/apiClient';
+import { protectCustomerCache } from './services/customerSessionBoundary';
 
 const LOCAL_DEMO_AUTH_TOKEN = 'preview-auth-bypass';
 const LOCAL_PREVIEW_PORT = '5186';
@@ -52,6 +53,8 @@ const queryClient = new QueryClient({
     },
   },
 });
+const unbindSession = protectCustomerCache(queryClient, window);
+if (import.meta.hot) import.meta.hot.dispose(unbindSession);
 
 if ('serviceWorker' in navigator && import.meta.env.PROD && !isLocalPreviewHost()) {
   window.addEventListener('load', () => {

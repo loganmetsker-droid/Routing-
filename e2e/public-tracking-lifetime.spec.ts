@@ -73,3 +73,15 @@ test('an unresponsive refresh cannot leave old coordinates on screen indefinitel
   await page.clock.fastForward(21_000);
   await expect(page.getByText('39.750', { exact: false })).toHaveCount(0);
 });
+test('a public link never consumes fleet map tiles, even while a location is shared', async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', r => {
+    const host = new URL(r.url()).hostname;
+    if (/(^|\.)(arcgis\.com|arcgisonline\.com|cartocdn\.com)$/.test(host)) requests.push(host);
+  });
+  await page.route('**/api/public/tracking/**', route => route.fulfill({ json: payload('active', '') }));
+  await page.goto('/track/synthetic-lifetime?dataMode=live');
+  await expect(page.getByText('39.750', {exact:false})).toBeVisible();
+  await expect(page.locator('.leaflet-container, .maplibregl-map')).toHaveCount(0);
+  expect(requests).toEqual([]);
+});

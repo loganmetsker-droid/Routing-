@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { confirmedTestJob, testCargoInputs } from '../../../test/fixtures/confirmed-cargo';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
@@ -76,13 +77,13 @@ describe.skipIf(!url)('legacy reroute service-off boundary with PostgreSQL', () 
       slug: `reroute-${organizationId}` });
     const vehicle = await db.getRepository(Vehicle).save({ organizationId, make: 'Synthetic', model: 'Reroute',
       year: 2026, licensePlate: randomUUID().slice(0, 18), currentLocation: { lat: 1, lng: 2 } });
-    const job = await db.getRepository(Job).save({ organizationId, customerName: 'Synthetic customer',
+    const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organizationId), customerName: 'Synthetic customer',
       pickupAddress: 'Synthetic pickup', deliveryAddress: 'Synthetic delivery',
       deliveryLocation: { lat: 3, lng: 4 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T12:00:00Z') });
     const route = await db.getRepository(Route).save({ organizationId, vehicleId: vehicle.id,
-      jobIds: [job.id], jobCount: 1, status, routeData: verifiedRouteData });
+      jobIds: [job.id], jobCount: 1, status, routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs([job.id], organizationId) } });
     await db.getRepository(Job).update(job.id, { assignedRouteId: route.id,
       status: status === 'in_progress' ? 'in_progress' : 'assigned' });
     const actor = { organizationId, userId: randomUUID(), email: 'dispatcher@example.test', roles: ['DISPATCHER'] };
@@ -470,13 +471,14 @@ describe.skipIf(!url)('legacy reroute service-off boundary with PostgreSQL', () 
 
   it('splits future jobs and their stops without orphaning either route', async () => {
     const f = await fixture();
-    const secondJob = await db.getRepository(Job).save({ organizationId: f.organizationId,
+    const secondJob = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), f.organizationId),
       customerName: 'Second synthetic customer', pickupAddress: 'Synthetic pickup',
       deliveryAddress: 'Synthetic delivery', deliveryLocation: { lat: 5, lng: 6 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T12:00:00Z'), assignedRouteId: f.route.id,
       status: 'in_progress' });
-    await db.getRepository(Route).update(f.route.id, { jobIds: [f.job.id, secondJob.id], jobCount: 2 });
+    await db.getRepository(Route).update(f.route.id, { jobIds: [f.job.id, secondJob.id], jobCount: 2,
+      routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs([f.job.id, secondJob.id], f.organizationId) } });
     const stops = await db.getRepository(Stop).save([f.job.id, secondJob.id].map((jobId, index) => ({
       organizationId: f.organizationId, routeId: f.route.id, jobId, jobStopId: randomUUID(),
       stopSequence: index + 1,

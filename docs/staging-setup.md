@@ -1,6 +1,8 @@
 # Assisted-Pilot Hosted Staging
 
-Staging mirrors the production topology: Cloudflare serves the frontend; Render hosts Postgres, Redis, the Nest backend, and the routing service. Automatic provider deploys are disabled. `.github/workflows/release.yml` deploys an explicit 40-character commit SHA.
+Target topology: Cloudflare serves the frontend; Render hosts Postgres, Redis, the Nest backend, and the routing service. Automatic provider deploys **must be disabled and checked in each provider**. `.github/workflows/release.yml` deploys an explicit 40-character commit SHA.
+
+Start with the [first-fleet staging decision sheet](runbooks/first-fleet-staging-decision.md) to separate reviewed source from live inventory, record the cost ceiling, and choose the **next single approval**. A green PR is not a staging release.
 
 ## Provisioning
 

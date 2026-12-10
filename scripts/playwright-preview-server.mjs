@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPlaywrightPreviewPlan, writePlaywrightPreviewMetadata } from './playwright-preview-plan.mjs';
+import { createPlaywrightPreviewPlan, writePlaywrightPreviewMetadata, isExpectedMock } from './playwright-preview-plan.mjs';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const previewPlan = createPlaywrightPreviewPlan(
@@ -66,13 +66,13 @@ function stopAll() {
   }
 }
 
-async function waitFor(url, label) {
+async function waitFor(url, label, accept = () => true) {
   const deadline = Date.now() + 120_000;
   let lastError = '';
   while (Date.now() < deadline) {
     try {
       const response = await fetch(url);
-      if (response.ok) {
+      if (response.ok && await accept(response)) {
         return;
       }
       lastError = `HTTP ${response.status}`;
@@ -103,7 +103,11 @@ process.on('SIGTERM', () => {
 });
 process.on('exit', stopAll);
 
-if (!(await isReachable(`${mockApiUrl}/health`))) {
+const mockHealth = await fetch(`${mockApiUrl}/health`, { signal: AbortSignal.timeout(3000) }).catch(() => null);
+if (mockHealth && (!mockHealth.ok || !(await isExpectedMock(mockHealth)))) {
+  throw new Error('Mock API port is occupied by a different service. Choose a dedicated test port.');
+}
+if (!mockHealth) {
   start('mock-api', process.execPath, ['scripts/mock-preview-api.mjs'], {
     env: {
       MOCK_API_PORT: mockApiPort,
@@ -111,7 +115,7 @@ if (!(await isReachable(`${mockApiUrl}/health`))) {
     },
   });
 
-  await waitFor(`${mockApiUrl}/health`, 'Mock preview API');
+  await waitFor(`${mockApiUrl}/health`, 'Mock preview API', isExpectedMock);
 }
 
 if (!(await isReachable(frontendUrl))) {

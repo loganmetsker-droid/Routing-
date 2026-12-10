@@ -46,6 +46,7 @@ import {
   useOrganizationInvitationsQuery,
   useOrganizationMembersQuery,
   useOrganizationsQuery,
+  invitationDeliveryFeedback,
   useRevokeOrganizationInvitationMutation,
   useUpdateCurrentOrganizationSettingsMutation,
 } from '../services/organizationsApi';
@@ -306,6 +307,7 @@ export default function SettingsPage() {
   );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [inviteFeedback, setInviteFeedback] = useState<ReturnType<typeof invitationDeliveryFeedback> | null>(null);
   const [lastApiKeySecret, setLastApiKeySecret] = useState<string | null>(null);
   const [lastWebhookSecret, setLastWebhookSecret] = useState<string | null>(null);
 
@@ -526,16 +528,17 @@ export default function SettingsPage() {
   const handleInvite = async () => {
     setError(null);
     setNotice(null);
+    setInviteFeedback(null);
     try {
-      await createInvitationMutation.mutateAsync({
+      const record = await createInvitationMutation.mutateAsync({
         email: inviteEmail,
         role: inviteRole,
       });
       setInviteEmail('');
       setInviteRole('VIEWER');
-      setNotice('Invitation created.');
-    } catch (err: unknown) {
-      setError(getErrorMessage(err, 'Failed to create invitation.'));
+      setInviteFeedback(invitationDeliveryFeedback(record));
+    } catch {
+      setInviteFeedback(invitationDeliveryFeedback(null));
     }
   };
 
@@ -1131,12 +1134,17 @@ export default function SettingsPage() {
                     Team members
                   </Typography>
                   <StatusPill
-                    label={`${members.length} members`}
-                    tone={members.length ? 'success' : 'warning'}
+                    label={organizationMembersQuery.isError ? 'Unavailable' : organizationMembersQuery.isLoading ? 'Loading…' : `${members.length} ${members.length === 1 ? 'member' : 'members'}`}
+                    tone={organizationMembersQuery.isSuccess && members.length ? 'success' : 'warning'}
                   />
                 </Stack>
+                {organizationMembersQuery.isError && (
+                  <Alert severity="warning" action={<Button color="inherit" onClick={() => void organizationMembersQuery.refetch()}>Retry members</Button>}>
+                    Could not verify the team roster.
+                  </Alert>
+                )}
                 <List disablePadding sx={{ mt: 1.5 }}>
-                  {members.map((member) => (
+                  {organizationMembersQuery.isSuccess && members.map((member) => (
                     <ListItem key={member.id} disableGutters sx={dividerItemSx}>
                       <ListItemText
                         primary={`${member.user?.displayName || member.user?.email || member.userId} • ${member.role}`}
@@ -1144,7 +1152,7 @@ export default function SettingsPage() {
                       />
                     </ListItem>
                   ))}
-                  {members.length === 0 ? (
+                  {organizationMembersQuery.isSuccess && members.length === 0 ? (
                     <ListItem disableGutters>
                       <ListItemText
                         primary="No organization members yet"
@@ -1163,6 +1171,9 @@ export default function SettingsPage() {
                     Invite teammate
                   </Typography>
                   <Stack spacing={1.25} sx={{ mt: 1.5 }}>
+                    {authConfig?.configured === false && <Typography variant="body2" color="text.secondary">
+                      WorkOS is not configured. You can record a request here, but no invitation email will be sent.
+                    </Typography>}
                     <TextField
                       label="Email"
                       value={inviteEmail}
@@ -1185,17 +1196,23 @@ export default function SettingsPage() {
                       onClick={handleInvite}
                       disabled={!inviteEmail.trim() || createInvitationMutation.isPending}
                     >
-                      Send invitation
+                      {authConfig?.configured === false ? 'Record invitation' : 'Send invitation'}
                     </Button>
+                    {inviteFeedback && <Alert severity={inviteFeedback.severity}>{inviteFeedback.message}</Alert>}
                   </Stack>
                 </SurfacePanel>
 
                 <SurfacePanel variant="panel">
                   <Typography variant="h5" component="div">
-                    Pending invitations
+                    Invitation records
                   </Typography>
+                  {organizationInvitationsQuery.isError && (
+                    <Alert severity="warning" action={<Button color="inherit" onClick={() => void organizationInvitationsQuery.refetch()}>Retry invitations</Button>}>
+                      Could not verify pending invitations.
+                    </Alert>
+                  )}
                   <List disablePadding sx={{ mt: 1.5 }}>
-                    {invitations.map((invitation) => (
+                    {organizationInvitationsQuery.isSuccess && invitations.map((invitation) => (
                       <ListItem
                         key={invitation.id}
                         disableGutters
@@ -1208,7 +1225,8 @@ export default function SettingsPage() {
                                 setError(null);
                                 try {
                                   await revokeInvitationMutation.mutateAsync(invitation.id);
-                                  setNotice('Invitation revoked.');
+                                  setInviteFeedback(null);
+                                  setNotice('Invitation record revoked in Trovan.');
                                 } catch (err: unknown) {
                                   setError(getErrorMessage(err, 'Failed to revoke invitation.'));
                                 }
@@ -1221,15 +1239,15 @@ export default function SettingsPage() {
                       >
                         <ListItemText
                           primary={`${invitation.email} • ${invitation.role}`}
-                          secondary={`${invitation.provider} • ${invitation.status}${invitation.lastError ? ` • ${invitation.lastError}` : ''}`}
+                          secondary={invitationDeliveryFeedback(invitation).message}
                         />
                       </ListItem>
                     ))}
-                    {invitations.length === 0 ? (
+                    {organizationInvitationsQuery.isSuccess && invitations.length === 0 ? (
                       <ListItem disableGutters>
                         <ListItemText
                           primary="No invitations yet"
-                          secondary="WorkOS invitations created here will appear with provider status and acceptance metadata."
+                          secondary="Invitation records are separate from delivery and team membership."
                         />
                       </ListItem>
                     ) : null}

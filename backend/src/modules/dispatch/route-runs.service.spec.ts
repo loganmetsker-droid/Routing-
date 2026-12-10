@@ -1,4 +1,5 @@
 import { RouteRunsService } from './route-runs.service';
+import { confirmedTestJob, testCargoInputs } from '../../../test/fixtures/confirmed-cargo';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { Route } from './entities/route.entity';
 import { RouteAssignment } from './entities/route-assignment.entity';
@@ -80,6 +81,7 @@ describe('RouteRunsService', () => {
         getRepository: (entity: any) => {
           if (transactionRepositories.has(entity)) return transactionRepositories.get(entity);
           if (entity === Route) return repo;
+          if (entity === Job) return createRepo([]);
           if (entity === Driver) return {
             findOne: async ({ where }: any) => where.organizationId === 'org-1' && where.id === 'driver-1'
               ? { id: 'driver-1', organizationId: 'org-1', employmentStatus: 'active' }
@@ -415,11 +417,45 @@ describe('RouteRunsService', () => {
     expect((await service.getStopProofs('stop-1', actor)).proofs).toHaveLength(1);
   });
 
+  it.each(['dispatch', 'start'] as const)('rejects %s of unconfirmed or changed cargo before any webhook', async (action) => {
+    const org = 'org-1';
+    const job = confirmedTestJob('job-1', org);
+    const route = { id: 'route-cargo', organizationId: org, driverId: 'driver-1', vehicleId: 'vehicle-1',
+      jobIds: [job.id], status: 'planned', routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs([job.id], org) } };
+    const routes = createRepo([route]);
+    const stops = createRepo([{ id: 'stop-1', routeId: route.id, organizationId: org, jobId: job.id }]);
+    const exceptions = createRepo();
+    wireReadinessTransactions(routes, stops, exceptions);
+    const hook = jest.fn();
+    const service = new RouteRunsService(routes, stops, createRepo(), createRepo(), exceptions, createRepo(), audit);
+    Object.assign(service, { platformService: { dispatchWebhookEvent: hook } });
+    const attempt = () => action === 'dispatch' ? service.dispatchRoute(route.id, {}, { organizationId: org }) :
+      service.startRoute(route.id, { organizationId: org });
+    routes.transactionRepositories.set(Job, createRepo([{ ...job, cargoConfirmation: null }]));
+    await expect(attempt()).rejects.toMatchObject({ response: { blockers: expect.arrayContaining([
+      expect.objectContaining({ code: 'CARGO_CONFIRMATION_REQUIRED', jobId: job.id }),
+    ]) } });
+    const changed = confirmedTestJob(job.id, org, { quantity: 2 });
+    routes.transactionRepositories.set(Job, createRepo([changed]));
+    await expect(attempt()).rejects.toMatchObject({ response: { blockers: expect.arrayContaining([
+      expect.objectContaining({ code: 'CARGO_REOPTIMIZATION_REQUIRED', jobId: job.id }),
+    ]) } });
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(hook).not.toHaveBeenCalled();
+  });
+
   it('records audit entries for route and stop lifecycle transitions', async () => {
     audit.record.mockClear();
     const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'assigned', workflowStatus: 'ready_for_dispatch',
-      driverId: 'driver-1', vehicleId: 'vehicle-1', routeData: verifiedRouteData }]);
-    const routeRunStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1', status: 'DISPATCHED', stopSequence: 1 }]);
+      driverId: 'driver-1', vehicleId: 'vehicle-1', jobIds: ['job-1'],
+      routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs(['job-1'], 'org-1') } }]);
+    const job = confirmedTestJob('job-1', 'org-1', { assignedRouteId: 'route-1' });
+    routes.transactionRepositories.set(Job, Object.assign(createRepo([job]), {
+      createQueryBuilder: () => ({ where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(), setLock: jest.fn().mockReturnThis(), getMany: async () => [job],
+        update: jest.fn().mockReturnThis(), set: jest.fn().mockReturnThis(), execute: async () => ({ affected: 1 }) }),
+    }));
+    const routeRunStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', routeId: 'route-1', jobId: 'job-1', status: 'DISPATCHED', stopSequence: 1 }]);
     const assignments = createRepo();
     const events = createRepo();
     const exceptions = createRepo();
@@ -1098,7 +1134,8 @@ describe('RouteRunsService', () => {
         status: 'planned',
         workflowStatus: 'planned',
         actualStart: null,
-        routeData,
+        jobIds: ['job-1'],
+        routeData: { ...routeData, cargoInputs: testCargoInputs(['job-1'], 'org-1') },
       },
     ]);
     const routeRunStops = createRepo([
@@ -1113,6 +1150,7 @@ describe('RouteRunsService', () => {
       },
     ]);
     const messages = createRepo();
+    routes.transactionRepositories.set(Job, createRepo([confirmedTestJob('job-1', 'org-1')]));
     routes.transactionRepositories.set(RouteRunMessage, messages);
     const exceptions = createRepo();
     wireReadinessTransactions(routes, routeRunStops, exceptions);
@@ -1413,6 +1451,16 @@ describe('RouteRunsService', () => {
     expect(manifest.routes).toHaveLength(1);
     expect(manifest.routes[0].routeRun.id).toBe('route-1');
     expect(manifest.routes[0].latestTelemetry).toBeNull();
+    // Rescheduled is a recorded outcome for this run, not a new delivery or a
+    // pending driver action. The job's follow-up lifecycle is separate.
+    await routeRunStops.update({ id: 'stop-1' }, { status: 'RESCHEDULED' });
+    const remaining = await service.getDriverManifest({ userId: 'user-1', email: 'driver@example.com', organizationId: 'org-1', roles: ['DRIVER'] });
+    expect(remaining.routes[0].nextStop?.id).toBe('stop-2');
+    expect(remaining.routes[0].progress).toMatchObject({ completedStops: 1, remainingStops: 1 });
+    await routeRunStops.update({ id: 'stop-2' }, { status: 'SERVICED' });
+    const closed = await service.getDriverManifest({ userId: 'user-1', email: 'driver@example.com', organizationId: 'org-1', roles: ['DRIVER'] });
+    expect(closed.routes[0].nextStop).toBeNull();
+    expect(closed.routes[0].progress).toMatchObject({ completedStops: 2, remainingStops: 0 });
     expect(manifest.routes[0].stops[0].presentation.access.code).toBe('4821');
     expect(viewerDetail.stops[0].presentation.access).toBeNull();
     expect(ownerDetail.stops[0].presentation.access.code).toBe('4821');

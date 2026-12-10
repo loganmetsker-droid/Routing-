@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
@@ -8,7 +9,6 @@ import { chromium } from '@playwright/test';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const baseUrl = process.env.TRAINING_CAPTURE_BASE_URL || 'http://127.0.0.1:5185';
 const output = path.join(root, 'frontend/public/training/guides');
-const temp = path.join(root, 'tmp/training-guide-screenshots');
 const desktop = { width: 1280, height: 720 };
 const mobile = { width: 390, height: 720 };
 
@@ -21,6 +21,7 @@ const shots = [
   { key: 'vehicles-add', role: 'owner', route: '/vehicles', viewport: desktop, target: { kind: 'role', role: 'button', name: 'Add Vehicle', exact: true }, label: 'Click Add Vehicle' },
   { key: 'customers-add', role: 'owner', route: '/customers', viewport: desktop, target: { kind: 'role', role: 'button', name: 'Add Customer', exact: true }, label: 'Click Add Customer' },
   { key: 'jobs-import', role: 'owner', route: '/jobs', viewport: desktop, target: { kind: 'role', role: 'button', name: 'Import CSV', exact: true }, label: 'Click Import CSV' },
+  { key: 'jobs-review', role: 'owner', route: '/jobs?layout=list', viewport: desktop, target: { kind: 'role', role: 'textbox', name: 'Search jobs', exact: true }, label: 'Search for an imported stop' },
   { key: 'routing-exceptions', role: 'owner', route: '/routing', viewport: desktop, target: { kind: 'role', role: 'button', name: 'Exceptions only', exact: true }, label: 'Click Exceptions only' },
   { key: 'routing-selected', role: 'owner', route: '/routing', viewport: desktop, target: { kind: 'role', role: 'button', name: 'Selected route', exact: true }, label: 'Review the selected route' },
   { key: 'dispatch-attention', role: 'owner', route: '/dispatch', viewport: desktop, target: { kind: 'role', role: 'button', name: /Needs attention/ }, label: 'Review Needs attention' },
@@ -117,8 +118,10 @@ async function annotate(page, target, label) {
   await page.waitForTimeout(300);
 }
 
-async function capture(browser, shot) {
+async function capture(browser, shot, temp) {
   const context = await browser.newContext({ viewport: shot.viewport, colorScheme: 'light', deviceScaleFactor: 1 });
+  await context.route(/^https?:/, (route) => ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(route.request().url()).hostname)
+    ? route.continue() : route.abort('blockedbyclient'));
   const page = await context.newPage();
   await preparePage(page, shot.role);
   await visit(page, shot.route);
@@ -143,15 +146,19 @@ async function capture(browser, shot) {
 }
 
 async function main() {
-  const health = await fetch(baseUrl, { signal: AbortSignal.timeout(10_000) });
+  const target = new URL(baseUrl);
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname) || !['http:', 'https:'].includes(target.protocol)
+    || target.username || target.password || target.href !== target.origin + '/') throw new Error('Use a loopback preview origin only.');
+  const keys = new Set(process.argv.slice(2));
+  const selected = keys.size ? shots.filter(shot => keys.has(shot.key)) : shots;
+  if (keys.size && selected.length !== keys.size) throw new Error('Unknown training screenshot key.');
+  const health = await fetch(target.origin, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
   if (!health.ok) throw new Error(`Training capture server returned HTTP ${health.status}`);
-  rmSync(output, { recursive: true, force: true });
-  rmSync(temp, { recursive: true, force: true });
   mkdirSync(output, { recursive: true });
-  mkdirSync(temp, { recursive: true });
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || 'chrome', headless: true });
+  const temp = mkdtempSync(path.join(tmpdir(), 'trovan-guide-capture-'));
   try {
-    for (const shot of shots) await capture(browser, shot);
+    for (const shot of selected) await capture(browser, shot, temp);
   } finally {
     await browser.close();
     rmSync(temp, { recursive: true, force: true });

@@ -1,5 +1,6 @@
 import { expect, type Page, type APIRequestContext, type Browser, type BrowserContext } from '@playwright/test';
 import { requireHttpsOrigin } from '../../scripts/hosted-workos-config.mjs';
+import { requireApplicationDenial } from '../../scripts/hosted-fleet-cases.mjs';
 
 export { requireHttpsOrigin };
 
@@ -111,6 +112,22 @@ export function pinnedStagingRequest(request: APIRequestContext, configuredOrigi
     post: (url: string, options?: Parameters<APIRequestContext['fetch']>[1]) => send('POST', url, options),
     delete: (url: string, options?: Parameters<APIRequestContext['fetch']>[1]) => send('DELETE', url, options),
   };
+}
+
+export async function confirmDisposableLogout(request: ReturnType<typeof pinnedStagingRequest>, origin: string, issuedToken: string) {
+  const auth = { headers: { Authorization: 'Bearer ' + issuedToken } };
+  const me = origin + '/api/auth/me';
+  try {
+    const before = await request.get(me, auth);
+    if (before.status() === 401) await requireApplicationDenial(before, 401);
+    else {
+      if (before.status() !== 200 || !(await before.json())?.data?.user?.sessionId) return false;
+      const logout = await request.post(origin + '/api/auth/logout', auth);
+      if (![200, 201].includes(logout.status())) return false;
+      await requireApplicationDenial(await request.get(me, auth), 401);
+    }
+    return true;
+  } catch { return false; }
 }
 
 export async function cleanupPersistenceKey(
