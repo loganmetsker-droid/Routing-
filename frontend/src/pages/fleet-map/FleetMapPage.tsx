@@ -72,7 +72,10 @@ export default function FleetMapPage() {
       <Stack component="header" direction="row" flexWrap="wrap" useFlexGap gap={1.25} alignItems="center"
         justifyContent="space-between" sx={{ p: { xs: 1.5, md: 2 }, borderBottom: 1, borderColor: 'divider' }}>
         <Stack direction="row" spacing={1.5} alignItems="center">
-          <Box component="img" src={trovanBrandAssets.halfScript} alt="Trovan" sx={{ width: { xs: 72, md: 94 }, height: 30, objectFit: 'contain' }} />
+          <Box component="img" src={trovanBrandAssets.halfScript} alt="Trovan" sx={theme => ({
+            width: { xs: 72, md: 94 }, height: 30, objectFit: 'contain',
+            filter: theme.palette.mode === 'light' ? 'brightness(0.18)' : 'none',
+          })} />
           <Box sx={{ pl: 1.5, borderLeft: 1, borderColor: 'divider' }}><Typography component="h1" variant="h5">Fleet map</Typography>
           <Typography variant="body2" color="text.secondary">{usesPreviewDataMode(getTrovanDataMode()) ? 'Preview fleet · ' : ''}
             {data.reportCount} reporting {data.reportCount === 1 ? 'vehicle' : 'vehicles'} · Checked {new Date(query.dataUpdatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</Typography>

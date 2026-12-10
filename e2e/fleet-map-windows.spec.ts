@@ -116,7 +116,10 @@ for (const width of [1440, 898, 390]) for (const theme of ['light', 'dark']) {
     await page.goto('/fleet-map?dataMode=preview');
     await expect(page.getByRole('heading', { name: 'Fleet map', exact: true })).toBeVisible();
     const map = page.locator('.leaflet-container');
-    await expect(page.getByRole('img', { name: 'Trovan', exact: true })).toBeVisible();
+    const mark = page.getByRole('img', { name: 'Trovan', exact: true });
+    await expect(mark).toBeVisible();
+    await expect.poll(() => mark.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(778);
+    await expect(mark).toHaveCSS('filter', theme === 'light' ? 'brightness(0.18)' : 'none');
     expect((await map.boundingBox())?.height).toBeGreaterThan(300);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await expect(page.getByRole('button', { name: 'Daylight', exact: true })).toHaveAttribute('aria-pressed', 'true');
