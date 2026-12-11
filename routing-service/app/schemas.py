@@ -46,7 +46,9 @@ class VehicleInput(BaseModel):
     capacity_volume: float = 0
     capacity_pallet_positions: int = 0
     driver_id: Optional[str] = None
-    max_route_minutes: int = 480
+    # Seconds from plan_date, so simultaneous departures retain the old contract.
+    start_offset_seconds: int = Field(default=0, ge=0, le=2**31 - 1)
+    max_route_minutes: int = Field(default=480, ge=0, le=2**31 - 1)
 
 
 class StopInput(BaseModel):
@@ -93,6 +95,7 @@ class RouteStopOutput(BaseModel):
 
 class RouteOutput(BaseModel):
     vehicle_id: str
+    start_offset_seconds: int = 0
     ordered_stops: List[RouteStopOutput]
     total_distance_m: float
     total_duration_s: float

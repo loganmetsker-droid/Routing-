@@ -105,9 +105,15 @@ export async function importAndRead(browser, stack, { downloadTemplate = false }
     const reader = await signIn(browser, stack);
     assert.notEqual(reader.sessionId, writer.sessionId);
     assert.equal(reader.organizationId, writer.organizationId);
-    const read = reader.page.waitForResponse(r => r.url() === api + '/api/jobs' && r.request().method() === 'GET');
     await reader.page.goto('/jobs');
-    const fetched = await read; assert.equal(fetched.status(), 200);
+    // Dashboard may already have prefetched Jobs. Reload the actual Jobs page
+    // in this independent session so the evidence is a network, not cache, read.
+    await expect(reader.page).toHaveURL(/\/jobs$/);
+    const [fetched] = await Promise.all([
+      reader.page.waitForResponse(r => r.url() === api + '/api/jobs' && r.request().method() === 'GET'),
+      reader.page.reload(),
+    ]);
+    assert.equal(fetched.status(), 200);
     const visible = (await fetched.json()).data.items;
     assert.deepEqual(visible.map(row => row.id).sort(), [...ids].sort());
     if (downloadTemplate) {

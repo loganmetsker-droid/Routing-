@@ -9,7 +9,7 @@ import {
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, FindOptionsWhere, In, IsNull, Repository } from 'typeorm';
+import { DataSource, EntityManager, FindOptionsWhere, In, IsNull, Raw, Repository } from 'typeorm';
 import { firstValueFrom } from 'rxjs';
 import {
   evaluateJobRoutingReadiness,
@@ -25,6 +25,8 @@ import {
   OptimizeResponse,
 } from '../dispatch/dto/routing-service.dto';
 import { Driver } from '../drivers/entities/driver.entity';
+import { Shift } from '../drivers/entities/shift.entity';
+import { fleetDay, laneShift, verifySolvedShift, type FleetDay, type LaneShift } from './planner-shift';
 import { Job, JobPriority, JobStatus } from '../jobs/entities/job.entity';
 import { JobStop } from '../jobs/entities/job-stop.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
@@ -428,16 +430,36 @@ export class PlanningService {
     return lockedVehicleByJobId;
   }
 
+  private async readFleetDay(organizationId: string, serviceDate: string, manager: EntityManager) {
+    const org = await manager.getRepository(Organization).findOne({
+      where: {id: organizationId}, select: {id: true, serviceTimezone: true},
+    });
+    if (!org) throw new BadRequestException('Fleet timezone is unavailable.');
+    // shift_date is a database DATE. Passing a JS Date here makes this comparison
+    // depend on the host timezone. Scope both sides of nullable vehicle associations.
+    const shiftDate = Raw(alias => alias + ' = CAST(:serviceDate AS date)', {serviceDate});
+    const shifts = await manager.getRepository(Shift).find({where: [
+      {shiftDate, driver: {organizationId}, vehicleId: IsNull()},
+      {shiftDate, driver: {organizationId}, vehicle: {organizationId}},
+    ], select: {id: true, driverId: true, vehicleId: true, status: true, scheduledStart: true, scheduledEnd: true}});
+    try {
+      return fleetDay(serviceDate, org.serviceTimezone, shifts);
+    } catch {
+      throw new BadRequestException('Cannot resolve the service date in the configured fleet timezone.');
+    }
+  }
+
   private buildPlannerOptimizeRequest(params: {
     depot: Depot;
-    serviceDate: string;
+    epoch: number;
+    windows: Map<string, LaneShift>;
     objective: OptimizationObjective;
     vehicles: Vehicle[];
     bundles: PlannedJobBundle[];
     groups: DraftGroupAllocation[];
     drivers: Driver[];
   }): OptimizeRequest {
-    const planDate = new Date(`${params.serviceDate}T08:00:00.000Z`);
+    const planDate = new Date(params.epoch);
     const driverById = new Map(params.drivers.map((driver) => [driver.id, driver]));
     const driverByVehicleId = new Map(
       params.groups.flatMap((group) =>
@@ -459,6 +481,7 @@ export class PlanningService {
       vehicles: params.vehicles.map((vehicle) => {
         const start = this.getPlannerVehicleCoordinates(vehicle, params.depot);
         const capacity = this.capacityForVehicle(vehicle);
+        const window = params.windows.get(vehicle.id)!;
         return {
           id: vehicle.id,
           start_lat: start.lat,
@@ -470,7 +493,8 @@ export class PlanningService {
           capacity_pallet_positions:
             evaluateVehicleLoadFit({ vehicle, jobs: [] }).limits.palletPositions || 0,
           driver_id: driverByVehicleId.get(vehicle.id)?.id || null,
-          max_route_minutes: capacity.maxShiftMinutes,
+          start_offset_seconds: (Date.parse(window.start) - params.epoch) / 1000,
+          max_route_minutes: (Date.parse(window.end) - Date.parse(window.start)) / 60000,
         };
       }),
       stops: params.bundles.map((bundle) => {
@@ -537,21 +561,44 @@ export class PlanningService {
     drivers: Driver[];
     lockedStops: Map<string, RoutePlanStop>;
   }): Promise<DraftPlanComputation> {
+    const day = await this.readFleetDay(params.plan.organizationId, params.plan.serviceDate, this.dataSource.manager);
     const groups = this.createDraftGroups(
       params.plan.id,
       params.availableVehicles,
       params.drivers,
+      day,
     );
+    const windows = new Map<string, LaneShift>();
+    for (const [i, group] of groups.entries()) {
+      const v = params.availableVehicles[i];
+      const shift = laneShift(day, v.id, group.entity.driverId ?? null, this.capacityForVehicle(v).maxShiftMinutes);
+      if (shift) windows.set(v.id, shift);
+    }
+    if (!windows.size) {
+      return {
+        groups: await this.routePlanGroups.save(groups.map(group => group.entity)), stops: [],
+        metrics: {routeCount: 0, assignedJobCount: 0, unassignedJobCount: params.bundles.length,
+          totalDistanceKm: 0, totalDurationMinutes: 0, vehicleShifts: {}},
+        warnings: params.bundles.map(({job}) => ({type: 'UNASSIGNED_JOB', jobId: job.id,
+          reasonCodes: ['NO_COMPATIBLE_SHIFT'], reason: 'No unambiguous scheduled driver and vehicle shift is available for this service date.'})),
+      };
+    }
+    const epoch = Math.min(...Array.from(windows.values(), w => Date.parse(w.start)));
     const request = this.buildPlannerOptimizeRequest({
       depot: params.depot,
-      serviceDate: params.plan.serviceDate,
+      epoch, windows,
       objective: params.objective,
-      vehicles: params.availableVehicles,
+      vehicles: params.availableVehicles.filter(v => windows.has(v.id)),
       bundles: params.bundles,
       groups,
       drivers: params.drivers,
     });
     const optimizeResponse = await this.callPlannerOptimizer(request, params.plan.organizationId);
+    for (const route of optimizeResponse.routes.filter(r => r.ordered_stops.length)) {
+      const shift = windows.get(route.vehicle_id);
+      if (!shift) throw new Error('Optimizer assigned work to an unavailable vehicle.');
+      verifySolvedShift(route, shift, epoch);
+    }
     const objectiveUsed = this.resolveOptimizationObjective(
       optimizeResponse.objective_used || params.objective,
     );
@@ -638,10 +685,12 @@ export class PlanningService {
               stopSequence,
               isLocked: Boolean(locked?.isLocked),
               plannedArrival:
+                (bundle.stops.length === 1 ? new Date(orderedStop.eta!) : null) ||
                 locked?.plannedArrival ||
                 stop.timeWindowStart ||
                 bundle.windowStart,
               plannedDeparture:
+                (bundle.stops.length === 1 ? new Date(Date.parse(orderedStop.eta!) + bundle.serviceMinutes * 60000) : null) ||
                 locked?.plannedDeparture ||
                 stop.timeWindowEnd ||
                 bundle.windowEnd,
@@ -681,6 +730,7 @@ export class PlanningService {
       groups: savedGroups,
       stops: planStops,
       metrics: {
+        vehicleShifts: Object.fromEntries(windows),
         routeCount: optimizeResponse.routes.filter(
           (route) => route.ordered_stops.length > 0,
         ).length,
@@ -791,6 +841,7 @@ export class PlanningService {
     routePlanId: string,
     availableVehicles: Vehicle[],
     drivers: Driver[],
+    day?: FleetDay,
   ): DraftGroupAllocation[] {
     const groups: DraftGroupAllocation[] = [];
     const availableDrivers = [...drivers];
@@ -798,6 +849,7 @@ export class PlanningService {
       const vehicle = availableVehicles[index];
       const driverIndex = vehicle
         ? availableDrivers.findIndex((candidate) =>
+            (!day || laneShift(day, vehicle.id, candidate.id, this.capacityForVehicle(vehicle).maxShiftMinutes)) &&
             evaluateVehicleLoadFit({
               vehicle,
               driver: candidate,
@@ -1050,6 +1102,31 @@ export class PlanningService {
     return 'Planner warning requires review';
   }
 
+  private async currentLaneShifts(plan: RoutePlan, groups: RoutePlanGroup[], manager: EntityManager) {
+    const solved = plan.metrics?.vehicleShifts;
+    const valid = new Map<string, LaneShift>();
+    if (!isObjectRecord(solved) || !groups.length) return valid;
+    let day: FleetDay;
+    try {
+      day = await this.readFleetDay(plan.organizationId, plan.serviceDate, manager);
+    } catch (error) {
+      if (error instanceof BadRequestException) return valid;
+      throw error;
+    }
+    const ids = groups.flatMap(g => g.vehicleId ? [g.vehicleId] : []);
+    const vehicles = ids.length ? await manager.getRepository(Vehicle).find({
+      where: {organizationId: plan.organizationId, id: In(ids)},
+    }) : [];
+    for (const group of groups) {
+      const vehicle = vehicles.find(v => v.id === group.vehicleId);
+      const previous = vehicle && solved[vehicle.id];
+      if (!vehicle || !isObjectRecord(previous)) continue;
+      const now = laneShift(day, vehicle.id, group.driverId ?? null, this.capacityForVehicle(vehicle).maxShiftMinutes);
+      if (now && Object.entries(now).every(([key, value]) => previous[key] === value)) valid.set(group.id, now);
+    }
+    return valid;
+  }
+
   private async buildPublishReadiness(routePlanId: string, actor?: Actor) {
     const { routePlan, groups, stops } = await this.getRoutePlan(routePlanId, actor);
     const plannedJobIds = Array.from(new Set(stops.map((stop) => stop.jobId)));
@@ -1060,6 +1137,15 @@ export class PlanningService {
       : [];
     const plannedJobById = new Map(plannedJobs.map((job) => [job.id, job]));
     const blockers: PublishBlocker[] = [];
+
+    if (verifiedRoadNetworkPlanProvenance(routePlan.warnings)) {
+      const used = groups.filter(group => stops.some(stop => stop.routePlanGroupId === group.id));
+      const current = await this.currentLaneShifts(routePlan, used, this.dataSource.manager);
+      for (const group of used) if (!current.has(group.id)) blockers.push({
+        code: 'SHIFT_REOPTIMIZATION_REQUIRED', severity: 'blocking', canAcceptRisk: false, groupId: group.id,
+        message: 'The current driver/vehicle shift does not match a verified solve. Reoptimize before publishing.',
+      });
+    }
 
     if (!groups.length || !stops.length) {
       blockers.push({
@@ -2623,9 +2709,12 @@ export class PlanningService {
         throw new ConflictException('Route plan job set changed during publication; refresh and review');
       }
       requireSolvedCargo(lockedJobs, currentPlan.metrics?.cargoInputs);
+      const usedGroups = currentGroups.filter(group => currentStops.some(s => s.routePlanGroupId === group.id));
+      const shifts = await this.currentLaneShifts(currentPlan, usedGroups, manager);
+      if (shifts.size !== usedGroups.length) throw new ConflictException('Vehicle shifts changed during publication; reoptimize before publishing.');
       const currentJobs = new Map(lockedJobs.map((job) => [job.id, job]));
       const createdRoutes: Route[] = [];
-      for (const group of groups) {
+      for (const group of usedGroups) {
         if (!group.vehicleId) continue;
         const groupStops = (byGroup.get(group.id) || []).sort((a, b) => a.stopSequence - b.stopSequence);
         const jobIds = Array.from(new Set(groupStops.map((stop) => stop.jobId)));
@@ -2645,9 +2734,7 @@ export class PlanningService {
           workflowStatus: RouteWorkflowStatus.READY_FOR_DISPATCH,
           totalDistanceKm: group.totalDistanceKm,
           totalDurationMinutes: group.totalDurationMinutes,
-          plannedStart: groupStops[0]?.plannedArrival
-            ? new Date(groupStops[0].plannedArrival)
-            : new Date(`${currentPlan.serviceDate}T00:00:00.000Z`),
+          plannedStart: new Date(shifts.get(group.id)!.start),
           jobCount: jobIds.length,
           notes: `Published from route plan ${routePlanId}`,
         }));

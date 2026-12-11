@@ -77,7 +77,7 @@ async function get(url, init = {}, statuses = [200]) {
   return response.json();
 }
 
-export async function verifyStageRoadFixture(env = process.env) {
+export async function verifyStageRoadFixture(env = process.env, { staggeredShifts = false } = {}) {
   const osrm = loopbackOrigin(env.LOCAL_OSRM_URL, 'LOCAL_OSRM_URL');
   const optimizer = loopbackOrigin(env.LOCAL_OPTIMIZER_URL, 'LOCAL_OPTIMIZER_URL');
   if (optimizer === osrm) throw new Error('The two loopback services must be separate');
@@ -119,6 +119,30 @@ export async function verifyStageRoadFixture(env = process.env) {
     });
     requirePlanProof(proof, request);
     measurements.push({ operation: label, stops: points.length, vehicles, elapsedMs: Math.round(performance.now() - start) });
+  }
+  if (staggeredShifts) {
+    const request = makePlan(stagedSmokeStops, 2);
+    request.vehicles[1].start_offset_seconds = 4 * 3600;
+    for (const [index, stop] of request.stops.entries()) {
+      stop.allowed_vehicle_ids = [request.vehicles[index].id];
+      stop.tw_start = index ? '2026-11-21T20:00:00.000Z' : '2026-11-21T16:00:00.000Z';
+      stop.tw_end = index ? '2026-11-21T21:00:00.000Z' : '2026-11-21T17:00:00.000Z';
+      request.vehicles[index].max_route_minutes = 60;
+    }
+    const proof = await get(optimizer + '/optimize', {
+      method: 'POST', headers: { ...auth, ...organization, 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+    });
+    requirePlanProof(proof, request);
+    for (const [index, stop] of request.stops.entries()) {
+      const route = proof.routes.find(r => r.vehicle_id === request.vehicles[index].id);
+      assert.equal(route?.start_offset_seconds, index * 4 * 3600, 'Optimizer must confirm each solved shift start');
+      assert.deepEqual(route.ordered_stops.map(s => s.stop_id), [stop.id]);
+      const eta = Date.parse(route.ordered_stops[0].eta);
+      assert.ok(eta >= Date.parse(stop.tw_start) && eta <= Date.parse(stop.tw_end), 'Arrival outside shift');
+      assert.ok(route.total_duration_s <= 3600 && eta < Date.parse(stop.tw_start) + route.total_duration_s * 1000,
+        'Elapsed route duration must include service and return, not time before departure');
+    }
+    console.log('PASS real road solver: two vehicles four hours apart, each served its own stop inside its one-hour shift.');
   }
   return { ok: true, scope: 'local synthetic Kansas City road fixture', measurements };
 }

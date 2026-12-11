@@ -43,9 +43,11 @@ async function stop(child) {
 /** callback receives only loopback origins, ephemeral credentials and a readback helper.
  *  Prerequisites: built backend, JS dependencies, Postgres with PostGIS, Redis, local browser.
  *  Any supplied host/DB/env in the parent is ignored, not inherited by the product. */
-export async function withFirstFleetLocalStack(callback, { reviewedRoad = false } = {}) {
+export async function withFirstFleetLocalStack(callback, { reviewedRoad = false, candidateOptimizer = false } = {}) {
   assert.equal(typeof reviewedRoad, 'boolean');
-  if (reviewedRoad) return withReviewedRoadFixture(road => runIsolated(callback, road));
+  assert.equal(typeof candidateOptimizer, 'boolean');
+  assert.ok(!candidateOptimizer || reviewedRoad, 'Candidate optimizer requires the reviewed local road graph');
+  if (reviewedRoad) return withReviewedRoadFixture(road => runIsolated(callback, road), {candidateOptimizer});
   return runIsolated(callback);
 }
 

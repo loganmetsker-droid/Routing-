@@ -37,7 +37,9 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     RouteAssignment = compiled('modules/dispatch/entities/route-assignment.entity.js').RouteAssignment;
     PlanningService = compiled('modules/planning/planning.service.js').PlanningService;
     const Customer = compiled('modules/customers/entities/customer.entity.js').Customer;
-    entities = [Organization, ServiceAccess, RoutePlan, RoutePlanGroup, RoutePlanStop,
+    const Shift = compiled('modules/drivers/entities/shift.entity.js').Shift;
+    const Driver = compiled('modules/drivers/entities/driver.entity.js').Driver;
+    entities = [Organization, ServiceAccess, RoutePlan, RoutePlanGroup, RoutePlanStop, Shift, Driver,
       Job, Customer, Vehicle, Route, RouteRunStop, RouteAssignment];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
@@ -59,7 +61,10 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
       timeWindowEnd: new Date('2030-01-01T11:00:00Z') });
     const plan = await db.getRepository(RoutePlan).save({ organizationId,
       serviceDate: '2030-01-01', status: 'READY', objective: 'distance', warnings: [warning],
-      metrics: { cargoInputs: testCargoInputs([job.id], organizationId) } });
+      metrics: { cargoInputs: testCargoInputs([job.id], organizationId), vehicleShifts: {
+        [vehicle.id]: {vehicleId: vehicle.id, driverId: null, shiftId: null, serviceTimezone: 'UTC',
+          start: '2030-01-01T08:00:00.000Z', end: '2030-01-01T16:00:00.000Z'},
+      } } });
     const group = await db.getRepository(RoutePlanGroup).save({ routePlanId: plan.id,
       groupIndex: 1, label: 'Synthetic route', vehicleId: vehicle.id });
     const stop = await db.getRepository(RoutePlanStop).save({ routePlanId: plan.id,

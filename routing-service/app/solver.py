@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from datetime import datetime, timedelta
@@ -175,11 +176,16 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     else:
         routing.SetArcCostEvaluatorOfAllVehicles(time_callback_index)
 
+    shift_ends = [
+        vehicle.start_offset_seconds + 60 * vehicle.max_route_minutes
+        for vehicle in request.vehicles
+    ]
+    horizon = max(shift_ends)
     routing.AddDimension(
         time_callback_index,
         3600,
-        max(vehicle.max_route_minutes for vehicle in request.vehicles) * 60,
-        True,
+        horizon,
+        False,  # fix each start to its own scheduled departure below
         "Time",
     )
     time_dimension = routing.GetDimensionOrDie("Time")
@@ -197,9 +203,10 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     distance_dimension = routing.GetDimensionOrDie("Distance")
 
     for vehicle_idx, vehicle in enumerate(request.vehicles):
-        time_dimension.CumulVar(routing.End(vehicle_idx)).SetMax(
-            max(0, vehicle.max_route_minutes * 60)
+        time_dimension.CumulVar(routing.Start(vehicle_idx)).SetValue(
+            vehicle.start_offset_seconds
         )
+        time_dimension.CumulVar(routing.End(vehicle_idx)).SetMax(shift_ends[vehicle_idx])
 
     if objective == "speed":
         time_dimension.SetGlobalSpanCostCoefficient(20)
@@ -272,18 +279,22 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     for stop_idx, stop in enumerate(request.stops):
         index = manager.NodeToIndex(num_vehicles + stop_idx)
         start_window = (
-            int((stop.tw_start - planning_epoch).total_seconds())
+            math.ceil((stop.tw_start - planning_epoch).total_seconds())
             if stop.tw_start
             else 0
         )
         end_window = (
-            int((stop.tw_end - planning_epoch).total_seconds())
+            math.floor((stop.tw_end - planning_epoch).total_seconds())
             if stop.tw_end
-            else 24 * 3600
+            else horizon
         )
-        if end_window < start_window:
-            end_window = start_window
-        time_dimension.CumulVar(index).SetRange(start_window, end_window)
+        lower, upper = max(0, start_window), min(horizon, end_window)
+        if lower > upper:
+            # A wholly missed/out-of-horizon window makes this optional stop
+            # unserviceable, not the entire constraint model unsatisfiable.
+            routing.solver().Add(routing.ActiveVar(index) == 0)
+        else:
+            time_dimension.CumulVar(index).SetRange(lower, upper)
 
         penalty = disjunction_penalty(stop.priority, objective)
         routing.AddDisjunction([index], penalty)
@@ -384,10 +395,12 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
             ]
             index = next_index
 
-        total_duration_s = solution.Value(time_dimension.CumulVar(routing.End(vehicle_idx)))
+        start_offset = solution.Value(time_dimension.CumulVar(routing.Start(vehicle_idx)))
+        total_duration_s = solution.Value(time_dimension.CumulVar(routing.End(vehicle_idx))) - start_offset
         routes.append(
             RouteOutput(
                 vehicle_id=vehicle.id,
+                start_offset_seconds=start_offset,
                 ordered_stops=ordered_stops,
                 total_distance_m=float(total_distance_m),
                 total_duration_s=float(total_duration_s),

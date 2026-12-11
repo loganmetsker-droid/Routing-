@@ -1,7 +1,7 @@
 // Default: a real fallback draft must be refused. --road: genuine reviewed
 // road fixture only; fail, never synthesize a successful optimizer response.
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, expect } from '@playwright/test';
@@ -13,6 +13,11 @@ import { validateRoutingProvenance } from './staging-smoke-contracts.mjs';
 const uuid = value => { assert.match(value, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i); return value; };
 const sameIds = (actual, expected) => assert.deepEqual([...new Set(actual.map(uuid))].sort(), [...new Set(expected.map(uuid))].sort());
 const utc = value => assert.ok(typeof value === 'string' && Number.isFinite(Date.parse(value)), 'Expected a recorded operational timestamp');
+const serviceDay = '2030-01-02';
+const shiftStart = '2030-01-02T14:30:00.000Z'; // 08:30 Central, not the 08:00 default
+const shiftEnd = '2030-01-02T22:00:00.000Z';
+const appointmentStart = Date.parse('2030-01-02T15:00:00.000Z'); // unchanged CSV: 09:00–15:00 Central
+const appointmentEnd = Date.parse('2030-01-02T21:00:00.000Z');
 
 // The HTTP envelope moves a controller's first array to data.items. Name it
 // only at an endpoint whose first collection is known; never invent rows.
@@ -142,13 +147,27 @@ async function run(stack, road) {
     const { depot } = await ok('POST', 'depots', { organizationId: reader.organizationId,
       name: 'Synthetic KC route rehearsal', address: 'Synthetic Kansas City depot',
       location: { lat: 39.0997, lng: -94.5786 }, isPrimary: true });
-    const input = { serviceDate: '2030-01-02', objective: 'distance', jobIds: ids, vehicleIds: [vehicle], depotId: uuid(depot.id) };
+    // This isolated organization's local-login bootstrap has no timezone setter.
+    // Configure only its profile, then use the authenticated API to verify the
+    // profile and create the real scheduled shift. Never change the imported jobs.
+    stack.checkDb("UPDATE organizations SET service_timezone='America/Chicago' WHERE id='" + uuid(reader.organizationId) + "'");
+    const { organization } = await ok('GET', 'organizations/current');
+    assert.equal(organization.id, reader.organizationId);
+    assert.equal(organization.serviceTimezone, 'America/Chicago');
+    const createdShift = await ok('POST', 'shifts', { driverId:driver, vehicleId:vehicle,
+      shiftDate:serviceDay, scheduledStart:shiftStart, scheduledEnd:shiftEnd });
+    const shift = await ok('GET', 'shifts/' + uuid(createdShift.id));
+    assert.equal(shift.status, 'scheduled'); assert.equal(shift.driverId, driver); assert.equal(shift.vehicleId, vehicle);
+    assert.equal(Date.parse(shift.scheduledStart), Date.parse(shiftStart));
+    assert.equal(Date.parse(shift.scheduledEnd), Date.parse(shiftEnd));
+    const input = { serviceDate: serviceDay, objective: 'distance', jobIds: ids, vehicleIds: [vehicle], depotId: uuid(depot.id) };
+    console.log('SETUP unchanged CSV job IDs: ' + ids.join(', ') + '; persisted America/Chicago fleet with scheduled driver/vehicle shift 08:30–16:00 Central.');
     // Imported measurements are not an operator decision. Exercise both real confirmation
     // paths before asking the optimizer to use this load; never manufacture a receipt or route.
     const draftOnly = readCollection(await ok('POST', 'route-plans/generate-draft', input), 'groups');
     const originalPlan = 'route-plans/' + uuid(draftOnly.routePlan.id);
     const before = await ok('GET', originalPlan + '/publish-readiness');
-    assert.ok(before.blockingBlockers.some(b => b.code === 'CARGO_CONFIRMATION_REQUIRED' && b.canAcceptRisk === false));
+    for (const jobId of ids) assert.ok(before.blockingBlockers.some(b => b.code === 'CARGO_CONFIRMATION_REQUIRED' && b.jobId === jobId && b.canAcceptRisk === false));
     assert.equal((await call('POST', originalPlan + '/publish', {})).status, 400);
     assertNoOperationalEffects(stack.checkDb);
     const pending = await Promise.all(ids.map(async id => (await ok('GET', 'jobs/' + id)).job));
@@ -235,6 +254,7 @@ async function run(stack, road) {
     utc(published.routePlan.publishedAt); assert.equal(published.routeRuns.length, 1);
     const route = published.routeRuns[0], id = uuid(route.id);
     assert.equal(route.driverId, driver); assert.equal(route.vehicleId, vehicle);
+    assert.equal(Date.parse(route.plannedStart), Date.parse(shiftStart), 'Published departure must be the chosen shift start, not UTC 08:00 or the appointment start');
     assert.equal(route.routeData.routePlanId, view.routePlan.id); assert.deepEqual(route.routeData.optimizer_provenance, evidence);
     assert.equal(route.status, 'assigned'); assert.equal(route.workflowStatus, 'ready_for_dispatch'); sameIds(route.jobIds, ids);
     assert.equal(stack.checkDb("SELECT count(*) FROM jobs WHERE assigned_route_id='" + id + "' AND status='scheduled'"), String(ids.length));
@@ -244,17 +264,42 @@ async function run(stack, road) {
     assert.equal(started.routeRun.id, id); assert.equal(started.routeRun.status, 'in_progress'); utc(started.routeRun.actualStart);
     const detail = await ok('GET', 'route-runs/' + id);
     utc(detail.routeRun.dispatchedAt); utc(detail.routeRun.actualStart); sameIds(detail.stops.map(s => s.jobId), ids);
-    const [first] = [...detail.stops].sort((a, b) => a.stopSequence - b.stopSequence);
-    assert.equal(typeof first.proofRequired, 'boolean');
+    assert.equal(Date.parse(detail.routeRun.plannedStart), Date.parse(shiftStart));
+    const ordered = [...detail.stops].sort((a, b) => a.stopSequence - b.stopSequence);
+    assert.equal(ordered.length, ids.length);
+    let previousEta;
+    for (const stop of ordered) {
+      const eta = Date.parse(stop.plannedArrival);
+      assert.ok(eta >= appointmentStart && eta <= appointmentEnd && eta >= Date.parse(shiftStart) && eta < Date.parse(shiftEnd),
+        'Road ETA must fit the original CSV appointment and scheduled shift');
+      if (previousEta !== undefined) assert.ok(eta > previousEta + 8 * 60_000,
+        'The second ETA must include service and nonzero travel, not repeat the first appointment start');
+      previousEta = eta;
+    }
     console.log('PASS canonical planning API returned verified road-network evidence for the imported jobs; published, dispatched and started one matching driver route.');
     await reader.context.close();
-    await proveDriverStop(stack, browser, { route: id, stop: uuid(first.id), signatureRequired: first.proofRequired, checkGlassRule: false });
+    const receipts = [];
+    for (const stop of ordered) {
+      assert.equal(typeof stop.proofRequired, 'boolean');
+      const receipt = await proveDriverStop(stack, browser, { route: id, job: uuid(stop.jobId), stop: uuid(stop.id),
+        signatureRequired: stop.proofRequired, checkGlassRule: false });
+      receipts.push({ ...receipt, plannedArrival: stop.plannedArrival });
+      console.log('SAME_JOB_RECEIPT ' + JSON.stringify(receipts.at(-1)));
+    }
+    sameIds(receipts.map(r => r.jobId), ids);
+    assert.equal(new Set(receipts.flatMap(r => r.files.map(f => f.sha256))).size, ids.length * 2);
+    if (process.env.FLEET_EVIDENCE_DIR) {
+      const dir = mkdtempSync(join(process.env.FLEET_EVIDENCE_DIR, 'same-job-'));
+      writeFileSync(join(dir, 'receipts.json'), JSON.stringify({source:'unchanged-customer-download', serviceDay,
+        timezone:organization.serviceTimezone, scheduledStart:shiftStart, scheduledEnd:shiftEnd,
+        publishedStart:route.plannedStart, importedJobIds:ids, receipts}, null, 2) + '\n', {mode:0o600, flag:'wx'});
+    }
   } finally { await browser.close(); }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  assert.ok(args.length === 0 || (args.length === 1 && args[0] === '--road'), 'Usage: rehearse-first-fleet-planning.mjs [--road]');
-  const reviewedRoad = args[0] === '--road';
-  await withFirstFleetLocalStack(stack => run(stack, reviewedRoad), { reviewedRoad });
+  assert.ok(args.length === 0 || (args.length === 1 && ['--road', '--candidate-road'].includes(args[0])), 'Usage: rehearse-first-fleet-planning.mjs [--road | --candidate-road]');
+  const reviewedRoad = args.length === 1;
+  await withFirstFleetLocalStack(stack => run(stack, reviewedRoad), { reviewedRoad, candidateOptimizer: args[0] === '--candidate-road' });
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
@@ -56,11 +56,11 @@ async function existingStopFixture(stack, owner) {
   assert.equal(stack.checkDb('SELECT count(*) FROM route_versions'), '0', 'Fixture must not manufacture publish evidence');
   const rescheduled = await signedApi(owner.page, stack.api, 'route-run-stops/' + deferredStop + '/reschedule', { reason: 'Synthetic receiver requested follow-up' });
   assert.equal(rescheduled.stop.status, 'RESCHEDULED');
-  return { route, stop, openJob };
+  return { route, stop, job, openJob };
 }
 
-export async function proveDriverStop(stack, browser, { route, stop, signatureRequired = true, checkGlassRule = true, openJob }) {
-  uuid(route); uuid(stop);
+export async function proveDriverStop(stack, browser, { route, stop, job, signatureRequired = true, checkGlassRule = true, openJob }) {
+  uuid(route); uuid(stop); uuid(job);
   assert.equal(typeof signatureRequired, 'boolean');
   const evidenceDir = process.env.FLEET_EVIDENCE_DIR && mkdtempSync(join(process.env.FLEET_EVIDENCE_DIR, 'driver-proof-'));
   const capture = (page, name) => evidenceDir ? page.screenshot({ path: join(evidenceDir, name + '.png'), animations: 'disabled' }) : undefined;
@@ -70,7 +70,7 @@ export async function proveDriverStop(stack, browser, { route, stop, signatureRe
   await page.setViewportSize({ width: 390, height: 844 });
   const manifest = await signedApi(page, stack.api, 'driver/manifest');
   const assigned = manifest.items.find(r => r.routeRun.id === route);
-  assert.ok(assigned?.stops.some(s => s.id === stop));
+  assert.ok(assigned?.stops.some(s => s.id === stop && s.jobId === job));
   assert.equal(assigned.nextStop?.id, stop, 'Only the next actionable stop can enter this flow');
   await expect(page.getByText('1 assigned route', { exact: true })).toBeVisible();
   await capture(page, 'mobile-manifest');
@@ -102,7 +102,7 @@ export async function proveDriverStop(stack, browser, { route, stop, signatureRe
   await page.getByRole('button', { name: /accept signature/i }).click();
   await expect(page.getByText('Signature captured.', { exact: true })).toBeVisible();
   }
-  const contents = name => '%PDF-1.4\n% Synthetic first fleet proof: ' + name + '\n%%EOF\n';
+  const contents = name => '%PDF-1.4\n% Synthetic first fleet proof: ' + job + '/' + stop + '/' + name + '\n%%EOF\n';
   for (const [label, name, feedback] of [[/BOL file/i, 'synthetic-bol.pdf', 'BOL uploaded.'],
     [/Document file/i, 'synthetic-document.pdf', 'Document uploaded.']]) {
     await page.getByLabel(label).setInputFiles({ name, mimeType: 'application/pdf', buffer: Buffer.from(contents(name)) });
@@ -128,13 +128,14 @@ export async function proveDriverStop(stack, browser, { route, stop, signatureRe
   const dispatcher = await signIn(browser, stack);
   await dispatcher.page.goto('/route-runs/' + route);
   const detail = await signedApi(dispatcher.page, stack.api, 'route-runs/' + route);
-  const index = detail.stops.findIndex(s => s.id === stop && s.status === 'SERVICED');
+  const index = detail.stops.findIndex(s => s.id === stop && s.jobId === job && s.status === 'SERVICED');
   assert.ok(index >= 0);
   const card = dispatcher.page.getByTestId('route-run-stop-card-' + index);
   await expect(card.getByText('Job ' + detail.stops[index].jobId.slice(0, 8), { exact: true })).toBeVisible();
   await expect(card.getByText('SERVICED', { exact: true }).first()).toBeVisible();
   const proofs = detail.proofArtifacts.filter(row => row.routeRunStopId === stop);
   assert.deepEqual(proofs.map(p => p.type).sort(), signatureRequired ? ['BOL', 'DOCUMENT', 'SIGNATURE'] : ['BOL', 'DOCUMENT']);
+  const files = [];
   for (const name of ['synthetic-bol.pdf', 'synthetic-document.pdf']) {
     const downloadBtn = card.getByRole('listitem').filter({ hasText: name }).getByRole('button', { name: 'Download proof' });
     await expect(downloadBtn).toBeVisible();
@@ -146,10 +147,13 @@ export async function proveDriverStop(stack, browser, { route, stop, signatureRe
     const stream = await download.createReadStream(); const chunks = [];
     for await (const chunk of stream) chunks.push(chunk);
     assert.equal(download.suggestedFilename(), name);
-    assert.ok(Buffer.concat(chunks).equals(Buffer.from(contents(name))), 'Dispatcher must download exactly the original named artifact');
+    const bytes = Buffer.concat(chunks);
+    assert.ok(bytes.equals(Buffer.from(contents(name))), 'Dispatcher must download exactly the original file for this individual stop');
+    files.push({name, sha256:createHash('sha256').update(bytes).digest('hex')});
   }
   await dispatcher.context.close();
   console.log('PASS fresh dispatcher authenticated, read exact serviced stop and ' + proofs.length + ' proofs, downloaded original synthetic PDF bytes.');
+  return { jobId: job, stopId: stop, routeId: route, status: 'SERVICED', files };
 }
 
 async function existingRouteRun(stack) {

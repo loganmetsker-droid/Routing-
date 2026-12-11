@@ -2,11 +2,12 @@
 // Reject a missing socket/artifact; never start Docker, pull, build or retag.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { realpathSync, statSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { verifyStageRoadFixture } from './verify-stage-road-fixture.mjs';
 
@@ -58,6 +59,24 @@ export function roadLaunchArgs(kind, roadContainer, owner) {
     reviewedRoad.optimizer];
 }
 
+// Explicit candidate mode mounts a snapshot of these source files ONLY. No
+// checkout, credentials, user-supplied path, package cache or host socket mounts.
+const candidateModules = ['__init__', 'body_limit', 'database', 'internal_auth', 'main', 'matrix', 'models', 'schemas', 'solver'];
+function snapshotOptimizer() {
+  const path = realpathSync(mkdtempSync(join(tmpdir(), 'trovan-solver-')));
+  try {
+    const digest = createHash('sha256');
+    for (const name of candidateModules) {
+      const file = new URL('../routing-service/app/' + name + '.py', import.meta.url);
+      assert.ok(lstatSync(file).isFile(), 'Candidate module must be a regular source file');
+      const data = readFileSync(file);
+      digest.update(name + ':' + data.length + ':').update(data);
+      writeFileSync(join(path, name + '.py'), data, { flag:'wx', mode:0o444 });
+    }
+    return { path, sha: digest.digest('hex') };
+  } catch (error) { rmSync(path, { recursive:true, force:true }); throw error; }
+}
+
 // Pass one socket over docker exec's stdio. The only possible destination is
 // a fixed loopback port in our network-less container namespace. There is no
 // VM interface, published Docker port, tunneling service, or container egress.
@@ -100,8 +119,9 @@ export async function loopbackStdioBridge(openTransport) {
   }) };
 }
 
-export async function withReviewedRoadFixture(callback) {
+export async function withReviewedRoadFixture(callback, {candidateOptimizer = false} = {}) {
   assert.equal(typeof callback, 'function');
+  assert.equal(typeof candidateOptimizer, 'boolean');
   if (process.env.DOCKER_CONTEXT && process.env.DOCKER_HOST) throw Error('Ambiguous Docker context and host');
   const selected = process.env.DOCKER_HOST || cli(['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}', process.env.DOCKER_CONTEXT || cli(['context', 'show'])]);
   const target = ['--host', 'unix://' + localSocketPath(selected)];
@@ -118,9 +138,16 @@ export async function withReviewedRoadFixture(callback) {
   const token = 'synthetic-local-' + randomBytes(24).toString('hex');
   const owned = [], attempted = [], bridges = [];
   let failure;
+  const snapshot = candidateOptimizer ? snapshotOptimizer() : null;
   try {
     for (const kind of ['road', 'optimizer']) {
       const args = roadLaunchArgs(kind, owned[0], owner);
+      if (snapshot && kind === 'optimizer') {
+        assert.ok(/^trovan-solver-[a-zA-Z0-9]+$/.test(basename(snapshot.path)) && !snapshot.path.includes(','));
+        args.splice(-1, 0, '--mount', 'type=bind,src=' + snapshot.path + ',dst=/app/app,readonly',
+          '-e', 'PYTHONDONTWRITEBYTECODE=1');
+        console.log('Candidate optimizer source snapshot SHA-256: ' + snapshot.sha);
+      }
       attempted.push(kind);
       const id = client(args, { env: { ...plainEnv(), ROUTING_SERVICE_INTERNAL_TOKEN: token } });
       assert.ok(hexId.test(id), 'Docker did not return a container ID');
@@ -130,7 +157,7 @@ export async function withReviewedRoadFixture(callback) {
       bridges.push(await loopbackStdioBridge(() => spawn('docker', [...target, 'exec', '-i', owned[1], 'python', '-I', '-u', '-c', fixtureSocketCopy, String(port)],
         { env: plainEnv(), stdio: ['pipe', 'pipe', 'ignore'] })));
     }
-    await verifyStageRoadFixture({ LOCAL_OSRM_URL: bridges[0].origin, LOCAL_OPTIMIZER_URL: bridges[1].origin, LOCAL_ROAD_FIXTURE_TOKEN: token });
+    await verifyStageRoadFixture({ LOCAL_OSRM_URL: bridges[0].origin, LOCAL_OPTIMIZER_URL: bridges[1].origin, LOCAL_ROAD_FIXTURE_TOKEN: token }, {staggeredShifts: candidateOptimizer});
     return await callback({ optimizerOrigin: bridges[1].origin, optimizerToken: token });
   } catch (error) {
     failure = error;
@@ -152,6 +179,7 @@ export async function withReviewedRoadFixture(callback) {
         client(['stop', '--time', '3', id]);
       } catch { failures.push(name); }
     }
+    if (snapshot && !failures.length) rmSync(snapshot.path, {recursive:true, force:true});
     if (failures.length) throw Error((failure ? 'Fixture failed. ' : '') + 'Inspect these local fixture resources; cleanup did not verify: ' + failures.join(', '), { cause: failure });
   }
 }

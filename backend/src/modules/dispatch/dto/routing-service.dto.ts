@@ -112,6 +112,7 @@ export class OptimizeVehicleInput {
   capacity_volume: number;
   capacity_pallet_positions?: number;
   driver_id?: string | null;
+  start_offset_seconds?: number;
   max_route_minutes: number;
 }
 
@@ -147,6 +148,7 @@ export class OptimizeRouteStopOutput {
 
 export class OptimizeRouteOutput {
   vehicle_id: string;
+  start_offset_seconds?: number;
   ordered_stops: OptimizeRouteStopOutput[];
   total_distance_m: number;
   total_duration_s: number;

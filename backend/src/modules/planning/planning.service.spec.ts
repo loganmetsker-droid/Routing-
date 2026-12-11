@@ -76,6 +76,11 @@ describe('PlanningService', () => {
     fallbackUsed: false,
   };
 
+  function testedShift(vehicleId = 'veh-1', driverId = 'drv-1', date = '2026-04-10') {
+    return {[vehicleId]: {vehicleId, driverId, shiftId: null, serviceTimezone: 'UTC',
+      start: date + 'T08:00:00.000Z', end: date + 'T16:00:00.000Z'}};
+  }
+
   function createPlanningService(
     routePlans: any,
     routePlanGroups: any,
@@ -101,11 +106,13 @@ describe('PlanningService', () => {
       Route: routes,
       RouteRunStop: routeRunStops,
       RouteAssignment: routeAssignments,
-      Organization: createRepo([{ id: 'org-1' }]),
+      Organization: createRepo([{ id: 'org-1', serviceTimezone: 'UTC' }]),
+      Shift: createRepo(),
       OrganizationServiceAccess: createRepo(serviceStatus === 'suspended'
         ? [{ organizationId: 'org-1', status: 'suspended' }] : []),
     };
     const dataSource = {
+      manager: {getRepository: (entity: {name: string}) => repositoriesByEntityName[entity.name]},
       transaction: jest.fn(async (callback: (manager: any) => unknown) =>
         callback({
           getRepository: (entity: { name: string }) =>
@@ -233,6 +240,7 @@ describe('PlanningService', () => {
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
     jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
     routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
@@ -247,21 +255,37 @@ describe('PlanningService', () => {
     expect(result.routePlan.status).toBe('PUBLISHED');
     expect(result.routeRuns).toHaveLength(1);
     expect(result.routeRuns[0].routeData.optimizer_provenance).toEqual(verifiedRoadNetworkWarning);
+    expect(result.routeRuns[0].plannedStart.toISOString()).toBe('2026-04-10T08:00:00.000Z');
     expect(routeRunStops.save).toHaveBeenCalled();
     expect(routeAssignments.save).toHaveBeenCalled();
+  });
+
+  it('requires a fresh solve for a legacy or changed shift, even if risk was accepted', async () => {
+    const repo = createRepo([{id:'plan',organizationId:'org-1',serviceDate:'2026-04-10',status:'READY',
+      warnings:[verifiedRoadNetworkWarning], metrics:{}, publishDecisions:[{decision:'accepted_risk',blockerCode:'SHIFT_REOPTIMIZATION_REQUIRED',groupId:'lane'}]}]);
+    const service = createPlanningService(repo, createRepo([{id:'lane',routePlanId:'plan',driverId:'drv-1',vehicleId:'veh-1'}]),
+      createRepo([{id:'stop',routePlanId:'plan',routePlanGroupId:'lane',jobId:'job'}]),createRepo(),createRepo(),
+      createRepo([{id:'veh-1',organizationId:'org-1'}]),createRepo(),createRepo(),createRepo(),createRepo(),createRepo());
+    const changes = [undefined, {...testedShift()['veh-1'],end:'2026-04-10T18:00:00.000Z'},
+      {...testedShift()['veh-1'],serviceTimezone:'America/Chicago'}, {...testedShift()['veh-1'],driverId:'old-driver'}];
+    for (const before of changes) {
+      repo.items[0].metrics.vehicleShifts = before ? {'veh-1':before} : undefined;
+      const result = await service.getPublishReadiness('plan',{organizationId:'org-1'});
+      expect(result.blockingBlockers).toContainEqual(expect.objectContaining({groupId:'lane',code:'SHIFT_REOPTIMIZATION_REQUIRED',canAcceptRisk:false}));
+    }
   });
 
   it('rejects unconfirmed cargo without a risk override and rechecks the current job under the publication lock', async () => {
     const job = confirmedTestJob('job-1', 'org-1', {customerName: 'Synthetic shipment', deliveryAddress: 'Test dock',
       estimatedDuration: 30, timeWindowStart: new Date('2030-01-01T09:00Z'), timeWindowEnd: new Date('2030-01-01T10:00Z')});
-    const plan = { id: 'plan-cargo', organizationId: 'org-1', status: 'READY', warnings: [verifiedRoadNetworkWarning],
-      metrics: {cargoInputs: solvedCargoInputs([job])}, publishDecisions: [{blockerCode: 'CARGO_CONFIRMATION_REQUIRED',
+    const plan = { id: 'plan-cargo', organizationId: 'org-1', serviceDate: '2030-01-01', status: 'READY', warnings: [verifiedRoadNetworkWarning],
+      metrics: {cargoInputs: solvedCargoInputs([job]), vehicleShifts: testedShift('van', 'driver', '2030-01-01')}, publishDecisions: [{blockerCode: 'CARGO_CONFIRMATION_REQUIRED',
         decision: 'accepted_risk', jobId: job.id}] };
     const jobs = createRepo([{...job, cargoConfirmation: null}]);
     const routes = createRepo();
     const service = createPlanningService(createRepo([plan]), createRepo([{id: 'lane', routePlanId: plan.id,
       driverId: 'driver', vehicleId: 'van'}]), createRepo([{id: 'stop', routePlanId: plan.id, jobId: job.id,
-      routePlanGroupId: 'lane', jobStopId: 'js', stopSequence: 1}]), jobs, createRepo(), createRepo(),
+      routePlanGroupId: 'lane', jobStopId: 'js', stopSequence: 1}]), jobs, createRepo(), createRepo([{id:'van',organizationId:'org-1'}]),
       createRepo(), createRepo(), routes, createRepo(), createRepo());
     const actor = { organizationId: 'org-1' };
     await expect(service.publish(plan.id, actor)).rejects.toMatchObject({ response: { blockers: expect.arrayContaining([
@@ -404,6 +428,7 @@ describe('PlanningService', () => {
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
     jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
     routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
@@ -500,6 +525,7 @@ describe('PlanningService', () => {
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 32, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 60, palletWeightLb: 500, stackable: false } } }]);
     jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
     routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
@@ -537,6 +563,7 @@ describe('PlanningService', () => {
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'Glass Co', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: false } } }]);
     jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
     routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
