@@ -68,7 +68,10 @@ export class ShiftsService {
 
     const routes = await activeRouteReservations(manager, organizationId, [driverId], vehicleId ? [vehicleId] : []);
     for (const route of routes) {
-      if (route.start >= end.getTime() || route.end <= start.getTime()) continue;
+      // A planned return frees a scheduling slot, not a driver or truck still on the road.
+      // A live start may share that route only with its own fully covering shift below.
+      const liveHandoff = startingId !== undefined && route.inProgress;
+      if (!liveHandoff && (route.start >= end.getTime() || route.end <= start.getTime())) continue;
       // A shift may cover already-published work for the same crew. A driver-only
       // shift can cover that driver's existing truck; it does not reserve any truck itself.
       if (route.driverId === driverId && (!vehicleId || route.vehicleId === vehicleId)

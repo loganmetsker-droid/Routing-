@@ -51,7 +51,7 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     entities.push(Organization, Access, Route, Vehicle, Driver, Shift, Job, Customer, RouteAssignment,
       RouteRunStop, StopEvent, DispatchException, ProofArtifact, ProofUploadIntent,
       RouteRunMessage, NotificationDelivery);
-    db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
+    db = await new DataSource({ type: 'postgres', url, schema, entities, applicationName: schema }).initialize();
     await db.query(`CREATE SCHEMA "${schema}"`);
     await db.synchronize();
   });
@@ -426,6 +426,97 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     await expect(f.service.dispatchRoute(f.route.id,{},f.actor)).resolves.toMatchObject({ok:true});
     await expect(f.service.startRoute(f.route.id,f.actor)).rejects.toMatchObject({response:{code:'SHIFT_RESERVATION_CONFLICT'}});
     expect((await repo.findOneByOrFail({id:f.route.id})).actualStart).toBeNull();
+  });
+
+  describe('live route-to-shift handoff', () => {
+    const begin = '2030-01-01T23:00:00Z', handoff = '2030-01-02T07:00:00Z', end = '2030-01-02T15:00:00Z';
+    async function handoffFixture(shared: 'driver' | 'truck' | 'crew', endedRoster = false) {
+      const f = await stopFixture();
+      const Shifts = compiled('modules/shifts/shifts.service.js').ShiftsService;
+      const shifts = new Shifts(db.getRepository('Shift'));
+      const driverId = shared !== 'truck' ? f.driver.id : (await db.getRepository(Driver).save({
+        ...f.driver, id: randomUUID(), email: randomUUID()+'@example.test', licenseNumber: randomUUID(),
+      })).id;
+      const vehicleId = shared !== 'driver' ? f.vehicle.id : (await db.getRepository(Vehicle).save({
+        ...f.vehicle, id: randomUUID(), licensePlate: randomUUID().slice(0,18),
+      })).id;
+      await db.getRepository(Route).update(f.route.id, {plannedStart: new Date(begin), totalDurationMinutes: 480});
+      if (endedRoster) {
+        const prior = await shifts.create({driverId: f.driver.id, vehicleId: f.vehicle.id,
+          shiftDate: begin.slice(0,10), scheduledStart: begin, scheduledEnd: handoff}, f.actor);
+        await shifts.startShift(prior.id, f.actor);
+        await shifts.endShift(prior.id, f.actor);
+      }
+      await f.service.dispatchRoute(f.route.id, {}, f.actor);
+      const book = (start = handoff) => shifts.create({driverId, vehicleId,
+        shiftDate: start.slice(0,10), scheduledStart: start, scheduledEnd: end}, f.actor);
+      return {...f, shifts, book};
+    }
+
+    it.each(['driver','truck','crew'] as const)('keeps a back-to-back %s shift scheduled until route completion', async shared => {
+      const f = await handoffFixture(shared, shared === 'truck');
+      await f.service.startRoute(f.route.id, f.actor);
+      const shift = await f.book(); // May schedule at the planned endpoint even while the route is live.
+      const roster = db.getRepository('Shift');
+      const before = await roster.findOneByOrFail({id: shift.id});
+      await expect(f.shifts.startShift(shift.id, f.actor)).rejects.toMatchObject({status: 409});
+      expect(before).toMatchObject({status: 'scheduled', actualStart: null});
+      expect(await roster.findOneByOrFail({id: shift.id})).toEqual(before);
+      expect(await db.getRepository(Route).findOneByOrFail({id: f.route.id})).toMatchObject({status: 'in_progress', completedAt: null});
+      await prepareCompletion(f, 'SERVICED');
+      await f.service.completeRoute(f.route.id, f.actor);
+      expect(await db.getRepository(Route).findOneByOrFail({id: f.route.id})).toMatchObject({status: 'completed', completedAt: expect.any(Date)});
+      await f.shifts.startShift(shift.id, f.actor);
+      expect(await f.shifts.findOne(shift.id, f.actor)).toMatchObject({status: 'in_progress', actualStart: expect.any(Date)});
+    });
+
+    it('can start the covering shift for its own running crew', async () => {
+      const f = await handoffFixture('crew');
+      await f.service.startRoute(f.route.id, f.actor);
+      const shift = await f.book(begin);
+      await expect(f.shifts.startShift(shift.id, f.actor)).resolves.toMatchObject({status:'in_progress'});
+    });
+
+    it.each([
+      ['driver','route'], ['driver','shift'], ['truck','route'], ['truck','shift'],
+    ] as const)('serializes starts sharing a %s with the %s queued first', async (shared, first) => {
+      const f = await handoffFixture(shared);
+      const shift = await f.book(), gate = db.createQueryRunner();
+      const start = {
+        route: () => f.service.startRoute(f.route.id, f.actor),
+        shift: () => f.shifts.startShift(shift.id, f.actor),
+      };
+      const waitForWaiters = async (count: number) => {
+        const until = Date.now() + 4000;
+        do {
+          const [row] = await db.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock'", [schema]);
+          if (row.n >= count) return;
+          await new Promise(resolve => setTimeout(resolve, 15));
+        } while (Date.now() < until);
+        throw new Error('Did not observe '+count+' competing starts at the database lock');
+      };
+      const attempts: Promise<PromiseSettledResult<any>[]>[] = [];
+      await gate.connect();
+      await gate.startTransaction();
+      try {
+        await gate.manager.getRepository(Organization).findOneOrFail({where:{id:f.organization.id},lock:{mode:'pessimistic_write'}});
+        attempts.push(Promise.allSettled([start[first]()]));
+        await waitForWaiters(1);
+        attempts.push(Promise.allSettled([start[first === 'shift' ? 'route' : 'shift']()]));
+        await waitForWaiters(2);
+      } finally {
+        await gate.rollbackTransaction();
+        await gate.release();
+        await Promise.all(attempts);
+      }
+      const [[winner], [loser]] = await Promise.all(attempts);
+      expect(winner.status).toBe('fulfilled');
+      expect(loser).toMatchObject({status:'rejected', reason:{status:409}});
+      expect(await f.shifts.findOne(shift.id, f.actor)).toMatchObject(first === 'shift'
+        ? {status:'in_progress',actualStart:expect.any(Date)} : {status:'scheduled',actualStart:null});
+      expect(await db.getRepository(Route).findOneByOrFail({id:f.route.id})).toMatchObject(first === 'route'
+        ? {status:'in_progress',actualStart:expect.any(Date)} : {status:'assigned',actualStart:null});
+    }, 12000);
   });
 
   it('allows a verified active route to dispatch and start', async () => {
