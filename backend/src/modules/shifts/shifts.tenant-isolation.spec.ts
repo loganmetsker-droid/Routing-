@@ -30,7 +30,10 @@ describe('Shift tenant boundary', () => {
     };
     const drivers = { findOne: vi.fn(async () => null) };
     const vehicles = { findOne: vi.fn(async () => null) };
-    return { service: new ShiftsService(repo, drivers as any, vehicles as any), repo, drivers, vehicles };
+    const repositories = { Organization: { findOne: vi.fn(async () => actor) }, Driver: drivers, Vehicle: vehicles, Shift: repo };
+    repo.manager = { getRepository: (entity: any) => repositories[entity.name],
+      transaction: (_level: string, work: any) => work(repo.manager) };
+    return { service: new ShiftsService(repo), repo, drivers, vehicles };
   }
   it('scopes lists, active/status/date filters and every count', async () => {
     const { service } = fixture();

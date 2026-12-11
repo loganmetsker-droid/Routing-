@@ -14,6 +14,7 @@ import { Organization } from '../organizations/entities/organization.entity';
 import { OrganizationServiceAccess } from '../organizations/entities/organization-service-access.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Driver } from '../drivers/entities/driver.entity';
+import { Shift } from '../drivers/entities/shift.entity';
 import { Job } from '../jobs/entities/job.entity';
 import { RerouteRequest } from './entities/reroute-request.entity';
 
@@ -51,6 +52,7 @@ describe('DispatchService route versioning', () => {
     };
 
     const routeRepository = {
+      find: jest.fn().mockResolvedValue([]),
       findOne: jest.fn().mockResolvedValue(route),
       create: jest.fn((value) => value),
       createQueryBuilder: jest.fn(() => ({
@@ -116,6 +118,7 @@ describe('DispatchService route versioning', () => {
       [Route, routeRepository],
       [RouteVersion, routeVersionRepository],
       [RouteRunStop, { find: jest.fn(async () => []) }],
+      [Shift, { find: jest.fn(async () => []) }],
       [DispatchEvent, dispatchEventRepository],
       [Vehicle, vehicleRepository],
       [Driver, driverRepository],

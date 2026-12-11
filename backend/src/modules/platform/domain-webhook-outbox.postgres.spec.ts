@@ -50,7 +50,8 @@ describe.skipIf(!url)('domain mutations stage webhook deliveries atomically', ()
     PlatformService = compiled('modules/platform/platform.service.js').PlatformService;
     JobsService = compiled('modules/jobs/jobs.service.js').JobsService;
     RouteRunsService = compiled('modules/dispatch/route-runs.service.js').RouteRunsService;
-    entities.push(ApiKey, Endpoint, Delivery, Organization, Access, Job, Customer, Route, Vehicle, Driver,
+    const Shift = compiled('modules/drivers/entities/shift.entity.js').Shift;
+    entities.push(ApiKey, Endpoint, Delivery, Organization, Access, Job, Customer, Route, Vehicle, Driver, Shift,
       RouteAssignment, RouteRunStop, StopEvent, DispatchException, ProofArtifact, ProofUploadIntent);
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query(`CREATE SCHEMA "${schema}"`);

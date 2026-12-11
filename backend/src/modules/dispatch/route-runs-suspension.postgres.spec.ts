@@ -47,7 +47,8 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     Job = compiled('modules/jobs/entities/job.entity.js').Job;
     Customer = compiled('modules/customers/entities/customer.entity.js').Customer;
     RouteRunsService = compiled('modules/dispatch/route-runs.service.js').RouteRunsService;
-    entities.push(Organization, Access, Route, Vehicle, Driver, Job, Customer, RouteAssignment,
+    const Shift = compiled('modules/drivers/entities/shift.entity.js').Shift;
+    entities.push(Organization, Access, Route, Vehicle, Driver, Shift, Job, Customer, RouteAssignment,
       RouteRunStop, StopEvent, DispatchException, ProofArtifact, ProofUploadIntent,
       RouteRunMessage, NotificationDelivery);
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
@@ -391,6 +392,40 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     } finally {
       await connection.destroy();
     }
+  });
+
+  it.each(['dispatch','start','reassign'])('rejects an overnight vehicle booking on %s without committing changes',async(action)=>{
+    const f=await stopFixture(), repo=db.getRepository(Route);
+    await repo.update({id:f.route.id},{plannedStart:new Date('2030-01-01T08:00Z'),totalDurationMinutes:60});
+    await repo.save({organizationId:f.organization.id,vehicleId:f.vehicle.id,jobIds:[],status:'assigned',
+      plannedStart:new Date('2029-12-31T23:00Z'),totalDurationMinutes:540,routeData:{solvedDurationSeconds:32401}});
+    const run=action==='dispatch'?f.service.dispatchRoute(f.route.id,{},f.actor):
+      action==='start'?f.service.startRoute(f.route.id,f.actor):f.service.reassign(f.route.id,{vehicleId:f.vehicle.id},f.actor);
+    await expect(run).rejects.toMatchObject({response:{code:'RESOURCE_ALREADY_BOOKED'}});
+    expect(await repo.findOneByOrFail({id:f.route.id})).toMatchObject({status:f.route.status,actualStart:null,dispatchedAt:null});
+    expect(await db.getRepository(RouteAssignment).countBy({routeId:f.route.id})).toBe(0);
+  });
+
+  it('does not start a second live run for a driver even after its planned end',async()=>{
+    const f=await stopFixture(),repo=db.getRepository(Route);
+    await repo.update({id:f.route.id},{plannedStart:new Date('2030-01-01T08:00Z'),totalDurationMinutes:60});
+    await repo.save({organizationId:f.organization.id,driverId:f.driver.id,jobIds:[],status:'in_progress',
+      plannedStart:new Date('2029-12-31T23:00Z'),totalDurationMinutes:540,routeData:{solvedDurationSeconds:32400}});
+    await expect(f.service.dispatchRoute(f.route.id,{},f.actor)).resolves.toMatchObject({ok:true});
+    await expect(f.service.startRoute(f.route.id,f.actor)).rejects.toMatchObject({response:{code:'RESOURCE_ALREADY_BOOKED'}});
+    expect((await repo.findOneByOrFail({id:f.route.id})).actualStart).toBeNull();
+  });
+
+  it('does not start a truck still checked out to another driver after the shift was due to end',async()=>{
+    const f=await stopFixture(), repo=db.getRepository(Route);
+    await repo.update({id:f.route.id},{plannedStart:new Date('2030-01-01T08:00Z'),totalDurationMinutes:60});
+    const driver=await db.getRepository(Driver).save({organizationId:f.organization.id,firstName:'Synthetic',lastName:'Overnight',
+      email:randomUUID()+'@example.invalid',phone:'5550100',licenseNumber:randomUUID(),licenseExpiryDate:'2031-01-01'});
+    await db.getRepository('Shift').save({driverId:driver.id,vehicleId:f.vehicle.id,shiftDate:'2029-12-31',status:'in_progress',
+      scheduledStart:new Date('2029-12-31T23:00Z'),scheduledEnd:new Date('2030-01-01T08:00Z')});
+    await expect(f.service.dispatchRoute(f.route.id,{},f.actor)).resolves.toMatchObject({ok:true});
+    await expect(f.service.startRoute(f.route.id,f.actor)).rejects.toMatchObject({response:{code:'SHIFT_RESERVATION_CONFLICT'}});
+    expect((await repo.findOneByOrFail({id:f.route.id})).actualStart).toBeNull();
   });
 
   it('allows a verified active route to dispatch and start', async () => {

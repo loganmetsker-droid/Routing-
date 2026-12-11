@@ -285,16 +285,25 @@ describe.skipIf(!url)('legacy reroute service-off boundary with PostgreSQL', () 
     await expect(service.startRoute(target.id, f.actor)).rejects.toThrow('ROUTE_QUALITY_NOT_DISPATCHABLE');
   });
 
-  it('keeps a job in progress when reassigned to an in-progress route', async () => {
+  it.each([false, true])('moves an in-progress job only between distinct live vehicles (shared=%s)', async shared => {
     const f = await fixture();
+    const vehicle = shared ? f.vehicle : await db.getRepository(Vehicle).save({organizationId:f.organizationId,
+      make:'Synthetic',model:'Second truck',year:2026,licensePlate:randomUUID().slice(0,18),currentLocation:{lat:1,lng:2}});
     const target = await db.getRepository(Route).save({ organizationId: f.organizationId,
-      vehicleId: f.vehicle.id, jobIds: [], jobCount: 0, status: 'in_progress',
+      vehicleId: vehicle.id, jobIds: [], jobCount: 0, status: 'in_progress',
       routeData: verifiedRouteData });
     const { service } = newService();
     const request = await service.requestReroute(f.route.id, { action: 'reassign_stop_to_route',
       exceptionCategory: 'traffic_delay', reason: 'Move to active route',
       requestPayload: { jobId: f.job.id, targetRouteId: target.id } }, f.actor);
     await service.approveReroute(f.route.id, request.id, {}, f.actor);
+    if (shared) {
+      await expect(service.applyReroute(f.route.id, request.id, {}, f.actor))
+        .rejects.toMatchObject({response:{code:'RESOURCE_ALREADY_BOOKED'}});
+      expect(await db.getRepository(Job).findOneByOrFail({id:f.job.id})).toMatchObject({assignedRouteId:f.route.id,status:'in_progress'});
+      expect((await db.getRepository(Reroute).findOneByOrFail({id:request.id})).status).toBe('approved');
+      return;
+    }
     await service.applyReroute(f.route.id, request.id, {}, f.actor);
     expect(await db.getRepository(Job).findOneByOrFail({ id: f.job.id }))
       .toMatchObject({ assignedRouteId: target.id, status: 'in_progress' });

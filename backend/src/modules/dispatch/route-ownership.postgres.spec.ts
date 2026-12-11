@@ -832,6 +832,43 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     } finally { await fresh.destroy(); }
   });
 
+  it.each(['assign','start','publish-version'] as const)(
+    'legacy %s cannot double-book an overnight resource; refusal rolls back every write', async action => {
+      const f = await fixture();
+      const routeRepo = db.getRepository(Route), versions = db.getRepository(Version);
+      // Starting now must also see another actually running route; version
+      // publication moves an already-assigned 11:00 route back into 08:00.
+      const morning = '2030-01-03T08:00:00-06:00', after = '2030-01-03T11:00:00-06:00';
+      await routeRepo.update(f.route.id,{plannedStart:new Date(action==='assign'?morning:after),totalDurationMinutes:45,
+        driverId: action==='assign'?null:f.ownDriver.id, status:action==='publish-version'?'assigned':'planned'});
+      await routeRepo.save({organizationId:f.own.organizationId,vehicleId:action==='assign'?f.second.id:f.first.id,
+        driverId:action==='assign'?f.ownDriver.id:null,status:action==='start'?'in_progress':'assigned',
+        plannedStart:new Date('2030-01-02T23:00:00-06:00'),totalDurationMinutes:660,jobIds:[]});
+      const v = action==='publish-version' ? await versionFixture(f,{plannedStart:morning,route:{jobIds:[f.ownJob.id]}}) : null;
+      const before = await routeRepo.findOneByOrFail({id:f.route.id}), beforeCount = await versions.countBy({routeId:f.route.id});
+      const op = action==='assign'?service().assignDriver(f.route.id,f.ownDriver.id,f.own):
+        action==='start'?service().startRoute(f.route.id,f.own):service().publishRouteVersion(f.route.id,v!.approved.id,f.own);
+      await expect(op).rejects.toMatchObject({response:{code:'RESOURCE_ALREADY_BOOKED'}});
+      expect(await routeRepo.findOneByOrFail({id:f.route.id})).toEqual(before);
+      expect(await versions.countBy({routeId:f.route.id})).toBe(beforeCount);
+      if(v) expect((await versions.findOneByOrFail({id:v.approved.id})).status).toBe('APPROVED');
+      expect(await db.getRepository(Job).findOneByOrFail({id:f.ownJob.id})).toMatchObject({status:'pending',assignedRouteId:null});
+      expect(await db.getRepository(Event).countBy({routeId:f.route.id})).toBe(0);
+    });
+
+  it('legacy assignment is allowed at, not one second before, a different driver’s overnight truck handoff',async()=>{
+    const f=await fixture(), other=await db.getRepository(Driver).save({organizationId:f.own.organizationId,
+      firstName:'Night',lastName:'Synthetic',phone:'5550100000',email:randomUUID()+'@example.test',
+      licenseNumber:randomUUID(),licenseExpiryDate:new Date('2031-01-01')});
+    await db.getRepository(Shift).save({driverId:other.id,vehicleId:f.first.id,shiftDate:'2030-01-02',
+      scheduledStart:'2030-01-02T23:00:00-06:00',scheduledEnd:'2030-01-03T10:00:00-06:00',status:'scheduled'});
+    const routes=db.getRepository(Route);
+    await routes.update(f.route.id,{plannedStart:new Date('2030-01-03T09:59:59-06:00'),totalDurationMinutes:60});
+    await expect(service().assignDriver(f.route.id,f.ownDriver.id,f.own)).rejects.toMatchObject({response:{code:'SHIFT_RESERVATION_CONFLICT'}});
+    await routes.update(f.route.id,{plannedStart:new Date('2030-01-03T10:00:00-06:00')});
+    await expect(service().assignDriver(f.route.id,f.ownDriver.id,f.own)).resolves.toMatchObject({status:'assigned',driverId:f.ownDriver.id});
+  });
+
   it('denies a legacy version publish after suspension without superseding or changing the route', async () => {
     const f = await fixture();
     const versions = await versionFixture(f, { route: { jobIds: [f.ownJob.id] }, driverId: f.ownDriver.id });

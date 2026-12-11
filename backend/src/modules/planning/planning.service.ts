@@ -9,7 +9,7 @@ import {
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, FindOptionsWhere, In, IsNull, Raw, Repository } from 'typeorm';
+import { DataSource, EntityManager, FindOptionsWhere, In, IsNull, LessThan, MoreThan, Raw, Repository } from 'typeorm';
 import { firstValueFrom } from 'rxjs';
 import {
   evaluateJobRoutingReadiness,
@@ -26,7 +26,8 @@ import {
 } from '../dispatch/dto/routing-service.dto';
 import { Driver } from '../drivers/entities/driver.entity';
 import { Shift } from '../drivers/entities/shift.entity';
-import { fleetDay, laneShift, verifySolvedShift, type FleetDay, type LaneShift } from './planner-shift';
+import { fleetDay, laneShift, reserve, verifySolvedShift, type FleetDay, type LaneShift } from './planner-shift';
+import { activeRouteReservations, bookingsConflict, type ResourceReservation } from './route-reservation';
 import { Job, JobPriority, JobStatus } from '../jobs/entities/job.entity';
 import { JobStop } from '../jobs/entities/job-stop.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
@@ -430,7 +431,7 @@ export class PlanningService {
     return lockedVehicleByJobId;
   }
 
-  private async readFleetDay(organizationId: string, serviceDate: string, manager: EntityManager) {
+  private async readFleetDay(organizationId: string, serviceDate: string, manager: EntityManager, vehicles: Vehicle[]) {
     const org = await manager.getRepository(Organization).findOne({
       where: {id: organizationId}, select: {id: true, serviceTimezone: true},
     });
@@ -438,15 +439,34 @@ export class PlanningService {
     // shift_date is a database DATE. Passing a JS Date here makes this comparison
     // depend on the host timezone. Scope both sides of nullable vehicle associations.
     const shiftDate = Raw(alias => alias + ' = CAST(:serviceDate AS date)', {serviceDate});
-    const shifts = await manager.getRepository(Shift).find({where: [
-      {shiftDate, driver: {organizationId}, vehicleId: IsNull()},
-      {shiftDate, driver: {organizationId}, vehicle: {organizationId}},
+    const scopedShifts = (filter: FindOptionsWhere<Shift>) => manager.getRepository(Shift).find({where: [
+      {...filter, driver: {organizationId}, vehicleId: IsNull()},
+      {...filter, driver: {organizationId}, vehicle: {organizationId}},
     ], select: {id: true, driverId: true, vehicleId: true, status: true, scheduledStart: true, scheduledEnd: true}});
+    const shifts = await scopedShifts({shiftDate});
+    let day: FleetDay;
     try {
-      return fleetDay(serviceDate, org.serviceTimezone, shifts);
+      day = fleetDay(serviceDate, org.serviceTimezone, shifts);
     } catch {
       throw new BadRequestException('Cannot resolve the service date in the configured fleet timezone.');
     }
+    // Query physical intervals, not yesterday's date or a fixed 24h day.
+    // A long shift can start several dates earlier; a service-day lane can
+    // also extend into tomorrow's separately rostered shift.
+    const maxMinutes = vehicles.reduce((max, v) => Math.max(max, this.capacityForVehicle(v).maxShiftMinutes), 0);
+    let first = day.defaultStart, last = first + maxMinutes * 60000;
+    for (const rows of day.byDriver.values()) for (const row of rows) {
+      first = Math.min(first, new Date(row.scheduledStart).getTime());
+      last = Math.max(last, new Date(row.scheduledEnd).getTime());
+    }
+    if (!Number.isFinite(new Date(last).getTime())) throw new BadRequestException('Invalid fleet shift horizon.');
+    if (first < last) {
+      const neighbours = await scopedShifts({status: In(['scheduled','in_progress']),
+        scheduledStart: LessThan(new Date(last)), scheduledEnd: MoreThan(new Date(first))});
+      const seen = new Set(shifts.map(s => s.id));
+      reserve(day, neighbours.filter(s => !seen.has(s.id)));
+    }
+    return day;
   }
 
   private buildPlannerOptimizeRequest(params: {
@@ -561,7 +581,7 @@ export class PlanningService {
     drivers: Driver[];
     lockedStops: Map<string, RoutePlanStop>;
   }): Promise<DraftPlanComputation> {
-    const day = await this.readFleetDay(params.plan.organizationId, params.plan.serviceDate, this.dataSource.manager);
+    const day = await this.readFleetDay(params.plan.organizationId, params.plan.serviceDate, this.dataSource.manager, params.availableVehicles);
     const groups = this.createDraftGroups(
       params.plan.id,
       params.availableVehicles,
@@ -730,7 +750,8 @@ export class PlanningService {
       groups: savedGroups,
       stops: planStops,
       metrics: {
-        vehicleShifts: Object.fromEntries(windows),
+        vehicleShifts: Object.fromEntries(optimizeResponse.routes.filter(r => r.ordered_stops.length).map(r =>
+          [r.vehicle_id, {...windows.get(r.vehicle_id)!, durationSeconds: r.total_duration_s}])),
         routeCount: optimizeResponse.routes.filter(
           (route) => route.ordered_stops.length > 0,
         ).length,
@@ -1104,27 +1125,44 @@ export class PlanningService {
 
   private async currentLaneShifts(plan: RoutePlan, groups: RoutePlanGroup[], manager: EntityManager) {
     const solved = plan.metrics?.vehicleShifts;
-    const valid = new Map<string, LaneShift>();
+    const valid = new Map<string, LaneShift & { durationSeconds: number }>();
     if (!isObjectRecord(solved) || !groups.length) return valid;
-    let day: FleetDay;
-    try {
-      day = await this.readFleetDay(plan.organizationId, plan.serviceDate, manager);
-    } catch (error) {
-      if (error instanceof BadRequestException) return valid;
-      throw error;
-    }
     const ids = groups.flatMap(g => g.vehicleId ? [g.vehicleId] : []);
     const vehicles = ids.length ? await manager.getRepository(Vehicle).find({
       where: {organizationId: plan.organizationId, id: In(ids)},
     }) : [];
+    let day: FleetDay;
+    try {
+      day = await this.readFleetDay(plan.organizationId, plan.serviceDate, manager, vehicles);
+    } catch (error) {
+      if (error instanceof BadRequestException) return valid;
+      throw error;
+    }
     for (const group of groups) {
       const vehicle = vehicles.find(v => v.id === group.vehicleId);
       const previous = vehicle && solved[vehicle.id];
       if (!vehicle || !isObjectRecord(previous)) continue;
       const now = laneShift(day, vehicle.id, group.driverId ?? null, this.capacityForVehicle(vehicle).maxShiftMinutes);
-      if (now && Object.entries(now).every(([key, value]) => previous[key] === value)) valid.set(group.id, now);
+      const duration = previous.durationSeconds;
+      if (now && Object.entries(now).every(([key, value]) => previous[key] === value) &&
+        typeof duration === 'number' && Number.isSafeInteger(duration) && duration > 0 &&
+        Math.round(duration / 60) === Number(group.totalDurationMinutes) &&
+        Date.parse(now.start) + duration * 1000 <= Date.parse(now.end)) {
+        valid.set(group.id, {...now, durationSeconds: duration});
+      }
     }
     return valid;
+  }
+
+  private async bookingConflicts(organizationId: string, shifts: Map<string, LaneShift & {durationSeconds: number}>, manager: EntityManager) {
+    const lanes = [...shifts].map(([groupId, lane]) => ({
+      groupId, driverId: lane.driverId, vehicleId: lane.vehicleId,
+      start: Date.parse(lane.start), end: Date.parse(lane.start) + lane.durationSeconds * 1000,
+    }));
+    const booked: ResourceReservation[] = await activeRouteReservations(manager, organizationId,
+      lanes.flatMap(lane => lane.driverId ? [lane.driverId] : []), lanes.map(lane => lane.vehicleId));
+    return lanes.filter(lane => booked.some(run => bookingsConflict(lane, run)) ||
+      lanes.some(other => lane !== other && bookingsConflict(lane, other))).map(lane => lane.groupId);
   }
 
   private async buildPublishReadiness(routePlanId: string, actor?: Actor) {
@@ -1145,6 +1183,10 @@ export class PlanningService {
         code: 'SHIFT_REOPTIMIZATION_REQUIRED', severity: 'blocking', canAcceptRisk: false, groupId: group.id,
         message: 'The current driver/vehicle shift does not match a verified solve. Reoptimize before publishing.',
       });
+      for (const groupId of await this.bookingConflicts(routePlan.organizationId, current, this.dataSource.manager)) {
+        blockers.push({code: 'RESOURCE_ALREADY_BOOKED', severity: 'blocking', canAcceptRisk: false, groupId,
+          message: 'This driver or vehicle is already booked during the planned run. Choose a different resource or shift and reoptimize.'});
+      }
     }
 
     if (!groups.length || !stops.length) {
@@ -2658,7 +2700,9 @@ export class PlanningService {
     const publication = await this.dataSource.transaction(async (manager) => {
       const organization = await manager.getRepository(Organization).findOne({
         where: { id: routePlan.organizationId },
-        lock: { mode: 'pessimistic_read' },
+        // Same first transaction lock as shift edits. Distinct plan and job
+        // locks alone cannot prevent two runs claiming the same resource.
+        lock: { mode: 'pessimistic_write' },
       });
       if (!organization) throw new UnauthorizedException('Customer service is unavailable');
       await assertOrganizationServiceActive(manager, routePlan.organizationId);
@@ -2712,6 +2756,9 @@ export class PlanningService {
       const usedGroups = currentGroups.filter(group => currentStops.some(s => s.routePlanGroupId === group.id));
       const shifts = await this.currentLaneShifts(currentPlan, usedGroups, manager);
       if (shifts.size !== usedGroups.length) throw new ConflictException('Vehicle shifts changed during publication; reoptimize before publishing.');
+      if ((await this.bookingConflicts(currentPlan.organizationId, shifts, manager)).length) {
+        throw new ConflictException({code:'RESOURCE_ALREADY_BOOKED', message:'The driver or vehicle was booked before publication; reoptimize before publishing.'});
+      }
       const currentJobs = new Map(lockedJobs.map((job) => [job.id, job]));
       const createdRoutes: Route[] = [];
       for (const group of usedGroups) {
@@ -2727,6 +2774,7 @@ export class PlanningService {
             routePlanId,
             routePlanGroupId: group.id,
             publishedAt: new Date().toISOString(),
+            solvedDurationSeconds: shifts.get(group.id)!.durationSeconds,
             optimizer_provenance: publishedOptimizerProvenance,
             cargoInputs: solvedCargoInputs(jobIds.map((id) => currentJobs.get(id)!)),
           },

@@ -77,7 +77,7 @@ describe('PlanningService', () => {
   };
 
   function testedShift(vehicleId = 'veh-1', driverId = 'drv-1', date = '2026-04-10') {
-    return {[vehicleId]: {vehicleId, driverId, shiftId: null, serviceTimezone: 'UTC',
+    return {[vehicleId]: {vehicleId, driverId, shiftId: null, serviceTimezone: 'UTC', durationSeconds: 3600,
       start: date + 'T08:00:00.000Z', end: date + 'T16:00:00.000Z'}};
   }
 
@@ -263,10 +263,10 @@ describe('PlanningService', () => {
   it('requires a fresh solve for a legacy or changed shift, even if risk was accepted', async () => {
     const repo = createRepo([{id:'plan',organizationId:'org-1',serviceDate:'2026-04-10',status:'READY',
       warnings:[verifiedRoadNetworkWarning], metrics:{}, publishDecisions:[{decision:'accepted_risk',blockerCode:'SHIFT_REOPTIMIZATION_REQUIRED',groupId:'lane'}]}]);
-    const service = createPlanningService(repo, createRepo([{id:'lane',routePlanId:'plan',driverId:'drv-1',vehicleId:'veh-1'}]),
+    const service = createPlanningService(repo, createRepo([{id:'lane',routePlanId:'plan',driverId:'drv-1',vehicleId:'veh-1',totalDurationMinutes:60}]),
       createRepo([{id:'stop',routePlanId:'plan',routePlanGroupId:'lane',jobId:'job'}]),createRepo(),createRepo(),
       createRepo([{id:'veh-1',organizationId:'org-1'}]),createRepo(),createRepo(),createRepo(),createRepo(),createRepo());
-    const changes = [undefined, {...testedShift()['veh-1'],end:'2026-04-10T18:00:00.000Z'},
+    const changes = [undefined, {...testedShift()['veh-1'],durationSeconds:90}, {...testedShift()['veh-1'],end:'2026-04-10T18:00:00.000Z'},
       {...testedShift()['veh-1'],serviceTimezone:'America/Chicago'}, {...testedShift()['veh-1'],driverId:'old-driver'}];
     for (const before of changes) {
       repo.items[0].metrics.vehicleShifts = before ? {'veh-1':before} : undefined;
@@ -284,7 +284,7 @@ describe('PlanningService', () => {
     const jobs = createRepo([{...job, cargoConfirmation: null}]);
     const routes = createRepo();
     const service = createPlanningService(createRepo([plan]), createRepo([{id: 'lane', routePlanId: plan.id,
-      driverId: 'driver', vehicleId: 'van'}]), createRepo([{id: 'stop', routePlanId: plan.id, jobId: job.id,
+      driverId: 'driver', vehicleId: 'van', totalDurationMinutes:60}]), createRepo([{id: 'stop', routePlanId: plan.id, jobId: job.id,
       routePlanGroupId: 'lane', jobStopId: 'js', stopSequence: 1}]), jobs, createRepo(), createRepo([{id:'van',organizationId:'org-1'}]),
       createRepo(), createRepo(), routes, createRepo(), createRepo());
     const actor = { organizationId: 'org-1' };

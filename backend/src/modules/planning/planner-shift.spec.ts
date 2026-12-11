@@ -46,4 +46,50 @@ describe('fleet operating day and shift contract', () => {
       {...route,ordered_stops:[{...route.ordered_stops[0],eta:'2030-01-02T14:15Z'}]}])
       expect(() => verifySolvedShift(result,lane,epoch)).toThrow();
   });
+  it.each([
+    ['driver only','d1','other-truck','2030-01-02T16:00:00.000Z'],
+    ['truck only','other-driver','v1','2030-01-02T16:00:00.000Z'],
+    ['both','d1','v1','2030-01-02T16:00:00.000Z'],
+    ['neither','other-driver','other-truck','2030-01-02T14:00:00.000Z'],
+  ])('respects prior overnight occupancy of %s without taking an unrelated lane offline', (_label,driverId,vehicleId,expected) => {
+    const prior = scheduled({id:'night',driverId,vehicleId,scheduledStart:new Date('2030-01-02T05:00Z'), scheduledEnd:new Date('2030-01-02T16:00Z')});
+    const available = fleetDay('2030-01-02','America/Chicago',[],[prior]);
+    expect(laneShift(available,'v1','d1',480)).toMatchObject({start:expected,end:'2030-01-02T22:00:00.000Z'});
+  });
+  it.each([
+    ['exact handoff','2030-01-02T14:30:00Z',true],
+    ['one millisecond overlap','2030-01-02T14:30:00.001Z',false],
+  ])('%s compares actual instants before rounding', (_label,end,allowed) => {
+    for(const ids of [{driverId:'d1',vehicleId:'v2'},{driverId:'d2',vehicleId:'v1'}]){
+      const prior=scheduled({id:'night',...ids,scheduledStart:new Date('2030-01-02T04:00Z'),scheduledEnd:new Date(String(end))});
+      const result=laneShift(fleetDay('2030-01-02','America/Chicago',[scheduled()],[prior]),'v1','d1',480);
+      expect(!!result).toBe(allowed);
+    }
+  });
+  it.each([
+    ['2026-03-08','2026-03-07T23:00:00-06:00','2026-03-08T10:00:00-05:00','2026-03-08T15:00:00.000Z','2026-03-08T21:00:00.000Z'],
+    ['2026-11-01','2026-10-31T23:00:00-05:00','2026-11-01T10:00:00-06:00','2026-11-01T16:00:00.000Z','2026-11-01T22:00:00.000Z'],
+  ])('uses actual elapsed occupation and local 16:00 fallback deadline across %s', (date,start,end,expected,latest) => {
+    const previous=scheduled({id:'night',scheduledStart:new Date(start),scheduledEnd:new Date(end)});
+    expect(laneShift(fleetDay(date,'America/Chicago',[],[previous]),'v1','d1',480)).toMatchObject({start:expected,end:latest});
+  });
+  it('reserves the later repeated hour by offset and does not merge same-looking local times', () => {
+    const early=scheduled({id:'first',scheduledStart:new Date('2026-11-01T01:00-05:00'), scheduledEnd:new Date('2026-11-01T01:30-05:00')});
+    const late=scheduled({id:'later',driverId:'d2',scheduledStart:new Date('2026-11-01T01:00-06:00'), scheduledEnd:new Date('2026-11-01T01:30-06:00')});
+    const zoneDay=fleetDay('2026-11-01','America/Chicago',[early,late]);
+    expect(laneShift(zoneDay,'v1','d1',480)?.end).toBe('2026-11-01T06:30:00.000Z');
+    expect(laneShift(zoneDay,'v1','d2',480)?.start).toBe('2026-11-01T07:00:00.000Z');
+  });
+  it('does not turn two back-to-back roster entries into one extra-long shift', () => {
+    const first=scheduled({scheduledEnd:new Date('2030-01-02T18:00Z')});
+    const second=scheduled({id:'afternoon',scheduledStart:first.scheduledEnd});
+    expect(laneShift(day([second,first]),'v1','d1',720)).toMatchObject({shiftId:first.id,end:'2030-01-02T18:00:00.000Z'});
+    expect(laneShift(day([first,{...second,scheduledStart:new Date('2030-01-02T18:30Z')}]),'v1','d1',720)).toBeNull();
+  });
+  it('keeps fallback within its original end, blocks a fully occupied lane, and ignores cancelled neighbours', () => {
+    const all=scheduled({id:'long',scheduledStart:new Date('2030-01-01T05:00Z'),scheduledEnd:new Date('2030-01-02T22:00Z')});
+    const next=scheduled({id:'next',driverId:'d2',scheduledStart:new Date('2030-01-02T17:00Z'),scheduledEnd:new Date('2030-01-02T18:00Z')});
+    expect(laneShift(fleetDay('2030-01-02','America/Chicago',[],[all]),'v1','d1',480)).toBeNull();
+    expect(laneShift(fleetDay('2030-01-02','America/Chicago',[],[next,{...all,status:'cancelled'}]),'v1','d1',480)?.end).toBe('2030-01-02T17:00:00.000Z');
+  });
 });

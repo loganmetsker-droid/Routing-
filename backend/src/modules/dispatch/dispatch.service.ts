@@ -1,3 +1,4 @@
+import { assertRouteResourcesAvailable } from '../planning/route-reservation';
 import {
   Injectable,
   Logger,
@@ -1869,6 +1870,7 @@ export class DispatchService {
       route.totalDurationMinutes = typeof snapshotRoute.totalDurationMinutes === 'number'
         ? Number(snapshotRoute.totalDurationMinutes) : route.totalDurationMinutes;
       route.jobCount = Array.isArray(route.jobIds) ? route.jobIds.length : route.jobCount;
+      await this.checkOperationalReservation(manager, route);
       this.syncPersistedWorkflowStatus(route);
       await manager.getRepository(Route).save(route);
       await this.resequenceRouteRunStops(manager, route.id, route.organizationId, nextJobIds);
@@ -1887,7 +1889,7 @@ export class DispatchService {
         payload: { versionId: saved.id, versionNumber: saved.versionNumber },
       }, manager);
       return { route, saved };
-    });
+    }, true);
     // The locked row omits its relation; emit the committed tenant-filtered
     // shape used by normal route reads.
     this.dispatchGateway.emitRouteUpdated(await this.attachVisibleVehicle(route, actor));
@@ -2070,7 +2072,7 @@ export class DispatchService {
     const organizationId = visibleRoute.organizationId;
     const updatedRoute = await this.routeRepository.manager.transaction(async (manager) => {
       const organization = await manager.getRepository(Organization).findOne({
-        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+        where: { id: organizationId }, lock: { mode: 'pessimistic_write' },
       });
       if (!organization) throw new ForbiddenException('Customer service is unavailable');
       return this.assignDriverWithHeldOrganizationLock(manager, organizationId, routeId, driverId, actor);
@@ -2137,6 +2139,7 @@ export class DispatchService {
     route.driverId = driverId;
     if (route.status === RouteStatus.PLANNED) route.status = RouteStatus.ASSIGNED;
     this.syncPersistedWorkflowStatus(route);
+    await this.checkOperationalReservation(manager, route);
     await manager.getRepository(Driver).update({ id: driverId, organizationId }, {
       status: 'on_route', currentVehicleId: route.vehicleId,
     });
@@ -2194,7 +2197,7 @@ export class DispatchService {
       // The service-off transition takes this organization lock first. Keep it
       // through all route/vehicle/job writes so suspension cannot interleave.
       const organization = await manager.getRepository(Organization).findOne({
-        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+        where: { id: organizationId }, lock: { mode: 'pessimistic_write' },
       });
       if (!organization) throw new ForbiddenException('Customer service is unavailable');
       await assertOrganizationServiceActive(manager, organizationId);
@@ -2232,6 +2235,7 @@ export class DispatchService {
       route.status = RouteStatus.IN_PROGRESS;
       route.actualStart = new Date();
       this.syncPersistedWorkflowStatus(route);
+      await this.checkOperationalReservation(manager, route);
       await manager.getRepository(Vehicle).update({ id: route.vehicleId, organizationId }, { status: 'in_route' });
       if (route.jobIds.length) {
         const claim = await manager.getRepository(Job).createQueryBuilder().update()
@@ -2269,11 +2273,20 @@ export class DispatchService {
     return updatedRoute;
   }
 
-  /** Serialize legacy route writes with the Trovan service-off transition. */
+  private async checkOperationalReservation(manager: EntityManager, route: Route) {
+    if (route.status === RouteStatus.ASSIGNED || route.status === RouteStatus.IN_PROGRESS) {
+      await assertRouteResourcesAvailable(manager, route);
+    }
+  }
+
+  /** Acquire the exclusive fleet lock before resource-affecting writes, in the
+   * same order as roster creation and plan publication. Other workflows retain
+   * their existing shared suspension barrier. */
   private async withActiveLockedRoute<T>(
     id: string,
     actor: DispatchActorContext | undefined,
     work: (manager: EntityManager, route: Route & { organizationId: string }) => Promise<T>,
+    reserveResources = false,
   ): Promise<T> {
     const visibleRoute = await this.findOne(id, actor);
     if (!visibleRoute.organizationId) {
@@ -2281,10 +2294,8 @@ export class DispatchService {
     }
     const organizationId = visibleRoute.organizationId;
     return this.routeRepository.manager.transaction(async (manager) => {
-      // Suspension takes the organization write lock first. Retain this read
-      // lock until every related route/job/vehicle change has committed.
       const organization = await manager.getRepository(Organization).findOne({
-        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+        where: { id: organizationId }, lock: { mode: reserveResources ? 'pessimistic_write' : 'pessimistic_read' },
       });
       if (!organization) throw new ForbiddenException('Customer service is unavailable');
       await assertOrganizationServiceActive(manager, organizationId);
@@ -2307,7 +2318,7 @@ export class DispatchService {
     }
     return this.routeRepository.manager.transaction(async (manager) => {
       const organization = await manager.getRepository(Organization).findOne({
-        where: { id: organizationId }, lock: { mode: 'pessimistic_read' },
+        where: { id: organizationId }, lock: { mode: 'pessimistic_write' },
       });
       if (!organization) throw new ForbiddenException('Customer service is unavailable');
       await assertOrganizationServiceActive(manager, organizationId);
@@ -2577,6 +2588,7 @@ export class DispatchService {
         warnings: ['Route contains no assigned jobs'],
         dropped_jobs: [],
       };
+      delete route.routeData.solvedDurationSeconds;
       this.syncPersistedWorkflowStatus(route);
       return routes.save(route);
     }
@@ -2619,6 +2631,10 @@ export class DispatchService {
       is_fallback: routingResponse.is_fallback || false,
       fallback_reason: routingResponse.fallback_reason || null,
     };
+    // This solve supersedes any exact seconds inherited from a planner route.
+    // Never compare new stops against an old return time just because their
+    // rounded minutes happen to match.
+    delete route.routeData.solvedDurationSeconds;
     this.syncPersistedWorkflowStatus(route);
     return routes.save(route);
   }
@@ -2693,6 +2709,7 @@ export class DispatchService {
         polyline,
         manager,
       );
+      await this.checkOperationalReservation(manager, saved);
       await this.resequenceRouteRunStops(manager, routeId, organizationId, newJobOrder);
       await this.logDispatchEvent({
         organizationId,
@@ -2709,7 +2726,7 @@ export class DispatchService {
         },
       }, manager);
       return saved;
-    });
+    }, true);
 
     this.logger.log(
       `Route ${routeId} stops reordered. New distance: ${updatedRoute.totalDistanceKm} km`,
@@ -2850,6 +2867,9 @@ export class DispatchService {
           lockedSource, nextSourceOrder, undefined, sourceResponse, sourcePolyline, manager);
         const updatedTargetRoute = await this.applyJobOrderToRoute(
           lockedTarget, nextTargetOrder, undefined, targetResponse, targetPolyline, manager);
+        // Check the final pair together; both saves still roll back on a conflict.
+        await this.checkOperationalReservation(manager, updatedSourceRoute);
+        await this.checkOperationalReservation(manager, updatedTargetRoute);
         const targetStops = await stops.createQueryBuilder('stop')
           .where('stop.routeId = :routeId', { routeId: lockedTarget.id })
           .andWhere('stop.organizationId = :organizationId', { organizationId })
@@ -3810,6 +3830,7 @@ export class DispatchService {
       targetRoute.eta = null;
       targetRoute.totalDistanceKm = null;
       targetRoute.totalDurationMinutes = null;
+      delete targetRoute.routeData.solvedDurationSeconds;
       this.syncPersistedWorkflowStatus(targetRoute);
       updatedTarget = await manager.getRepository(Route).save(targetRoute);
 
@@ -3876,6 +3897,13 @@ export class DispatchService {
       };
     }
 
+    if (request.action !== 'reassign_driver') {
+      // Reroute apply has not obtained a new road solve for this stop geometry
+      // or hold. It cannot keep the old return time as an availability guarantee.
+      route.totalDurationMinutes = null;
+      route.eta = null;
+      if (route.routeData) delete route.routeData.solvedDurationSeconds;
+    }
     request.status = 'applied';
     request.appliedBy = this.getActorUserId(actor);
     request.appliedAt = new Date();
@@ -3958,12 +3986,14 @@ export class DispatchService {
       packId: constraintDiagnostics.selectedPackId,
     }, manager);
 
+    await this.checkOperationalReservation(manager, updatedRoute);
+    if (updatedTarget) await this.checkOperationalReservation(manager, updatedTarget);
     return { saved, updatedRoute, updatedTarget, childRoute };
     };
     const result = visibleTarget
       ? await this.withActiveLockedRoutePair(visibleRoute, visibleTarget,
           (manager, source, target) => applyLocked(manager, source as Route & { organizationId: string }, target))
-      : await this.withActiveLockedRoute(routeId, actor, (manager, route) => applyLocked(manager, route));
+      : await this.withActiveLockedRoute(routeId, actor, (manager, route) => applyLocked(manager, route), true);
     if (result.blockedError) throw result.blockedError;
     if (!result.saved || !result.updatedRoute) {
       throw new BadRequestException('Reroute apply did not produce a result');

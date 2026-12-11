@@ -48,7 +48,8 @@ describe.skipIf(!url)('staff support-session persistence with isolated PostgreSQ
     Vehicle = compiled('modules/vehicles/entities/vehicle.entity.js').Vehicle;
     Driver = compiled('modules/drivers/entities/driver.entity.js').Driver;
     Service = compiled('modules/staff-operations/staff-support-sessions.service.js').StaffSupportSessionsService;
-    entities = [Organization, AppUser, AuthSession, Access, Support, Log, Revocation, Job, Customer, Route, RunStop, Vehicle, Driver,
+    const Shift = compiled('modules/drivers/entities/shift.entity.js').Shift;
+    entities = [Organization, AppUser, AuthSession, Access, Support, Log, Revocation, Job, Customer, Route, RunStop, Vehicle, Driver, Shift,
       DispatchException, Version, Event, Reroute, ApiKey, Endpoint, Delivery];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);

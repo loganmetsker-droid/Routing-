@@ -19,6 +19,7 @@ import { RouteRunStop } from './entities/route-run-stop.entity';
 import { StopEvent } from './entities/stop-event.entity';
 import { DispatchException } from './entities/dispatch-exception.entity';
 import { exceptionTransitionEventType, transitionDispatchException } from './exception-lifecycle';
+import { assertRouteResourcesAvailable } from '../planning/route-reservation';
 import { ProofArtifact } from './entities/proof-artifact.entity';
 import { ProofUploadIntent } from './entities/proof-upload-intent.entity';
 import { RouteRunMessage, RouteRunMessageSenderRole } from './entities/route-run-message.entity';
@@ -653,7 +654,7 @@ export class RouteRunsService {
     return this.routes.manager.transaction(async (manager) => {
       const organization = await manager.getRepository(Organization).findOne({
         where: { id: visible.organizationId },
-        lock: { mode: 'pessimistic_read' },
+        lock: { mode: 'pessimistic_write' },
       });
       if (!organization) throw new UnauthorizedException('Customer service is unavailable');
       const serviceAccessVersion = await assertOrganizationServiceActive(manager, visible.organizationId);
@@ -662,7 +663,7 @@ export class RouteRunsService {
         lock: { mode: 'pessimistic_write' },
       });
       if (!route) throw new NotFoundException(`Route run not found: ${routeId}`);
-      const driver = await this.resolveActorDriver(actor);
+      const driver = await this.resolveActorDriver(actor, manager);
       if (driver && route.driverId !== driver.id) {
         throw new NotFoundException(`Route run not found: ${routeId}`);
       }
@@ -1390,6 +1391,7 @@ export class RouteRunsService {
           blockers: readiness.blockers,
         });
       }
+      await assertRouteResourcesAvailable(manager, current);
       current.status = RouteStatus.ASSIGNED;
       current.workflowStatus = RouteWorkflowStatus.READY_FOR_DISPATCH;
       current.dispatchedAt = dispatchedAt;
@@ -1417,6 +1419,7 @@ export class RouteRunsService {
           blockers: readiness.blockers,
         });
       }
+      await assertRouteResourcesAvailable(manager, {...current,status:RouteStatus.IN_PROGRESS});
       current.status = RouteStatus.IN_PROGRESS;
       current.workflowStatus = RouteWorkflowStatus.IN_PROGRESS;
       current.actualStart = new Date();
@@ -1468,7 +1471,7 @@ export class RouteRunsService {
       let nextVehicleId = payload.vehicleId || current.vehicleId;
       const nextDriverId = payload.driverId !== undefined ? payload.driverId || null : current.driverId;
       if (nextDriverId) {
-        const driver = await this.drivers?.findOne({
+        const driver = await manager.getRepository(Driver).findOne({
           where: { id: nextDriverId, organizationId },
         });
         if (!driver) throw new NotFoundException('Driver is unavailable to this organization');
@@ -1476,10 +1479,11 @@ export class RouteRunsService {
           nextVehicleId = driver.currentVehicleId;
         }
       }
-      const vehicle = nextVehicleId && await this.vehicles?.findOne({
+      const vehicle = nextVehicleId && await manager.getRepository(Vehicle).findOne({
         where: { id: nextVehicleId, organizationId },
       });
       if (!vehicle) throw new NotFoundException('Vehicle is unavailable to this organization');
+      await assertRouteResourcesAvailable(manager, {...current, driverId:nextDriverId, vehicleId:nextVehicleId});
       current.driverId = nextDriverId;
       current.vehicleId = nextVehicleId;
       await manager.getRepository(RouteAssignment).save(this.routeAssignments.create({

@@ -134,8 +134,9 @@ describe.skipIf(!url)('staff support capability HTTP boundary with isolated Post
     ContractEvent = compiled('modules/staff-operations/entities/pilot-contract-event.entity.js').PilotContractEvent;
     EvaluationEvent = compiled('modules/staff-operations/entities/pilot-evaluation-event.entity.js').PilotEvaluationEvent;
     const Revocation = compiled('modules/auth/entities/workos-revocation.entity.js').WorkosRevocation;
+    const Shift = compiled('modules/drivers/entities/shift.entity.js').Shift;
     entities = [Organization, User, Membership, Session, Support, Log, Access, Revocation, Job, Customer,
-      Link, Route, RunStop, Driver, Vehicle, DispatchException, Version, Event, Reroute,
+      Link, Route, RunStop, Driver, Vehicle, Shift, DispatchException, Version, Event, Reroute,
       ApiKey, WebhookEndpoint, WebhookDelivery,
       ContractEvent, EvaluationEvent];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();

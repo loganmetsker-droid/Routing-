@@ -31,6 +31,10 @@ In candidate mode the optimizer runs in the same pinned dependency image, with a
 
 ## Evidence to keep privately
 
+**Overnight availability check:** a shift's roster date identifies the day it starts; its driver and any bound truck remain reserved until the scheduled end instant. Use an explicit UTC offset or Z for both shift timestamps (especially in the repeated fall-back hour). An 08:00 default lane may start later after a prior booking, but its original end does not move. Exact end/start handoffs are valid; even a partial overlap on just one resource is not. The solver uses one continuous working interval, not the time on both sides of a break. Drafts are provisional: if someone books a resource after planning, refresh, review the conflicting assignment and solve again. Do not use accepted risk to override a booking conflict. Routes solved before exact return-duration evidence was recorded must be solved again before publication.
+
+The disposable backend suite exercises both DST transitions, overlap/refusal, exact handoff, and two concurrent same-fleet writers. The positive CSV road rehearsal is a different check: use the ordinary unchanged daytime download through driver service and independent dispatcher proof readback. Neither test substitutes for protected staging.
+
 For each invocation record exact commit, UTC time, exit code, selected case, expected outcome and the redacted checkpoints. Never archive full request headers, credentials, real customer records or production downloads. If a case fails, distinguish a product fault, a broken fixture, an unavailable prerequisite, and an unapproved external action. Do not retry a real external write to fill an evidence gap.
 
 For the next phase see the [protected staging decision](first-fleet-staging-decision.md), [four hosted cases](first-fleet-hosted-cases.md), [company boundaries](first-fleet-company-boundaries.md), [recovery runbook](backup-restore.md), and [operator-led customer onboarding](operator-first-fleet-onboarding.md).

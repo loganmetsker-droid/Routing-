@@ -16,7 +16,12 @@ describe('Reassignment ownership', () => {
       const service = Object.assign(Object.create(RouteRunsService.prototype), {
         getAccessibleRoute: async () => route, routes, routeAssignments: assignments,
         transitionActiveRoute: async (_id: string, _actor: any, transition: any) => {
-          await transition(route, { getRepository: () => assignments });
+          await transition(route, { getRepository: (entity: {name: string}) => {
+            if (entity.name === 'Driver') return service.drivers;
+            if (entity.name === 'Vehicle') return service.vehicles;
+            if (entity.name === 'Route' || entity.name === 'Shift') return {find: async () => []};
+            return assignments;
+          } });
           await routes.save(route);
           return { route, serviceAccessVersion: 0 };
         },

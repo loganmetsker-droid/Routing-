@@ -34,7 +34,7 @@ describe.skipIf(!url)('Driver shift relation ownership with PostgreSQL', () => {
   const service = (connection = db) => new DriversService(
     connection.getRepository(Driver), connection.getRepository(Shift), connection.getRepository(Vehicle),
   );
-  const shifts = () => new ShiftsService(db.getRepository(Shift), db.getRepository(Driver), db.getRepository(Vehicle));
+  const shifts = () => new ShiftsService(db.getRepository(Shift));
 
   async function fixture(withValid = true) {
     const own = { organizationId: randomUUID() }; const foreign = { organizationId: randomUUID() };

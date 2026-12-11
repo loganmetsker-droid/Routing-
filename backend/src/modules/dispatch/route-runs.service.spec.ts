@@ -12,6 +12,7 @@ import { RouteRunMessage } from './entities/route-run-message.entity';
 import { Organization } from '../organizations/entities/organization.entity';
 import { OrganizationServiceAccess } from '../organizations/entities/organization-service-access.entity';
 import { Driver } from '../drivers/entities/driver.entity';
+import { Shift } from '../drivers/entities/shift.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Job } from '../jobs/entities/job.entity';
 import { JobStop } from '../jobs/entities/job-stop.entity';
@@ -24,6 +25,7 @@ describe('RouteRunsService', () => {
   };
 
   function matchesWhere(item: Record<string, any>, where: Record<string, any>) {
+    if (Array.isArray(where)) return where.some(part => matchesWhere(item,part));
     return Object.entries(where).every(([key, val]) => {
       if (Array.isArray((val as any)?._value)) return (val as any)._value.includes(item[key]);
       if ((val as any)?._type === 'lessThanOrEqual') {
@@ -82,6 +84,7 @@ describe('RouteRunsService', () => {
           if (transactionRepositories.has(entity)) return transactionRepositories.get(entity);
           if (entity === Route) return repo;
           if (entity === Job) return createRepo([]);
+          if (entity === Shift) return createRepo([]);
           if (entity === Driver) return {
             findOne: async ({ where }: any) => where.organizationId === 'org-1' && where.id === 'driver-1'
               ? { id: 'driver-1', organizationId: 'org-1', employmentStatus: 'active' }
@@ -1216,6 +1219,7 @@ describe('RouteRunsService', () => {
     ]);
     const assignments = createRepo();
     routes.transactionRepositories.set(RouteAssignment, assignments);
+    routes.transactionRepositories.set(Driver, drivers);
     const service = new RouteRunsService(
       routes,
       createRepo(),

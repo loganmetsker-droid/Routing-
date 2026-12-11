@@ -48,11 +48,12 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
 
   afterAll(async () => { if (db?.isInitialized) await db.destroy(); });
 
-  async function fixture() {
-    const organizationId = randomUUID();
-    await db.getRepository(Organization).save({ id: organizationId,
+  async function fixture(options: { organizationId?: string; vehicleId?: string; driverId?: string } = {}) {
+    const organizationId = options.organizationId ?? randomUUID();
+    if (!options.organizationId) await db.getRepository(Organization).save({ id: organizationId,
       name: 'Synthetic customer', slug: randomUUID() });
-    const vehicle = await db.getRepository(Vehicle).save({ organizationId,
+    const vehicle = options.vehicleId ? await db.getRepository(Vehicle).findOneByOrFail({id:options.vehicleId, organizationId})
+      : await db.getRepository(Vehicle).save({ organizationId,
       make: 'Synthetic', model: 'Van', year: 2026, licensePlate: randomUUID().slice(0, 12) });
     const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organizationId),
       customerName: 'Synthetic planned job', status: 'pending',
@@ -62,11 +63,11 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     const plan = await db.getRepository(RoutePlan).save({ organizationId,
       serviceDate: '2030-01-01', status: 'READY', objective: 'distance', warnings: [warning],
       metrics: { cargoInputs: testCargoInputs([job.id], organizationId), vehicleShifts: {
-        [vehicle.id]: {vehicleId: vehicle.id, driverId: null, shiftId: null, serviceTimezone: 'UTC',
+        [vehicle.id]: {vehicleId: vehicle.id, driverId: options.driverId ?? null, shiftId: null, serviceTimezone: 'UTC', durationSeconds: 3600,
           start: '2030-01-01T08:00:00.000Z', end: '2030-01-01T16:00:00.000Z'},
       } } });
     const group = await db.getRepository(RoutePlanGroup).save({ routePlanId: plan.id,
-      groupIndex: 1, label: 'Synthetic route', vehicleId: vehicle.id });
+      groupIndex: 1, label: 'Synthetic route', vehicleId: vehicle.id, driverId: options.driverId ?? null, totalDurationMinutes: 60 });
     const stop = await db.getRepository(RoutePlanStop).save({ routePlanId: plan.id,
       routePlanGroupId: group.id, jobId: job.id, jobStopId: randomUUID(), stopSequence: 1 });
     const service = new PlanningService(
@@ -81,7 +82,7 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
       stops: await db.getRepository(RoutePlanStop).find({ where: { routePlanId: plan.id } }),
     }));
     vi.spyOn(service, 'buildPublishReadiness').mockResolvedValue({ ready: true });
-    return { organizationId, job, plan, service };
+    return { organizationId, vehicle, job, plan, service };
   }
 
   async function freshState(f: Awaited<ReturnType<typeof fixture>>) {
@@ -187,5 +188,69 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     expect(state.stops).toMatchObject([{ routeId: state.routes[0].id, jobId: f.job.id }]);
     expect(state.assignments).toMatchObject([{ routeId: state.routes[0].id }]);
     expect(state.job).toMatchObject({ status: 'scheduled', assignedRouteId: state.routes[0].id });
+  });
+
+  it.each(['driver', 'vehicle'])('allows exactly one of two competing publications sharing a %s', async resource => {
+    const driver = randomUUID();
+    const one = await fixture({driverId:driver});
+    const two = await fixture({organizationId:one.organizationId,
+      vehicleId:resource === 'vehicle' ? one.vehicle.id : undefined, driverId:resource === 'driver' ? driver : randomUUID()});
+    // Both plans, jobs and the nonshared resource are different. Hold the same
+    // physical organization's row until both write transactions are waiting.
+    const blocker = db.createQueryRunner();
+    await blocker.connect(); await blocker.startTransaction();
+    let requests: Promise<PromiseSettledResult<any>[]> | undefined;
+    try {
+      const [{pid}] = await blocker.query('SELECT pg_backend_pid() as pid');
+      await blocker.manager.getRepository(Organization).findOne({where:{id:one.organizationId},lock:{mode:'pessimistic_read'}});
+      requests = Promise.allSettled([one,two].map(f=>f.service.publish(f.plan.id,{organizationId:one.organizationId})));
+      let waiting = 0;
+      for (let attempt=0; attempt<100 && waiting<2; attempt++) {
+        const [row] = await db.query(`WITH RECURSIVE waiters(pid) AS (
+          SELECT $1::int UNION SELECT a.pid FROM pg_stat_activity a
+          JOIN waiters w ON w.pid = ANY(pg_blocking_pids(a.pid))
+        ) SELECT count(*) - 1 AS n FROM waiters`,[pid]);
+        waiting=Number(row.n);
+        if(waiting<2) await new Promise(r=>setTimeout(r,15));
+      }
+      expect(waiting).toBe(2);
+      await blocker.commitTransaction();
+      const results=await requests;
+      expect(results.filter(r=>r.status==='fulfilled')).toHaveLength(1);
+      expect(results.find(r=>r.status==='rejected')).toMatchObject({reason:{response:{code:'RESOURCE_ALREADY_BOOKED'}}});
+      const winner=results[0].status==='fulfilled'?one:two, loser=winner===one?two:one;
+      const state=await freshState(loser);
+      expect(state.routes).toHaveLength(1); expect(state.stops).toHaveLength(1);expect(state.assignments).toHaveLength(1);
+      expect(state.routes[0].jobIds).toEqual([winner.job.id]);expect(state.job.assignedRouteId).toBeNull();expect(state.plan.status).toBe('READY');
+    } finally {
+      if(blocker.isTransactionActive) await blocker.rollbackTransaction();
+      await blocker.release(); if(requests) await requests;
+    }
+  });
+
+  it.each([0,1])('compares a previous overnight booking at the return instant plus %i seconds',async excess=>{
+    const f=await fixture();
+    const seconds=9*3600+excess;
+    await db.getRepository(Route).save({organizationId:f.organizationId, vehicleId:f.vehicle.id, jobIds:[], jobCount:1,
+      status:'assigned',workflowStatus:'ready_for_dispatch',plannedStart:new Date('2029-12-31T23:00:00Z'),totalDurationMinutes:540,
+      routeData:{solvedDurationSeconds:seconds}});
+    const result=f.service.publish(f.plan.id,{organizationId:f.organizationId});
+    if(excess) await expect(result).rejects.toMatchObject({response:{code:'RESOURCE_ALREADY_BOOKED'}});
+    else await expect(result).resolves.toMatchObject({routeRuns:[{routeData:{solvedDurationSeconds:3600}}]});
+    const state=await freshState(f);expect(state.routes.length).toBe(excess?1:2);expect(state.plan.status).toBe(excess?'READY':'PUBLISHED');
+  });
+
+  it('refuses an old daylight solve after a different driver reserves the truck across midnight', async()=>{
+    const f=await fixture();
+    const driver=await db.getRepository('Driver').save({organizationId:f.organizationId,firstName:'Synthetic',lastName:'Overnight',
+      email:randomUUID()+'@example.invalid',phone:'5550100',licenseNumber:randomUUID(),licenseExpiryDate:'2031-01-01'});
+    await db.getRepository('Shift').save({driverId:driver.id,vehicleId:f.vehicle.id,shiftDate:'2029-12-31',status:'scheduled',
+      scheduledStart:new Date('2029-12-31T23:00Z'),scheduledEnd:new Date('2030-01-01T10:00Z')});
+    // The preflight is intentionally stale in this fixture: the guarded write
+    // itself must see the newly committed overnight roster through TypeORM.
+    await expect(f.service.publish(f.plan.id,{organizationId:f.organizationId})).rejects.toThrow(/shifts changed/i);
+    const state=await freshState(f);
+    expect(state.plan.status).toBe('READY');expect(state.job.assignedRouteId).toBeNull();
+    expect(state.routes).toHaveLength(0);expect(state.stops).toHaveLength(0);expect(state.assignments).toHaveLength(0);
   });
 });
