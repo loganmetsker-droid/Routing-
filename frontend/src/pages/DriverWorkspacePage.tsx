@@ -3,10 +3,10 @@ import { Box, Button, LinearProgress, Stack, Typography } from '@mui/material';
 import { Link as RouterLink } from '../router';
 import { StatusPill, type StatusPillTone } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
-import { TopoShellBackground } from '../components/TopoShellBackground';
 import LoadingState from '../components/ui/LoadingState';
+import ErrorState from '../components/ui/ErrorState';
 import { useDriverManifestQuery } from '../services/driverApi';
-import { trovanColors } from '../theme/designTokens';
+
 
 const driverPrimaryButtonSx = {
   minHeight: 56,
@@ -34,6 +34,11 @@ export default function DriverWorkspacePage() {
   if (manifestQuery.isLoading) {
     return <LoadingState label="Loading driver workspace..." minHeight="50vh" />;
   }
+  if (manifestQuery.isError || !manifest) {
+    return <Box role="alert"><ErrorState title="Couldn’t load assigned routes"
+      message="Your assignments could not be checked. Retry to load your route list."
+      onRetry={() => { void manifestQuery.refetch(); }} /></Box>;
+  }
 
   return (
     <Box
@@ -44,13 +49,11 @@ export default function DriverWorkspacePage() {
         px: { xs: 1.25, sm: 2 },
         pt: { xs: 'max(14px, env(safe-area-inset-top))', sm: 2 },
         pb: { xs: 'max(14px, env(safe-area-inset-bottom))', sm: 2 },
-        bgcolor: trovanColors.black[950],
-        background: `linear-gradient(180deg, ${trovanColors.black[950]} 0%, ${trovanColors.black[900]} 100%)`,
+        bgcolor: 'background.default',
         position: 'relative',
         overflowX: 'hidden',
       }}
     >
-      <TopoShellBackground active tone="black" quiet />
       <Stack
         spacing={1.2}
         sx={{
@@ -65,8 +68,8 @@ export default function DriverWorkspacePage() {
           variant="command"
           padding={1.5}
           sx={{
-            borderTop: `4px solid ${trovanColors.copper[500]}`,
-            bgcolor: 'rgba(31, 26, 23, 0.96)',
+            borderTop: '2px solid', borderTopColor: 'primary.main',
+            bgcolor: 'background.paper',
           }}
         >
           <Stack spacing={1.2}>
@@ -78,15 +81,15 @@ export default function DriverWorkspacePage() {
                   borderRadius: 1,
                   display: 'grid',
                   placeItems: 'center',
-                  bgcolor: 'rgba(185,113,41,0.14)',
-                  color: trovanColors.copper[500],
+                  bgcolor: 'action.selected',
+                  color: 'primary.main',
                   flex: '0 0 auto',
                 }}
               >
                 <LocalShipping />
               </Box>
               <Box sx={{ minWidth: 0 }}>
-                <Typography variant="subtitle2" sx={{ color: trovanColors.copper[500] }}>
+                <Typography variant="subtitle2" sx={{ color: 'primary.main' }}>
                   TROVAN DRIVER
                 </Typography>
                 <Typography variant="h5" component="h1" sx={{ lineHeight: 1.1, overflowWrap: 'anywhere' }}>
@@ -105,7 +108,7 @@ export default function DriverWorkspacePage() {
               variant="outlined"
               startIcon={<HelpOutline />}
               fullWidth
-              sx={{ borderColor: 'rgba(255,255,255,0.22)', color: '#FFF8ED' }}
+              sx={{ borderColor: 'divider', color: 'text.primary' }}
             >
               Driver Quick Start & Help
             </Button>
@@ -136,7 +139,7 @@ export default function DriverWorkspacePage() {
                           Today route
                         </Typography>
                         <Typography variant="h6" sx={{ overflowWrap: 'anywhere' }}>
-                          {route.nextStop?.presentation?.customerName || 'Next stop pending'}
+                          {route.nextStop ? route.nextStop.presentation?.customerName || 'Next stop' : 'No remaining stops'}
                         </Typography>
                       </Box>
                       <StatusPill
@@ -155,28 +158,30 @@ export default function DriverWorkspacePage() {
                         </Typography>
                       </Stack>
                       <LinearProgress
+                        aria-label={`Route ${route.routeRun.id} stop completion`}
+                        aria-valuetext={`${route.progress.completedStops} of ${route.progress.totalStops} stops completed`}
                         variant="determinate"
                         value={progress}
                         sx={{
                           height: 7,
                           borderRadius: 999,
-                          bgcolor: 'rgba(255,255,255,0.12)',
+                          bgcolor: 'action.hover',
                           '& .MuiLinearProgress-bar': {
-                            bgcolor: trovanColors.copper[500],
+                            bgcolor: 'primary.main',
                           },
                         }}
                       />
                     </Box>
 
                     <Stack spacing={0.75}>
-                      <Stack direction="row" spacing={0.8} alignItems="flex-start">
-                        <Place fontSize="small" sx={{ mt: 0.15, color: trovanColors.copper[500] }} />
+                      {route.nextStop && <Stack direction="row" spacing={0.8} alignItems="flex-start">
+                        <Place fontSize="small" sx={{ mt: 0.15, color: 'primary.main' }} />
                         <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
                           {route.nextStop?.presentation?.address || 'Address pending'}
                         </Typography>
-                      </Stack>
+                      </Stack>}
                       <Stack direction="row" spacing={0.8} alignItems="center">
-                        <Chat fontSize="small" sx={{ color: trovanColors.copper[500] }} />
+                        <Chat fontSize="small" sx={{ color: 'primary.main' }} />
                         <Typography variant="body2" color="text.secondary">
                           {route.messageSummary?.unreadCount || 0} unread messages
                         </Typography>
@@ -197,7 +202,7 @@ export default function DriverWorkspacePage() {
                       fullWidth
                       sx={driverPrimaryButtonSx}
                     >
-                      Start stop flow
+                      {route.nextStop ? 'Start stop flow' : 'View route'}
                     </Button>
                   </Stack>
                 </SurfacePanel>

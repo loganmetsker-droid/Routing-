@@ -44,6 +44,26 @@ export type PalletLoadUnit = {
   incompatibleWithTags?: string[] | null;
 };
 
+export type ReviewedPalletGroup = PalletLoadUnit & { stackable: boolean };
+export const manifestGroupKeys: (keyof ReviewedPalletGroup)[] = ['id','label','quantity','lengthIn','widthIn','heightIn','weightLb',
+  'stackable','maxStackLevels','fragile','rotationAllowed','compatibilityTags','incompatibleWithTags'];
+
+/** Shared write/display boundary: an unrecognized restriction must be reviewed, never ignored. */
+export function isReviewableManifest(value: unknown): value is ReviewedPalletGroup[] {
+  const positive = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0;
+  const tags = (v: unknown) => v == null || (Array.isArray(v) && v.every(tag => typeof tag === 'string' && tag.trim().length > 0));
+  return Array.isArray(value) && value.length > 0 && value.every(group => {
+    if (!group || Array.isArray(group) || typeof group !== 'object') return false;
+    const g = group as Record<string,unknown>;
+    return Object.keys(g).every(k => manifestGroupKeys.includes(k as keyof ReviewedPalletGroup)) &&
+      [g.id,g.label].every(v => v == null || typeof v === 'string') && Number.isSafeInteger(g.quantity) &&
+      [g.quantity,g.lengthIn,g.widthIn,g.heightIn,g.weightLb].every(positive) && typeof g.stackable === 'boolean' &&
+      [g.fragile,g.rotationAllowed].every(v => v == null || typeof v === 'boolean') &&
+      (g.maxStackLevels == null || (Number.isSafeInteger(g.maxStackLevels) && positive(g.maxStackLevels))) &&
+      [g.compatibilityTags,g.incompatibleWithTags].every(tags);
+  });
+}
+
 export type VehicleConstraintRequirements = {
   allowedVehicleIds?: string[] | null;
   prohibitedVehicleIds?: string[] | null;

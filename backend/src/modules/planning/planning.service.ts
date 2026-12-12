@@ -1,13 +1,15 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, FindOptionsWhere, In, IsNull, Repository } from 'typeorm';
+import { DataSource, EntityManager, FindOptionsWhere, In, IsNull, LessThan, MoreThan, Raw, Repository } from 'typeorm';
 import { firstValueFrom } from 'rxjs';
 import {
   evaluateJobRoutingReadiness,
@@ -23,16 +25,23 @@ import {
   OptimizeResponse,
 } from '../dispatch/dto/routing-service.dto';
 import { Driver } from '../drivers/entities/driver.entity';
+import { Shift } from '../drivers/entities/shift.entity';
+import { fleetDay, laneShift, reserve, verifySolvedShift, type FleetDay, type LaneShift } from './planner-shift';
+import { activeRouteReservations, bookingsConflict, type ResourceReservation } from './route-reservation';
 import { Job, JobPriority, JobStatus } from '../jobs/entities/job.entity';
 import { JobStop } from '../jobs/entities/job-stop.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Route, RouteStatus, RouteWorkflowStatus } from '../dispatch/entities/route.entity';
+import { verifiedRoadNetworkPlanProvenance } from '../dispatch/route-quality';
+import { cargoBlocker, requireSolvedCargo, solvedCargoInputs } from '../dispatch/operational-cargo';
 import { RouteAssignment } from '../dispatch/entities/route-assignment.entity';
 import { RouteRunStop } from '../dispatch/entities/route-run-stop.entity';
 import { Depot } from '../depots/entities/depot.entity';
 import { RoutePlan, type RoutePlanPublishDecision } from './entities/route-plan.entity';
 import { RoutePlanGroup } from './entities/route-plan-group.entity';
 import { RoutePlanStop } from './entities/route-plan-stop.entity';
+import { Organization } from '../organizations/entities/organization.entity';
+import { assertOrganizationServiceActive } from '../organizations/service-access';
 import { GenerateRoutePlanDto } from './dto/generate-route-plan.dto';
 import { UpdateRoutePlanGroupDto } from './dto/update-route-plan-group.dto';
 import { UpdateRoutePlanStopDto } from './dto/update-route-plan-stop.dto';
@@ -43,6 +52,7 @@ import {
   resolveRoutingServiceUrl,
   routingServiceAuthHeaders,
 } from '../../common/routing/routing-service-url.util';
+import { optimizerBudgetError } from '../../common/routing/optimizer-budget.util';
 import {
   calculateRouteDriverFamiliarity,
   DRIVER_FAMILIARITY_MIN_ROUTES,
@@ -421,16 +431,55 @@ export class PlanningService {
     return lockedVehicleByJobId;
   }
 
+  private async readFleetDay(organizationId: string, serviceDate: string, manager: EntityManager, vehicles: Vehicle[]) {
+    const org = await manager.getRepository(Organization).findOne({
+      where: {id: organizationId}, select: {id: true, serviceTimezone: true},
+    });
+    if (!org) throw new BadRequestException('Fleet timezone is unavailable.');
+    // shift_date is a database DATE. Passing a JS Date here makes this comparison
+    // depend on the host timezone. Scope both sides of nullable vehicle associations.
+    const shiftDate = Raw(alias => alias + ' = CAST(:serviceDate AS date)', {serviceDate});
+    const scopedShifts = (filter: FindOptionsWhere<Shift>) => manager.getRepository(Shift).find({where: [
+      {...filter, driver: {organizationId}, vehicleId: IsNull()},
+      {...filter, driver: {organizationId}, vehicle: {organizationId}},
+    ], select: {id: true, driverId: true, vehicleId: true, status: true, scheduledStart: true, scheduledEnd: true}});
+    const shifts = await scopedShifts({shiftDate});
+    let day: FleetDay;
+    try {
+      day = fleetDay(serviceDate, org.serviceTimezone, shifts);
+    } catch {
+      throw new BadRequestException('Cannot resolve the service date in the configured fleet timezone.');
+    }
+    // Query physical intervals, not yesterday's date or a fixed 24h day.
+    // A long shift can start several dates earlier; a service-day lane can
+    // also extend into tomorrow's separately rostered shift.
+    const maxMinutes = vehicles.reduce((max, v) => Math.max(max, this.capacityForVehicle(v).maxShiftMinutes), 0);
+    let first = day.defaultStart, last = first + maxMinutes * 60000;
+    for (const rows of day.byDriver.values()) for (const row of rows) {
+      first = Math.min(first, new Date(row.scheduledStart).getTime());
+      last = Math.max(last, new Date(row.scheduledEnd).getTime());
+    }
+    if (!Number.isFinite(new Date(last).getTime())) throw new BadRequestException('Invalid fleet shift horizon.');
+    if (first < last) {
+      const neighbours = await scopedShifts({status: In(['scheduled','in_progress']),
+        scheduledStart: LessThan(new Date(last)), scheduledEnd: MoreThan(new Date(first))});
+      const seen = new Set(shifts.map(s => s.id));
+      reserve(day, neighbours.filter(s => !seen.has(s.id)));
+    }
+    return day;
+  }
+
   private buildPlannerOptimizeRequest(params: {
     depot: Depot;
-    serviceDate: string;
+    epoch: number;
+    windows: Map<string, LaneShift>;
     objective: OptimizationObjective;
     vehicles: Vehicle[];
     bundles: PlannedJobBundle[];
     groups: DraftGroupAllocation[];
     drivers: Driver[];
   }): OptimizeRequest {
-    const planDate = new Date(`${params.serviceDate}T08:00:00.000Z`);
+    const planDate = new Date(params.epoch);
     const driverById = new Map(params.drivers.map((driver) => [driver.id, driver]));
     const driverByVehicleId = new Map(
       params.groups.flatMap((group) =>
@@ -452,6 +501,7 @@ export class PlanningService {
       vehicles: params.vehicles.map((vehicle) => {
         const start = this.getPlannerVehicleCoordinates(vehicle, params.depot);
         const capacity = this.capacityForVehicle(vehicle);
+        const window = params.windows.get(vehicle.id)!;
         return {
           id: vehicle.id,
           start_lat: start.lat,
@@ -463,7 +513,8 @@ export class PlanningService {
           capacity_pallet_positions:
             evaluateVehicleLoadFit({ vehicle, jobs: [] }).limits.palletPositions || 0,
           driver_id: driverByVehicleId.get(vehicle.id)?.id || null,
-          max_route_minutes: capacity.maxShiftMinutes,
+          start_offset_seconds: (Date.parse(window.start) - params.epoch) / 1000,
+          max_route_minutes: (Date.parse(window.end) - Date.parse(window.start)) / 60000,
         };
       }),
       stops: params.bundles.map((bundle) => {
@@ -499,12 +550,17 @@ export class PlanningService {
 
   private async callPlannerOptimizer(
     request: OptimizeRequest,
+    organizationId?: string | null,
   ): Promise<OptimizeResponse> {
+    const budgetError = optimizerBudgetError(request.vehicles.length, request.stops.length);
+    if (budgetError) {
+      throw new BadRequestException(`OPTIMIZER_BUDGET_EXCEEDED: ${budgetError}`);
+    }
     const requestUrl = `${this.routingServiceUrl}/optimize`;
     const response = (await firstValueFrom(
       this.httpService.post<OptimizeResponse>(requestUrl, request, {
         timeout: 60_000,
-        headers: routingServiceAuthHeaders(this.configService),
+        headers: routingServiceAuthHeaders(this.configService, organizationId),
       }) as any,
     )) as { data?: OptimizeResponse };
     const data = response?.data as OptimizeResponse;
@@ -525,21 +581,44 @@ export class PlanningService {
     drivers: Driver[];
     lockedStops: Map<string, RoutePlanStop>;
   }): Promise<DraftPlanComputation> {
+    const day = await this.readFleetDay(params.plan.organizationId, params.plan.serviceDate, this.dataSource.manager, params.availableVehicles);
     const groups = this.createDraftGroups(
       params.plan.id,
       params.availableVehicles,
       params.drivers,
+      day,
     );
+    const windows = new Map<string, LaneShift>();
+    for (const [i, group] of groups.entries()) {
+      const v = params.availableVehicles[i];
+      const shift = laneShift(day, v.id, group.entity.driverId ?? null, this.capacityForVehicle(v).maxShiftMinutes);
+      if (shift) windows.set(v.id, shift);
+    }
+    if (!windows.size) {
+      return {
+        groups: await this.routePlanGroups.save(groups.map(group => group.entity)), stops: [],
+        metrics: {routeCount: 0, assignedJobCount: 0, unassignedJobCount: params.bundles.length,
+          totalDistanceKm: 0, totalDurationMinutes: 0, vehicleShifts: {}},
+        warnings: params.bundles.map(({job}) => ({type: 'UNASSIGNED_JOB', jobId: job.id,
+          reasonCodes: ['NO_COMPATIBLE_SHIFT'], reason: 'No unambiguous scheduled driver and vehicle shift is available for this service date.'})),
+      };
+    }
+    const epoch = Math.min(...Array.from(windows.values(), w => Date.parse(w.start)));
     const request = this.buildPlannerOptimizeRequest({
       depot: params.depot,
-      serviceDate: params.plan.serviceDate,
+      epoch, windows,
       objective: params.objective,
-      vehicles: params.availableVehicles,
+      vehicles: params.availableVehicles.filter(v => windows.has(v.id)),
       bundles: params.bundles,
       groups,
       drivers: params.drivers,
     });
-    const optimizeResponse = await this.callPlannerOptimizer(request);
+    const optimizeResponse = await this.callPlannerOptimizer(request, params.plan.organizationId);
+    for (const route of optimizeResponse.routes.filter(r => r.ordered_stops.length)) {
+      const shift = windows.get(route.vehicle_id);
+      if (!shift) throw new Error('Optimizer assigned work to an unavailable vehicle.');
+      verifySolvedShift(route, shift, epoch);
+    }
     const objectiveUsed = this.resolveOptimizationObjective(
       optimizeResponse.objective_used || params.objective,
     );
@@ -626,10 +705,12 @@ export class PlanningService {
               stopSequence,
               isLocked: Boolean(locked?.isLocked),
               plannedArrival:
+                (bundle.stops.length === 1 ? new Date(orderedStop.eta!) : null) ||
                 locked?.plannedArrival ||
                 stop.timeWindowStart ||
                 bundle.windowStart,
               plannedDeparture:
+                (bundle.stops.length === 1 ? new Date(Date.parse(orderedStop.eta!) + bundle.serviceMinutes * 60000) : null) ||
                 locked?.plannedDeparture ||
                 stop.timeWindowEnd ||
                 bundle.windowEnd,
@@ -669,6 +750,8 @@ export class PlanningService {
       groups: savedGroups,
       stops: planStops,
       metrics: {
+        vehicleShifts: Object.fromEntries(optimizeResponse.routes.filter(r => r.ordered_stops.length).map(r =>
+          [r.vehicle_id, {...windows.get(r.vehicle_id)!, durationSeconds: r.total_duration_s}])),
         routeCount: optimizeResponse.routes.filter(
           (route) => route.ordered_stops.length > 0,
         ).length,
@@ -779,6 +862,7 @@ export class PlanningService {
     routePlanId: string,
     availableVehicles: Vehicle[],
     drivers: Driver[],
+    day?: FleetDay,
   ): DraftGroupAllocation[] {
     const groups: DraftGroupAllocation[] = [];
     const availableDrivers = [...drivers];
@@ -786,6 +870,7 @@ export class PlanningService {
       const vehicle = availableVehicles[index];
       const driverIndex = vehicle
         ? availableDrivers.findIndex((candidate) =>
+            (!day || laneShift(day, vehicle.id, candidate.id, this.capacityForVehicle(vehicle).maxShiftMinutes)) &&
             evaluateVehicleLoadFit({
               vehicle,
               driver: candidate,
@@ -1038,6 +1123,48 @@ export class PlanningService {
     return 'Planner warning requires review';
   }
 
+  private async currentLaneShifts(plan: RoutePlan, groups: RoutePlanGroup[], manager: EntityManager) {
+    const solved = plan.metrics?.vehicleShifts;
+    const valid = new Map<string, LaneShift & { durationSeconds: number }>();
+    if (!isObjectRecord(solved) || !groups.length) return valid;
+    const ids = groups.flatMap(g => g.vehicleId ? [g.vehicleId] : []);
+    const vehicles = ids.length ? await manager.getRepository(Vehicle).find({
+      where: {organizationId: plan.organizationId, id: In(ids)},
+    }) : [];
+    let day: FleetDay;
+    try {
+      day = await this.readFleetDay(plan.organizationId, plan.serviceDate, manager, vehicles);
+    } catch (error) {
+      if (error instanceof BadRequestException) return valid;
+      throw error;
+    }
+    for (const group of groups) {
+      const vehicle = vehicles.find(v => v.id === group.vehicleId);
+      const previous = vehicle && solved[vehicle.id];
+      if (!vehicle || !isObjectRecord(previous)) continue;
+      const now = laneShift(day, vehicle.id, group.driverId ?? null, this.capacityForVehicle(vehicle).maxShiftMinutes);
+      const duration = previous.durationSeconds;
+      if (now && Object.entries(now).every(([key, value]) => previous[key] === value) &&
+        typeof duration === 'number' && Number.isSafeInteger(duration) && duration > 0 &&
+        Math.round(duration / 60) === Number(group.totalDurationMinutes) &&
+        Date.parse(now.start) + duration * 1000 <= Date.parse(now.end)) {
+        valid.set(group.id, {...now, durationSeconds: duration});
+      }
+    }
+    return valid;
+  }
+
+  private async bookingConflicts(organizationId: string, shifts: Map<string, LaneShift & {durationSeconds: number}>, manager: EntityManager) {
+    const lanes = [...shifts].map(([groupId, lane]) => ({
+      groupId, driverId: lane.driverId, vehicleId: lane.vehicleId,
+      start: Date.parse(lane.start), end: Date.parse(lane.start) + lane.durationSeconds * 1000,
+    }));
+    const booked: ResourceReservation[] = await activeRouteReservations(manager, organizationId,
+      lanes.flatMap(lane => lane.driverId ? [lane.driverId] : []), lanes.map(lane => lane.vehicleId));
+    return lanes.filter(lane => booked.some(run => bookingsConflict(lane, run)) ||
+      lanes.some(other => lane !== other && bookingsConflict(lane, other))).map(lane => lane.groupId);
+  }
+
   private async buildPublishReadiness(routePlanId: string, actor?: Actor) {
     const { routePlan, groups, stops } = await this.getRoutePlan(routePlanId, actor);
     const plannedJobIds = Array.from(new Set(stops.map((stop) => stop.jobId)));
@@ -1048,6 +1175,19 @@ export class PlanningService {
       : [];
     const plannedJobById = new Map(plannedJobs.map((job) => [job.id, job]));
     const blockers: PublishBlocker[] = [];
+
+    if (verifiedRoadNetworkPlanProvenance(routePlan.warnings)) {
+      const used = groups.filter(group => stops.some(stop => stop.routePlanGroupId === group.id));
+      const current = await this.currentLaneShifts(routePlan, used, this.dataSource.manager);
+      for (const group of used) if (!current.has(group.id)) blockers.push({
+        code: 'SHIFT_REOPTIMIZATION_REQUIRED', severity: 'blocking', canAcceptRisk: false, groupId: group.id,
+        message: 'The current driver/vehicle shift does not match a verified solve. Reoptimize before publishing.',
+      });
+      for (const groupId of await this.bookingConflicts(routePlan.organizationId, current, this.dataSource.manager)) {
+        blockers.push({code: 'RESOURCE_ALREADY_BOOKED', severity: 'blocking', canAcceptRisk: false, groupId,
+          message: 'This driver or vehicle is already booked during the planned run. Choose a different resource or shift and reoptimize.'});
+      }
+    }
 
     if (!groups.length || !stops.length) {
       blockers.push({
@@ -1109,6 +1249,21 @@ export class PlanningService {
       }
       if (
         isObjectRecord(warning) &&
+        (warning.type === 'MANUAL_BATCH_MOVE_REOPTIMIZE_REQUIRED' ||
+          warning.type === 'MANUAL_INSERTION_REOPTIMIZE_REQUIRED' ||
+          warning.type === 'MANUAL_ASSIGNMENT_REOPTIMIZE_REQUIRED')
+      ) {
+        blockers.push({
+          code: 'REOPTIMIZATION_REQUIRED',
+          message: this.formatWarning(warning),
+          severity: 'blocking',
+          canAcceptRisk: false,
+          warningIndex: index,
+        });
+        return;
+      }
+      if (
+        isObjectRecord(warning) &&
         (warning.type === 'OPTIMIZER_DEGRADED_MATRIX' ||
           warning.type === 'OPTIMIZER_FALLBACK')
       ) {
@@ -1129,6 +1284,15 @@ export class PlanningService {
         warningIndex: index,
       });
     });
+
+    if (!verifiedRoadNetworkPlanProvenance(routePlan.warnings)) {
+      blockers.push({
+        code: 'OPTIMIZER_PROVENANCE_UNVERIFIED',
+        message: 'A verified road-network optimizer result is required before publishing this plan.',
+        severity: 'blocking',
+        canAcceptRisk: false,
+      });
+    }
 
     groups.forEach((group) => {
       if (!stops.some((stop) => stop.routePlanGroupId === group.id)) return;
@@ -1155,6 +1319,11 @@ export class PlanningService {
           jobId,
         });
         continue;
+      }
+      const cargo = cargoBlocker(job, routePlan.metrics?.cargoInputs);
+      if (cargo) {
+        blockers.push({ ...cargo, message: `${job.customerName || job.id}: ${cargo.message}`,
+          severity: 'blocking', canAcceptRisk: false, jobId });
       }
       const readiness = evaluateJobRoutingReadiness({
         deliveryAddress: job.deliveryAddress,
@@ -1339,6 +1508,7 @@ export class PlanningService {
       plan.depotId = depot.id;
       plan.objective = objective;
       plan.status = 'DRAFT';
+      plan.publishDecisions = [];
       plan = await this.routePlans.save(plan);
     }
 
@@ -1428,7 +1598,7 @@ export class PlanningService {
       computed.stops.sort((a, b) => a.stopSequence - b.stopSequence),
     );
 
-    plan.metrics = computed.metrics;
+    plan.metrics = { ...computed.metrics, cargoInputs: solvedCargoInputs(candidateJobs) };
     plan.warnings = computed.warnings;
     plan.status = 'READY';
     await this.routePlans.save(plan);
@@ -1566,6 +1736,9 @@ export class PlanningService {
 
   async updateGroup(routePlanId: string, groupId: string, dto: UpdateRoutePlanGroupDto, actor?: Actor) {
     const view = await this.getRoutePlan(routePlanId, actor);
+    if (!['DRAFT', 'READY'].includes(view.routePlan.status)) {
+      throw new BadRequestException('Only draft or ready route plans can be edited.');
+    }
     const group = view.groups.find((item) => item.id === groupId);
     if (!group) throw new NotFoundException(`Route plan group not found: ${groupId}`);
     const nextDriverId = dto.driverId !== undefined ? dto.driverId || null : group.driverId;
@@ -1625,9 +1798,29 @@ export class PlanningService {
         ...fit.warnings.map((warning) => `Vehicle rule: ${warning.message}`),
       ];
     }
+    const assignmentChanged = group.driverId !== nextDriverId || group.vehicleId !== nextVehicleId;
     group.driverId = nextDriverId;
     group.vehicleId = nextVehicleId;
-    await this.routePlanGroups.save(group);
+    if (assignmentChanged) {
+      view.routePlan.status = 'DRAFT';
+      view.routePlan.publishDecisions = [];
+      view.routePlan.warnings = [
+        ...(view.routePlan.warnings || []).filter((warning) => !(
+          isObjectRecord(warning) &&
+          (warning.type === 'OPTIMIZER_PROVENANCE' ||
+            (warning.type === 'MANUAL_ASSIGNMENT_REOPTIMIZE_REQUIRED' && warning.groupId === groupId))
+        )),
+        {
+          type: 'MANUAL_ASSIGNMENT_REOPTIMIZE_REQUIRED',
+          message: `${group.label || 'Route'} assignment changed. Reoptimize before publish.`,
+          groupId,
+        },
+      ];
+    }
+    await this.dataSource.transaction(async (manager) => {
+      await manager.getRepository(RoutePlanGroup).save(group);
+      if (assignmentChanged) await manager.getRepository(RoutePlan).save(view.routePlan);
+    });
     this.audit.record({
       actorId: actor?.userId || 'system',
       actorType: 'user',
@@ -2087,12 +2280,14 @@ export class PlanningService {
       await routePlanGroups.save(affectedGroups);
 
       routePlan.status = 'DRAFT';
+      routePlan.publishDecisions = [];
       routePlan.warnings = [
         ...(routePlan.warnings || []).filter(
           (warning) =>
             !(
               isObjectRecord(warning) &&
-              warning.type === 'MANUAL_BATCH_MOVE_REOPTIMIZE_REQUIRED'
+              (warning.type === 'MANUAL_BATCH_MOVE_REOPTIMIZE_REQUIRED' ||
+                warning.type === 'OPTIMIZER_PROVENANCE')
             ),
         ),
         {
@@ -2419,6 +2614,7 @@ export class PlanningService {
       await routePlanGroups.save(group);
 
       routePlan.status = 'DRAFT';
+      routePlan.publishDecisions = [];
       routePlan.metrics = {
         ...(routePlan.metrics || {}),
         assignedJobCount:
@@ -2436,8 +2632,9 @@ export class PlanningService {
           (warning) =>
             !(
               isObjectRecord(warning) &&
-              warning.type === 'MANUAL_INSERTION_REOPTIMIZE_REQUIRED' &&
-              warning.jobId === job.id
+              (warning.type === 'OPTIMIZER_PROVENANCE' ||
+                (warning.type === 'MANUAL_INSERTION_REOPTIMIZE_REQUIRED' &&
+                  warning.jobId === job.id))
             ),
         ),
         {
@@ -2496,79 +2693,151 @@ export class PlanningService {
       byGroup.set(stop.routePlanGroupId, bucket);
     }
 
-    const createdRoutes: Route[] = [];
-    for (const group of groups) {
-      if (!group.vehicleId) {
-        continue;
-      }
-      const groupStops = (byGroup.get(group.id) || []).sort((a, b) => a.stopSequence - b.stopSequence);
-      const jobIds = Array.from(new Set(groupStops.map((stop) => stop.jobId)));
-      const route = await this.routes.save(this.routes.create({
-        organizationId: routePlan.organizationId,
-        vehicleId: group.vehicleId,
-        driverId: group.driverId || null,
-        jobIds,
-        routeData: {
-          routePlanId,
-          routePlanGroupId: group.id,
-          publishedAt: new Date().toISOString(),
-        },
-        status: RouteStatus.ASSIGNED,
-        workflowStatus: RouteWorkflowStatus.READY_FOR_DISPATCH,
-        totalDistanceKm: group.totalDistanceKm,
-        totalDurationMinutes: group.totalDurationMinutes,
-        plannedStart: groupStops[0]?.plannedArrival
-          ? new Date(groupStops[0].plannedArrival)
-          : new Date(`${routePlan.serviceDate}T00:00:00.000Z`),
-        jobCount: jobIds.length,
-        notes: `Published from route plan ${routePlanId}`,
-      }));
-      createdRoutes.push(route);
-
-      await this.routeRunStops.save(groupStops.map((stop) => this.routeRunStops.create({
-        organizationId: routePlan.organizationId,
-        routeId: route.id,
-        jobId: stop.jobId,
-        jobStopId: stop.jobStopId,
-        stopSequence: stop.stopSequence,
-        status: 'DISPATCHED',
-        plannedArrival: stop.plannedArrival || null,
-        proofRequired: false,
-        notes: null,
-      })));
-
-      await this.routeAssignments.save(this.routeAssignments.create({
-        organizationId: routePlan.organizationId,
-        routeId: route.id,
-        routePlanGroupId: group.id,
-        driverId: group.driverId || null,
-        vehicleId: group.vehicleId || null,
-        assignedByUserId: actor?.userId || null,
-        reason: 'Published from planning workspace',
-      }));
-
-      if (jobIds.length) {
-        await this.jobs.createQueryBuilder()
-          .update(Job)
-          .set({ assignedRouteId: route.id, status: JobStatus.SCHEDULED })
-          .whereInIds(jobIds)
-          .execute();
-      }
+    const publishedOptimizerProvenance = verifiedRoadNetworkPlanProvenance(routePlan.warnings);
+    if (!publishedOptimizerProvenance) {
+      throw new BadRequestException('ROUTE_QUALITY_NOT_DISPATCHABLE: Optimizer provenance changed before publication.');
     }
+    const publication = await this.dataSource.transaction(async (manager) => {
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: routePlan.organizationId },
+        // Same first transaction lock as shift edits. Distinct plan and job
+        // locks alone cannot prevent two runs claiming the same resource.
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!organization) throw new UnauthorizedException('Customer service is unavailable');
+      await assertOrganizationServiceActive(manager, routePlan.organizationId);
 
-    routePlan.status = 'PUBLISHED';
-    routePlan.publishedAt = new Date();
-    await this.routePlans.save(routePlan);
-    this.audit.record({
+      const planRepository = manager.getRepository(RoutePlan);
+      const currentPlan = await planRepository.findOne({
+        where: { id: routePlanId, organizationId: routePlan.organizationId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!currentPlan) throw new NotFoundException(`Route plan not found: ${routePlanId}`);
+      const routeRepository = manager.getRepository(Route);
+      if (currentPlan.status === 'PUBLISHED') {
+        const existingRoutes = (await routeRepository.find({
+          where: { organizationId: currentPlan.organizationId },
+          order: { createdAt: 'ASC' },
+        })).filter((route) => route.routeData?.routePlanId === routePlanId);
+        if (existingRoutes.length) {
+          return { routePlan: currentPlan, routeRuns: existingRoutes, alreadyPublished: true };
+        }
+        // Preserve recovery of legacy PUBLISHED plans that have no route runs.
+        // The transaction prevents a second recovery from publishing duplicates.
+      }
+      if (currentPlan.status !== routePlan.status ||
+        currentPlan.updatedAt?.getTime() !== routePlan.updatedAt?.getTime()) {
+        throw new ConflictException('Route plan changed during publication; refresh and review');
+      }
+
+      // The preflight decision must describe the same groups and stops that
+      // are about to become operational records.
+      const currentGroups = await manager.getRepository(RoutePlanGroup).find({ where: { routePlanId } });
+      const currentStops = await manager.getRepository(RoutePlanStop).find({ where: { routePlanId } });
+      const fingerprint = (rows: Array<{ id: string; updatedAt?: Date }>) => rows
+        .map((row) => `${row.id}:${row.updatedAt?.getTime() ?? ''}`).sort().join('|');
+      if (fingerprint(currentGroups) !== fingerprint(groups) ||
+        fingerprint(currentStops) !== fingerprint(stops)) {
+        throw new ConflictException('Route plan stops changed during publication; refresh and review');
+      }
+
+      const stopRepository = manager.getRepository(RouteRunStop);
+      const assignmentRepository = manager.getRepository(RouteAssignment);
+      const jobsRepository = manager.getRepository(Job);
+      const plannedIds = [...new Set(currentStops.map((stop) => stop.jobId))];
+      const lockedJobs = plannedIds.length ? await jobsRepository.find({
+        where: { id: In(plannedIds), organizationId: currentPlan.organizationId },
+        order: { id: 'ASC' }, lock: { mode: 'pessimistic_write' },
+      }) : [];
+      if (lockedJobs.length !== plannedIds.length) {
+        throw new ConflictException('Route plan job set changed during publication; refresh and review');
+      }
+      requireSolvedCargo(lockedJobs, currentPlan.metrics?.cargoInputs);
+      const usedGroups = currentGroups.filter(group => currentStops.some(s => s.routePlanGroupId === group.id));
+      const shifts = await this.currentLaneShifts(currentPlan, usedGroups, manager);
+      if (shifts.size !== usedGroups.length) throw new ConflictException('Vehicle shifts changed during publication; reoptimize before publishing.');
+      if ((await this.bookingConflicts(currentPlan.organizationId, shifts, manager)).length) {
+        throw new ConflictException({code:'RESOURCE_ALREADY_BOOKED', message:'The driver or vehicle was booked before publication; reoptimize before publishing.'});
+      }
+      const currentJobs = new Map(lockedJobs.map((job) => [job.id, job]));
+      const createdRoutes: Route[] = [];
+      for (const group of usedGroups) {
+        if (!group.vehicleId) continue;
+        const groupStops = (byGroup.get(group.id) || []).sort((a, b) => a.stopSequence - b.stopSequence);
+        const jobIds = Array.from(new Set(groupStops.map((stop) => stop.jobId)));
+        const route = await routeRepository.save(routeRepository.create({
+          organizationId: currentPlan.organizationId,
+          vehicleId: group.vehicleId,
+          driverId: group.driverId || null,
+          jobIds,
+          routeData: {
+            routePlanId,
+            routePlanGroupId: group.id,
+            publishedAt: new Date().toISOString(),
+            solvedDurationSeconds: shifts.get(group.id)!.durationSeconds,
+            optimizer_provenance: publishedOptimizerProvenance,
+            cargoInputs: solvedCargoInputs(jobIds.map((id) => currentJobs.get(id)!)),
+          },
+          status: RouteStatus.ASSIGNED,
+          workflowStatus: RouteWorkflowStatus.READY_FOR_DISPATCH,
+          totalDistanceKm: group.totalDistanceKm,
+          totalDurationMinutes: group.totalDurationMinutes,
+          plannedStart: new Date(shifts.get(group.id)!.start),
+          jobCount: jobIds.length,
+          notes: `Published from route plan ${routePlanId}`,
+        }));
+        createdRoutes.push(route);
+
+        await stopRepository.save(groupStops.map((stop) => stopRepository.create({
+          organizationId: currentPlan.organizationId,
+          routeId: route.id,
+          jobId: stop.jobId,
+          jobStopId: stop.jobStopId,
+          stopSequence: stop.stopSequence,
+          status: 'DISPATCHED',
+          plannedArrival: stop.plannedArrival || null,
+          proofRequired: false,
+          notes: null,
+        })));
+
+        await assignmentRepository.save(assignmentRepository.create({
+          organizationId: currentPlan.organizationId,
+          routeId: route.id,
+          routePlanGroupId: group.id,
+          driverId: group.driverId || null,
+          vehicleId: group.vehicleId || null,
+          assignedByUserId: actor?.userId || null,
+          reason: 'Published from planning workspace',
+        }));
+
+        if (jobIds.length) {
+          const update = await jobsRepository.createQueryBuilder()
+            .update(Job)
+            .set({ assignedRouteId: route.id, status: JobStatus.SCHEDULED })
+            .whereInIds(jobIds)
+            .andWhere('organization_id = :organizationId', { organizationId: currentPlan.organizationId })
+            .execute();
+          if (update.affected !== jobIds.length) {
+            throw new ConflictException('Route plan job set changed during publication; refresh and review');
+          }
+        }
+      }
+
+      currentPlan.status = 'PUBLISHED';
+      currentPlan.publishedAt = new Date();
+      await planRepository.save(currentPlan);
+      return { routePlan: currentPlan, routeRuns: createdRoutes, alreadyPublished: false };
+    });
+    if (!publication.alreadyPublished) this.audit.record({
       actorId: actor?.userId || 'system',
       actorType: 'user',
       entityType: 'route_plan',
       entityId: routePlanId,
       action: 'route-plan.published',
       source: 'user',
-      newValue: { routeCount: createdRoutes.length },
+      newValue: { routeCount: publication.routeRuns.length },
       metadata: { organizationId: routePlan.organizationId },
     });
-    return { ok: true, routePlan, routeRuns: createdRoutes };
+    return { ok: true, routePlan: publication.routePlan, routeRuns: publication.routeRuns };
   }
 }

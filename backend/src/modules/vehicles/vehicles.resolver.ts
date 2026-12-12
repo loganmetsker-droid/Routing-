@@ -1,3 +1,4 @@
+import { Roles } from '../../common/decorators/roles.decorator';
 import { Args, Context, ID, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { VehiclesService } from './vehicles.service';
 import { Vehicle } from './entities/vehicle.entity';
@@ -13,10 +14,12 @@ type GraphqlContext = {
 };
 
 @Resolver(() => Vehicle)
+@Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
 export class VehiclesResolver {
   constructor(private readonly vehiclesService: VehiclesService) {}
 
   @Mutation(() => Vehicle, { description: 'Create a new vehicle' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async createVehicle(
     @Context() context: GraphqlContext,
     @Args('input') createVehicleDto: CreateVehicleDto,
@@ -66,6 +69,7 @@ export class VehiclesResolver {
   }
 
   @Mutation(() => Vehicle, { description: 'Update a vehicle' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async updateVehicle(
     @Context() context: GraphqlContext,
     @Args('id', { type: () => ID }) id: string,
@@ -75,6 +79,7 @@ export class VehiclesResolver {
   }
 
   @Mutation(() => Boolean, { description: 'Delete a vehicle (soft delete)' })
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async deleteVehicle(
     @Context() context: GraphqlContext,
     @Args('id', { type: () => ID }) id: string,

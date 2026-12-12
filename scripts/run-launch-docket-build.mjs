@@ -20,7 +20,7 @@ if (!python) {
   throw new Error('No Python runtime with reportlab is available. Set TROVAN_PDF_PYTHON to a compatible Python executable.');
 }
 
-const result = spawnSync(python, [path.join(root, 'scripts/build-launch-docket.py')], {
+const result = spawnSync(python, [path.join(root, 'scripts/build-launch-docket.py'), ...process.argv.slice(2)], {
   cwd: root,
   stdio: 'inherit',
 });

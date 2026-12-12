@@ -174,14 +174,21 @@ export type RouteRunMessageSummary = {
 export type DispatchReadinessBlocker = {
   code:
     | 'MISSING_DRIVER'
+    | 'DRIVER_UNAVAILABLE'
     | 'MISSING_VEHICLE'
+    | 'VEHICLE_UNAVAILABLE'
     | 'NO_STOPS'
     | 'OPEN_EXCEPTION'
-    | 'ROUTE_NOT_EDITABLE';
+    | 'ROUTE_NOT_EDITABLE'
+    | 'CARGO_CONFIRMATION_REQUIRED'
+    | 'CARGO_REOPTIMIZATION_REQUIRED'
+    | 'ROUTE_STOP_JOB_SET_CHANGED'
+    | 'ROUTE_QUALITY_NOT_DISPATCHABLE';
   message: string;
   severity: 'blocking';
   routeId: string;
   exceptionId?: string | null;
+  jobId?: string;
 };
 
 export type DispatchReadiness = {
@@ -267,6 +274,7 @@ export type DriverManifestResponse = {
 
 export type PublicTrackingResponse = {
   ok: true;
+  locationSharing?: { state: 'active' | 'pending' | 'summary'; reason: string | null };
   organization: {
     id: string;
     name: string;

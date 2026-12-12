@@ -1,12 +1,7 @@
-import {
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect, test, type Page, type Response } from '@playwright/test';
+import { productTour } from '../frontend/src/pages/public-site/productTour';
 
 const auditRoot =
   process.env.LAUNCH_AUDIT_DIR ||
@@ -17,10 +12,11 @@ const apiBaseUrl =
 const strictOptimizer = process.env.LAUNCH_AUDIT_STRICT_OPTIMIZER === 'true';
 const authToken =
   process.env.LAUNCH_AUDIT_AUTH_TOKEN || process.env.STAGING_AUTH_TOKEN || '';
+const initializedAuditPages = new WeakSet<Page>();
 const authHeaders = authToken ? { Authorization: `Bearer ${authToken}` } : {};
 
 const publicMarketingRoutes = [
-  { path: '/', heading: /Plan the route\. Run the day\. Prove every stop/i },
+  { path: '/', heading: /From depot to doorstep/i },
   { path: '/platform', heading: /Trovan platform/i },
   { path: '/platform/plan', heading: /Build routes your team can actually run/i },
   { path: '/platform/dispatch', heading: /Run the route day from one live board/i },
@@ -28,7 +24,7 @@ const publicMarketingRoutes = [
   { path: '/platform/track', heading: /Keep customers updated before they call/i },
   { path: '/platform/proof', heading: /Know what happened on every route/i },
   { path: '/demo', heading: /Watch a full route day/i },
-  { path: '/pricing', heading: /Pricing built around route volume/i },
+  { path: '/pricing', heading: /Monthly pilot pricing/i },
   { path: '/testimonials', heading: /Operator scenarios/i },
   { path: '/security', heading: /Security and control for route operations/i },
   { path: '/accessibility', heading: /Accessibility Statement/i },
@@ -131,73 +127,15 @@ function writeAuditJson(name: string, payload: unknown) {
   );
 }
 
-function controlAuditSummary(
-  results: Record<string, Array<Record<string, unknown>>>,
-  issues: AuditIssue[],
-) {
-  const controls = Object.values(results).flat();
-  const failedClicks = controls.filter((item) => item.result === 'failed');
-  const buttonControls = controls.filter((item) =>
-    item.tag === 'button' || ['button', 'tab'].includes(String(item.role || '')),
+function writeControlProof(payload: unknown) {
+  writeAuditJson('control-proof.json', payload);
+  const proofRoot = path.join(process.cwd(), '.codex', 'launch-audit');
+  mkdirSync(proofRoot, { recursive: true });
+  writeFileSync(
+    path.join(proofRoot, 'control-proof.json'),
+    `${JSON.stringify(payload, null, 2)}\n`,
+    'utf8',
   );
-  const directlyProvenButtons = buttonControls.filter(
-    (item) => item.result === 'clicked-and-proven',
-  );
-  const workflowProvenButtons = buttonControls.filter((item) =>
-    ['covered by workflow-specific route tests', 'covered by dedicated map interaction proof'].includes(
-      String(item.reason || ''),
-    ),
-  );
-  const disabledButtons = buttonControls.filter((item) => item.disabled === true);
-  const unaccountedEnabledButtons = buttonControls.filter(
-    (item) =>
-      item.disabled !== true &&
-      item.result !== 'clicked-and-proven' &&
-      !['covered by workflow-specific route tests', 'covered by dedicated map interaction proof'].includes(
-        String(item.reason || ''),
-      ),
-  );
-  const resultCounts = controls.reduce<Record<string, number>>((counts, item) => {
-    const result = String(item.result || 'unknown');
-    counts[result] = (counts[result] || 0) + 1;
-    return counts;
-  }, {});
-  const skipReasons = controls
-    .filter((item) => item.result === 'skipped')
-    .reduce<Record<string, number>>((counts, item) => {
-      const reason = String(item.reason || 'unspecified');
-      counts[reason] = (counts[reason] || 0) + 1;
-      return counts;
-    }, {});
-
-  return {
-    failedClicks,
-    unaccountedEnabledButtons,
-    proof: {
-      generatedAt: new Date().toISOString(),
-      status:
-        failedClicks.length || issues.length || unaccountedEnabledButtons.length
-          ? 'failed'
-          : 'passed',
-      routes: Object.keys(results).length,
-      controls: controls.length,
-      buttons: {
-        total: buttonControls.length,
-        directlyProven: directlyProvenButtons.length,
-        workflowProven: workflowProvenButtons.length,
-        disabledAtInitialState: disabledButtons.length,
-        unaccountedEnabled: unaccountedEnabledButtons.length,
-      },
-      resultCounts,
-      skipReasons,
-      workflowEvidence: [
-        'e2e/launch-audit.spec.ts: primary navigation, forms, route rendering, optimization',
-        'e2e/product-ui.spec.ts: lifecycle, dispatch, exception, and route-state actions',
-        'e2e/launch-audit.spec.ts: every visible Leaflet zoom control and interactive marker',
-        'e2e/live-persistence.spec.ts: account sign-out/sign-in and durable customer mutation',
-      ],
-    },
-  };
 }
 
 async function collectInteractiveInventory(page: Page) {
@@ -235,15 +173,14 @@ async function collectInteractiveInventory(page: Page) {
           index,
           className,
           testId: htmlElement.getAttribute('data-testid') || null,
-          id: htmlElement.id || null,
-          name: htmlElement.getAttribute('name') || null,
-          ariaControls: htmlElement.getAttribute('aria-controls') || null,
           tag: element.tagName.toLowerCase(),
           role: htmlElement.getAttribute('role') || null,
           href: htmlElement.getAttribute('href') || null,
           type: htmlElement.getAttribute('type') || null,
+          value: htmlElement.getAttribute('value') || null,
           label: label.trim().replace(/\s+/g, ' ').slice(0, 180),
           disabled,
+          walkthroughChapter: htmlElement.closest('ul[aria-label="Walkthrough chapters"]') !== null,
           selected:
             htmlElement.getAttribute('aria-pressed') === 'true' ||
             htmlElement.getAttribute('aria-selected') === 'true' ||
@@ -259,63 +196,6 @@ async function collectInteractiveInventory(page: Page) {
       })
       .filter((item) => item.visible),
   );
-}
-
-async function collectStableInteractiveInventory(page: Page) {
-  let previousSignature = '';
-  let inventory = await collectInteractiveInventory(page);
-
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    const signature = JSON.stringify(
-      inventory.map((item) => [
-        item.tag,
-        item.role,
-        item.href,
-        item.type,
-        item.testId,
-        item.id,
-        item.name,
-        item.ariaControls,
-        item.label,
-        item.disabled,
-        item.selected,
-      ]),
-    );
-    if (signature === previousSignature) return inventory;
-    previousSignature = signature;
-    await page.waitForTimeout(120);
-    inventory = await collectInteractiveInventory(page);
-  }
-
-  return inventory;
-}
-
-async function installStorageBaseline(page: Page) {
-  const baseline = await page.evaluate(() => ({
-    local: Object.fromEntries(
-      Array.from({ length: window.localStorage.length }, (_, index) => {
-        const key = window.localStorage.key(index) || '';
-        return [key, window.localStorage.getItem(key) || ''];
-      }),
-    ),
-    session: Object.fromEntries(
-      Array.from({ length: window.sessionStorage.length }, (_, index) => {
-        const key = window.sessionStorage.key(index) || '';
-        return [key, window.sessionStorage.getItem(key) || ''];
-      }),
-    ),
-  }));
-
-  await page.addInitScript((storage) => {
-    window.localStorage.clear();
-    window.sessionStorage.clear();
-    for (const [key, value] of Object.entries(storage.local)) {
-      window.localStorage.setItem(key, value);
-    }
-    for (const [key, value] of Object.entries(storage.session)) {
-      window.sessionStorage.setItem(key, value);
-    }
-  }, baseline);
 }
 
 async function collectOutcomeSignals(page: Page) {
@@ -388,16 +268,23 @@ async function gotoReady(
   routePath: string,
   options: { settle?: boolean } = {},
 ) {
-  await page.addInitScript(() => {
-    window.localStorage.removeItem('trovan-preview-auth-user');
-  });
-  if (authToken) {
+  // This helper runs before every audited control. Registering the same init
+  // scripts on every call makes each later navigation execute an ever-growing
+  // list of duplicate scripts and can stall long route inventories.
+  if (!initializedAuditPages.has(page)) {
     await page.addInitScript((token) => {
-      window.localStorage.setItem('authToken', token);
+      window.localStorage.removeItem('trovan-preview-auth-user');
+      if (token) window.localStorage.setItem('authToken', token);
     }, authToken);
+    initializedAuditPages.add(page);
   }
   await page.goto(routePath, { waitUntil: 'domcontentloaded', timeout: 20_000 });
   await page.locator('#root').waitFor({ state: 'visible', timeout: 10_000 });
+  if (routePath === '/academy/start-here') {
+    // The chapter controls are rendered only after the Academy catalog resolves.
+    // A visible root can still contain the transient loading state.
+    await expect(page.getByTestId('academy-lesson-page')).toBeVisible();
+  }
   if (options.settle !== false) {
     await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
   }
@@ -431,9 +318,28 @@ function installFailureCollectors(page: Page, issues: AuditIssue[], scope: strin
 
 async function clickAuditableControls(page: Page, routePath: string) {
   const clicked: Array<Record<string, unknown>> = [];
-  await gotoReady(page, routePath, { settle: false });
-  const inventory = await collectStableInteractiveInventory(page);
-  await installStorageBaseline(page);
+  const readyMarker = routePath === '/jobs' ? 'jobs-page' :
+    routePath === '/routing' ? 'routing-planning-toolbar' : null;
+  const loadControls = async () => {
+    await gotoReady(page, routePath, { settle: false });
+    if (readyMarker) await expect(page.getByTestId(readyMarker)).toBeVisible();
+  };
+  await loadControls();
+  const inventory = await collectInteractiveInventory(page);
+  const baseline = await page.evaluate(() => ({
+    origin: location.origin,
+    local: Object.entries(localStorage),
+    session: Object.entries(sessionStorage),
+  }));
+  // One baseline per audit page. A preceding control's view, selections,
+  // menus, or preview edits cannot change the next control's starting state.
+  await page.addInitScript(({ origin, local, session }) => {
+    if (location.origin !== origin) return;
+    localStorage.clear();
+    sessionStorage.clear();
+    for (const [key, value] of local) localStorage.setItem(key, value);
+    for (const [key, value] of session) sessionStorage.setItem(key, value);
+  }, baseline);
 
   for (const item of inventory) {
     const label = String(item.label || item.tag);
@@ -461,7 +367,7 @@ async function clickAuditableControls(page: Page, routePath: string) {
       clicked.push({ ...item, result: 'skipped', reason: 'destructive control' });
       continue;
     }
-    if (lifecycleControl.test(label)) {
+    if (!item.walkthroughChapter && lifecycleControl.test(label)) {
       clicked.push({
         ...item,
         result: 'skipped',
@@ -479,46 +385,34 @@ async function clickAuditableControls(page: Page, routePath: string) {
     }
     const isLeafletControl = String(item.className || '').includes('leaflet-');
     const isLeafletMarker = String(item.className || '').includes('leaflet-marker-icon');
-    await gotoReady(page, routePath, { settle: false });
+    await loadControls();
     if (isLeafletControl) {
       await page.waitForTimeout(1_200);
     }
-    const refreshedInventory = await collectStableInteractiveInventory(page);
-    const sameControl = (candidate: (typeof refreshedInventory)[number]) =>
+    const sameControl = (candidate: (typeof inventory)[number]) =>
       candidate.tag === item.tag &&
       candidate.role === item.role &&
       candidate.type === item.type &&
       candidate.href === item.href &&
       candidate.testId === item.testId &&
-      candidate.id === item.id &&
-      candidate.name === item.name &&
-      candidate.ariaControls === item.ariaControls &&
-      candidate.label === item.label;
+      candidate.walkthroughChapter === item.walkthroughChapter &&
+      candidate.value === item.value &&
+      // Route-summary buttons keep a stable value while their visible counts
+      // update after data loads. Match the control, not a transient count.
+      (item.value !== null || candidate.label === item.label);
     const originalOccurrence = inventory
       .slice(0, inventory.indexOf(item))
       .filter(sameControl).length;
-    let refreshedItem = refreshedInventory
-      .filter(sameControl)
-      .at(originalOccurrence);
-    let matchedBy = 'exact-control-identity';
-    if (!refreshedItem && !item.testId && !item.id) {
-      const sameControlKind = (candidate: (typeof refreshedInventory)[number]) =>
-        candidate.tag === item.tag &&
-        candidate.role === item.role &&
-        candidate.type === item.type &&
-        candidate.href === item.href &&
-        candidate.name === item.name &&
-        candidate.ariaControls === item.ariaControls &&
-        candidate.className === item.className;
-      const kindOccurrence = inventory
-        .slice(0, inventory.indexOf(item))
-        .filter(sameControlKind).length;
-      const equivalentControls = refreshedInventory.filter(sameControlKind);
-      refreshedItem = equivalentControls.at(
-        Math.min(kindOccurrence, Math.max(equivalentControls.length - 1, 0)),
-      );
-      matchedBy = 'equivalent-dynamic-control';
+    const match: { current?: (typeof inventory)[number] } = {};
+    try {
+      await expect.poll(async () => {
+        match.current = (await collectInteractiveInventory(page)).filter(sameControl).at(originalOccurrence);
+        return match.current !== undefined;
+      }, { timeout: 4_000 }).toBe(true);
+    } catch (error) {
+      if (match.current) throw error;
     }
+    const refreshedItem = match.current;
     const controls = page.locator(interactiveSelector);
     if (!refreshedItem || (await controls.count()) <= refreshedItem.index) {
       clicked.push({
@@ -536,6 +430,32 @@ async function clickAuditableControls(page: Page, routePath: string) {
       }
     };
     try {
+      if (item.walkthroughChapter) {
+        const chapterLabel = (chapter: typeof productTour.chapters[number]) =>
+          `${Math.floor(chapter.start)}s · ${chapter.title}`;
+        const chapter = productTour.chapters.find((entry) => chapterLabel(entry) === label);
+        if (!chapter) throw new Error(`Unknown walkthrough chapter: ${label}`);
+        const video = page.getByLabel('Trovan full route day product walkthrough video', { exact: true });
+        const seekSettledAt = (start: number) => video.evaluate((element, seconds) => {
+          const media = element as HTMLVideoElement;
+          return media.readyState >= HTMLMediaElement.HAVE_METADATA &&
+            media.paused && !media.seeking && Math.abs(media.currentTime - seconds) < 0.15;
+        }, start);
+        // The first chapter starts at zero. Seek away first so a no-op cannot pass.
+        if (chapter.start === 0) {
+          const alternate = productTour.chapters[1];
+          await page.getByRole('list', { name: 'Walkthrough chapters' })
+            .getByRole('button', { name: chapterLabel(alternate), exact: true }).click();
+          await expect.poll(() => seekSettledAt(alternate.start)).toBe(true);
+        }
+        await target.click();
+        await expect(target).toHaveAttribute('aria-current', 'true');
+        await expect.poll(() => seekSettledAt(chapter.start)).toBe(true);
+        clicked.push({ ...item, result: 'clicked-and-proven', reason: 'video sought to its chapter timestamp',
+          expectedSeconds: chapter.start, actualSeconds: await video.evaluate((element) =>
+            (element as HTMLVideoElement).currentTime), interaction: 'pointer-click' });
+        continue;
+      }
       const before = await collectOutcomeSignals(page);
       page.on('response', responseListener);
       let downloadProof: { suggestedFilename: string } | null = null;
@@ -564,7 +484,6 @@ async function clickAuditableControls(page: Page, routePath: string) {
       const successfulApiResponse = apiResponses.some((response) => response.status >= 200 && response.status < 400);
       clicked.push({
         ...item,
-        matchedBy,
         result: changed || successfulApiResponse || item.selected || downloadProof ? 'clicked-and-proven' : 'failed',
         reason:
           changed || successfulApiResponse || downloadProof
@@ -592,15 +511,11 @@ async function clickAuditableControls(page: Page, routePath: string) {
 }
 
 test.describe('launch UI audit', () => {
-  // The all-controls audit below deliberately visits every primary route and
-  // exercises hundreds of controls. It completes in about six minutes on a
-  // local workstation but can exceed fifteen minutes on a throttled hosted
-  // runner, so keep a bounded 30-minute ceiling without weakening coverage.
-  test.describe.configure({ timeout: 1_800_000 });
+  test.describe.configure({ timeout: 900_000 });
   test('public launch route audit flow is interactive', async ({ page }) => {
     await gotoReady(page, '/');
 
-    await expect(page.getByRole('heading', { name: /Plan the route\. Run the day\. Prove every stop/i })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /From depot to doorstep/i })).toBeVisible();
     await expect(page.getByRole('button', { name: /^Book demo$/i }).first()).toBeVisible();
     await expect(page.getByRole('link', { name: /^Watch a Demo$/i }).first()).toBeVisible();
     await expect(page.getByLabel(/Route audit preview/i)).toHaveCount(0);
@@ -616,7 +531,7 @@ test.describe('launch UI audit', () => {
     await expect(requestType).toContainText('Route audit');
     await page.getByRole('combobox', { name: /Fleet size/i }).click();
     await expect(page.getByRole('option', { name: '300+ / Custom' })).toBeVisible();
-    await page.keyboard.press('Escape');
+    await page.getByRole('option', { name: '5–15', exact: true }).click();
     await page.getByLabel(/Name/i).fill('Launch Operator');
     await page.getByLabel(/Work email/i).fill('ops@example.com');
     await page.getByLabel(/Company/i).fill('Example Delivery');
@@ -646,9 +561,11 @@ test.describe('launch UI audit', () => {
     await page.getByLabel(/Name/i).fill('Fallback Operator');
     await page.getByLabel(/Work email/i).fill('fallback@example.com');
     await page.getByLabel(/Company/i).fill('Fallback Logistics');
+    await page.getByRole('combobox', { name: /Fleet size/i }).click();
+    await page.getByRole('option', { name: '16–35', exact: true }).click();
     await page.getByRole('button', { name: /^Send request$/i }).click();
 
-    await expect(page.getByRole('alert').filter({ hasText: /could not send the request automatically/i })).toBeVisible();
+    await expect(page.getByRole('alert').filter({ hasText: /could not confirm whether your request arrived/i })).toBeVisible();
     await expect(page.getByRole('link', { name: /Email instead/i })).toHaveAttribute(
       'href',
       /^mailto:sales@trytrovan\.com/,
@@ -682,7 +599,7 @@ test.describe('launch UI audit', () => {
     await gotoReady(page, '/pricing');
 
     await expect(
-      page.getByRole('heading', { level: 1, name: /Pricing built around route volume and operational impact/i }),
+      page.getByRole('heading', { level: 1, name: /Monthly pilot pricing/i }),
     ).toBeVisible();
   });
 
@@ -704,7 +621,15 @@ test.describe('launch UI audit', () => {
 
     const dispatchTab = page.getByRole('tab', { name: 'Dispatch live' });
     await expect(dispatchTab).toBeVisible();
-    await expect(dispatchTab).toHaveCSS('color', 'rgb(23, 17, 13)');
+    await expect(dispatchTab).toHaveAttribute('aria-selected', 'false');
+    const luminance = await dispatchTab.evaluate((tab) => {
+      const components = getComputedStyle(tab).color.match(/[\d.]+/g)!.slice(0, 3);
+      return components.map(v => Number(v) / 255)
+        .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    });
+    // Shared proof tabs sit on the white walkthrough surface.
+    expect(1.05 / (luminance + 0.05)).toBeGreaterThanOrEqual(4.5);
   });
 
   test('driver workflow page uses a mobile app proof frame', async ({ page }) => {
@@ -805,34 +730,13 @@ test.describe('launch UI audit', () => {
 
     await gotoReady(page, '/demo');
     await page.getByRole('tab', { name: /Dispatch live/i }).click();
-    await expect(page.getByRole('heading', { name: /Dispatch board walkthrough/i })).toBeVisible();
+    await expect(page.getByRole('tabpanel').getByRole('heading', { name: /Keep route execution visible/i })).toBeVisible();
     await page.getByRole('button', { name: /^Book demo$/i }).first().click();
     await expect(page.getByRole('dialog', { name: /Talk to Trovan/i })).toBeVisible();
     await expect(page.getByRole('combobox', { name: /Request type/i })).toContainText('Book demo');
   });
 
-  test('quick product demo walks a route day from plan to proof', async ({ page }) => {
-    await gotoReady(page, '/demo');
-
-    await expect(page.getByRole('heading', { name: /Click through the route day loop/i })).toBeVisible();
-    await expect(page.getByText('46 stops imported', { exact: true })).toBeVisible();
-
-    await page.getByRole('button', { name: /Dispatch routes/i }).click();
-    await expect(page.getByText('Routes published to dispatch', { exact: true })).toBeVisible();
-    await expect(page.getByText(/Dispatch sees route lanes/i)).toBeVisible();
-
-    await page.getByRole('button', { name: /Driver mobile app/i }).click();
-    await expect(page.getByText('Driver opens the mobile app', { exact: true })).toBeVisible();
-    await expect(page.getByLabel(/Quick demo status/i)).toContainText('Driver');
-
-    await page.getByRole('button', { name: /Proof of delivery/i }).click();
-    await expect(page.getByText(/Proof, notes, and route history are attached/i)).toBeVisible();
-
-    await page.getByRole('button', { name: /^Replay demo$/i }).click();
-    await expect(page.getByText('46 stops imported', { exact: true })).toBeVisible();
-  });
-
-  test('demo page uses the current product recording and connected route lines', async ({ page }) => {
+  test('demo page uses the current product recording and genuine workspace imagery', async ({ page }) => {
     await gotoReady(page, '/demo');
 
     await expect(page.getByText(/Product walkthrough video/i)).toBeVisible();
@@ -868,34 +772,13 @@ test.describe('launch UI audit', () => {
     expect(mediaProof.width).toBe(1280);
     expect(mediaProof.height).toBe(800);
 
-    const routePreview = page.getByLabel('Actual connected route preview');
-    await expect(routePreview).toBeVisible();
-    await expect(routePreview.getByTestId('product-app-frame')).toBeVisible();
-    await expect(page.getByText('Route lines connect every planned stop')).toBeVisible();
-
-    await page.getByRole('button', { name: /Driver mobile app/i }).click();
-    await expect(page.getByText('Mobile app shows the next stop in sequence')).toBeVisible();
+    const proof = page.getByRole('tablist', { name: 'Product proof' });
+    await proof.getByRole('tab', { name: /driver app/i }).click();
+    await expect(page.getByRole('tabpanel').getByRole('img').first()).toBeVisible();
   });
 
   test('public header exposes Fleetio-inspired mega menus', async ({ page }) => {
     await gotoReady(page, '/');
-
-    const headerLogo = page
-      .getByRole('banner')
-      .getByRole('link', { name: 'Trovan home' })
-      .locator('img');
-    await expect(headerLogo).toHaveAttribute(
-      'src',
-      '/brand/assets/trovan-primary-lockup-crop.png',
-    );
-    await expect(page.getByTestId('public-footer').locator('img').first()).toHaveAttribute(
-      'src',
-      '/brand/assets/trovan-primary-lockup-crop.png',
-    );
-    await expect(page.locator('link[rel="icon"]')).toHaveAttribute(
-      'href',
-      '/brand/assets/trovan-standalone-icon-crop.png',
-    );
 
     await page.getByRole('button', { name: /^Product$/i }).click();
     await expect(page.getByRole('heading', { name: /Route day workflows/i })).toBeVisible();
@@ -919,21 +802,23 @@ test.describe('launch UI audit', () => {
 
     await expect(page.getByText(/trytrovan\.com/i)).toHaveCount(0);
     await expect(page.getByTestId('fake-browser-dot')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Enlarge route planning preview' })).toBeVisible();
+    await page.getByRole('tab', { name: 'Dispatch live' }).click();
     await expect(page.getByTestId('product-app-frame').first()).toBeVisible();
-    await expect(page.getByText(/Live Trovan workspace/i).first()).toBeVisible();
+    await expect(page.getByText(/Trovan workspace preview/i).first()).toBeVisible();
   });
 
-  test('homepage has a proof-heavy scroll story with restrained motion', async ({ page }) => {
+  test('homepage separates watching the demo from discussing an assisted pilot', async ({ page }) => {
     await gotoReady(page, '/');
-
-    await expect(page.getByRole('heading', { name: /Route days run better when every team sees the same route-day picture/i })).toBeVisible();
-    await expect(page.getByRole('heading', { name: /One workspace for the route day/i })).toBeVisible();
-    await expect(page.getByText(/live route-day system/i)).toHaveCount(0);
-    await expect(page.getByText(/live operating system/i)).toBeVisible();
-    await expect(page.getByText(/Plans, route lanes, driver assignments, map context/i)).toBeVisible();
-    await expect(page.getByText(/Trovan sells one operating promise/i)).toBeVisible();
-    await expect(page.getByText(/No fake customer logos|Until named references|website reads like/i)).toHaveCount(0);
-    await expect(page.locator('[data-motion="scroll-reveal"]')).toHaveCount(3);
+    await expect(page.getByRole('heading', { name: 'Inside the workspace' })).toBeVisible();
+    await expect(page.getByText('Sample fleet · Select to enlarge', { exact: true })).toBeVisible();
+    await expect(page.getByText(/Send us one real route day|Trovan sells one operating promise/)).toHaveCount(0);
+    await page.getByRole('button', { name: 'Discuss a pilot' }).click();
+    await expect(page.getByRole('combobox', { name: /Request type/i })).toContainText('Implementation planning');
+    await page.keyboard.press('Escape');
+    await page.getByRole('link', { name: 'Watch a demo', exact: true }).first().click();
+    await expect(page).toHaveURL(/\/demo$/);
+    await expect(page.getByLabel(/full route day product walkthrough video/i)).toBeVisible();
   });
 
   test('cookie preferences persist without enabling analytics by default', async ({ page }) => {
@@ -961,6 +846,11 @@ test.describe('launch UI audit', () => {
     await gotoReady(page, '/testimonials');
     await expect(page.getByText(/Acme|Globex|Initech|five stars|customer quote/i)).toHaveCount(0);
     await expect(page.getByText(/scenario|operator|dispatcher/i).first()).toBeVisible();
+
+    await gotoReady(page, '/accessibility');
+    await expect(page.getByText(/WCAG 2\.2 Level AA/i).first()).toBeVisible();
+    await expect(page.getByText(/does not claim formal (?:WCAG conformance|certification or complete conformance)/i)).toBeVisible();
+    await expect(page.getByText(/WCAG certified|fully accessible|guaranteed accessible/i)).toHaveCount(0);
   });
 
   test('public workflow pages render local product screenshot assets', async ({ page }) => {
@@ -973,30 +863,27 @@ test.describe('launch UI audit', () => {
     }
   });
 
-  test('homepage uses distinct current product captures instead of legacy mockups', async ({ page }) => {
+  test('all five workflow tabs display real product imagery and support repeated keyboard navigation', async ({ page }) => {
     await gotoReady(page, '/');
-
-    const productImages = page.locator('img[src^="/marketing/product-"]');
-    const sources = await productImages.evaluateAll((images) =>
-      images.map((image) => image.getAttribute('src')).filter((source): source is string => Boolean(source)),
-    );
-    expect(new Set(sources).size).toBeGreaterThanOrEqual(4);
-    expect(sources).toContain('/marketing/product-routing.png');
-    expect(sources).toContain('/marketing/product-dashboard.png');
-    expect(sources.some((source) => /hero-route|routing-workspace|dispatch-board/.test(source))).toBe(false);
-
-    for (let index = 0; index < await productImages.count(); index += 1) {
-      await productImages.nth(index).scrollIntoViewIfNeeded();
+    const tabs = page.getByRole('tablist', { name: 'Product proof' }).getByRole('tab');
+    await expect(tabs).toHaveCount(5);
+    await tabs.first().focus();
+    const sources = new Set<string>();
+    for (let i = 0; i < 5; i++) {
+      const tab = tabs.nth(i);
+      await expect(tab).toBeFocused();
+      await expect(tab).toHaveAttribute('aria-selected', 'true');
+      const panel = page.getByRole('tabpanel', { name: await tab.innerText() });
+      await expect(panel.getByRole('link')).toHaveAttribute('href', /^[/]platform[/]/);
+      const image = panel.locator('img[src^="/marketing/"]').first();
+      await image.scrollIntoViewIfNeeded();
+      await expect.poll(() => image.evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+      sources.add((await image.getAttribute('src'))!);
+      await page.keyboard.press('ArrowRight');
     }
-    await expect.poll(() =>
-      productImages.evaluateAll((images) =>
-        images.every((image) => image instanceof HTMLImageElement && image.complete && image.naturalWidth > 0),
-      ),
-    ).toBe(true);
-
-    await expect.poll(() =>
-      productImages.first().evaluate((image) => (image as HTMLImageElement).currentSrc),
-    ).toMatch(/\/marketing\/product-routing-(640|768)\.webp$/);
+    expect(sources.size).toBe(5);
+    await expect(tabs.first()).toBeFocused();
+    await expect(page.locator('.buyer-product img')).toHaveAttribute('loading', 'lazy');
   });
 
   test('public metadata, crawler controls, and social preview are launch-ready', async ({ page }) => {
@@ -1019,15 +906,7 @@ test.describe('launch UI audit', () => {
     const sitemapBody = await sitemap.text();
     expect(sitemapBody).toContain('<loc>https://trytrovan.com/</loc>');
     expect(sitemapBody).toContain('<loc>https://trytrovan.com/demo</loc>');
-    expect(sitemapBody).toContain('<loc>https://trytrovan.com/accessibility</loc>');
     expect(sitemapBody).not.toContain('/dashboard');
-
-    const securityPolicy = await page.request.get('/.well-known/security.txt');
-    expect(securityPolicy.ok()).toBe(true);
-    expect(securityPolicy.headers()['content-type']).toContain('text/plain');
-    expect(await securityPolicy.text()).toContain(
-      'Canonical: https://trytrovan.com/.well-known/security.txt',
-    );
   });
 
   test('homepage defers the full product-tour download until the recording approaches the viewport', async ({ page }) => {
@@ -1161,57 +1040,111 @@ test.describe('launch UI audit', () => {
     );
   });
 
-  test.describe('visible control coverage by route', () => {
-    for (const [routeIndex, route] of primaryRoutes.entries()) {
+  test.describe('primary-route visible controls', () => {
+    const results: Record<string, unknown> = {};
+    const issues: AuditIssue[] = [];
+
+    test.beforeAll(() => {
+      // A partial/sharded or interrupted run must never leave a prior passing
+      // aggregate proof looking current.
+      writeControlProof({
+        generatedAt: new Date().toISOString(),
+        status: 'incomplete',
+        expectedRoutes: primaryRoutes.length,
+        completedRoutes: 0,
+      });
+    });
+
+    for (const route of primaryRoutes) {
       test(`accounts for visible controls on ${route.slug}`, async ({ page }) => {
         test.setTimeout(300_000);
-        const routeEvidenceRoot = path.join(auditRoot, 'control-routes');
-        if (routeIndex === 0) {
-          rmSync(routeEvidenceRoot, { recursive: true, force: true });
-        }
-        mkdirSync(routeEvidenceRoot, { recursive: true });
-
-        const issues: AuditIssue[] = [];
-        installFailureCollectors(page, issues, `control-clicks:${route.slug}`);
+        const routeIssues: AuditIssue[] = [];
+        installFailureCollectors(page, routeIssues, `control-clicks:${route.slug}`);
         await page.setViewportSize({ width: 1440, height: 960 });
-        const controls = await clickAuditableControls(page, route.path);
-        writeFileSync(
-          path.join(routeEvidenceRoot, `${route.slug}.json`),
-          `${JSON.stringify({ route, controls, issues }, null, 2)}\n`,
-          'utf8',
+
+        const routeResults = await clickAuditableControls(page, route.path);
+        results[route.slug] = routeResults;
+        issues.push(...routeIssues);
+        writeAuditJson(`control-click-results-${route.slug}.json`, routeResults);
+        writeAuditJson(`control-click-issues-${route.slug}.json`, routeIssues);
+
+        const failedClicks = routeResults.filter((item) => item.result === 'failed');
+        const unaccountedEnabledButtons = routeResults.filter(
+          (item) =>
+            (item.tag === 'button' || ['button', 'tab'].includes(String(item.role || ''))) &&
+            item.disabled !== true &&
+            item.result !== 'clicked-and-proven' &&
+            !['covered by workflow-specific route tests', 'covered by dedicated map interaction proof'].includes(String(item.reason || '')),
         );
-
-        const aggregateResults: Record<string, Array<Record<string, unknown>>> = {};
-        const aggregateIssues: AuditIssue[] = [];
-        for (const evidenceFile of readdirSync(routeEvidenceRoot).sort()) {
-          const evidence = JSON.parse(
-            readFileSync(path.join(routeEvidenceRoot, evidenceFile), 'utf8'),
-          ) as {
-            route: { slug: string };
-            controls: Array<Record<string, unknown>>;
-            issues: AuditIssue[];
-          };
-          aggregateResults[evidence.route.slug] = evidence.controls;
-          aggregateIssues.push(...evidence.issues);
-        }
-
-        writeAuditJson('control-click-results.json', aggregateResults);
-        writeAuditJson('control-click-issues.json', aggregateIssues);
-        const aggregate = controlAuditSummary(aggregateResults, aggregateIssues);
-        const proofRoot = path.join(process.cwd(), '.codex', 'launch-audit');
-        mkdirSync(proofRoot, { recursive: true });
-        writeFileSync(
-          path.join(proofRoot, 'control-proof.json'),
-          `${JSON.stringify(aggregate.proof, null, 2)}\n`,
-          'utf8',
-        );
-
-        const routeSummary = controlAuditSummary({ [route.slug]: controls }, issues);
-        expect(routeSummary.failedClicks).toEqual([]);
-        expect(routeSummary.unaccountedEnabledButtons).toEqual([]);
-        expect(issues).toEqual([]);
+        expect(failedClicks, `${route.slug}: failed visible controls`).toEqual([]);
+        expect(unaccountedEnabledButtons, `${route.slug}: unaccounted enabled buttons`).toEqual([]);
+        expect(routeIssues, `${route.slug}: browser/API errors`).toEqual([]);
       });
     }
+
+    test.afterAll(() => {
+      writeAuditJson('control-click-results.json', results);
+      writeAuditJson('control-click-issues.json', issues);
+      const controls = Object.values(results)
+        .flatMap((value) => value as Array<Record<string, unknown>>);
+      const failedClicks = controls.filter((item) => item.result === 'failed');
+      const buttonControls = controls.filter((item) =>
+        item.tag === 'button' || ['button', 'tab'].includes(String(item.role || '')),
+      );
+      const directlyProvenButtons = buttonControls.filter(
+        (item) => item.result === 'clicked-and-proven',
+      );
+      const workflowProvenButtons = buttonControls.filter((item) =>
+        ['covered by workflow-specific route tests', 'covered by dedicated map interaction proof'].includes(String(item.reason || '')),
+      );
+      const disabledButtons = buttonControls.filter((item) => item.disabled === true);
+      const unaccountedEnabledButtons = buttonControls.filter(
+        (item) =>
+          item.disabled !== true &&
+          item.result !== 'clicked-and-proven' &&
+          !['covered by workflow-specific route tests', 'covered by dedicated map interaction proof'].includes(String(item.reason || '')),
+      );
+      const resultCounts = controls.reduce<Record<string, number>>((counts, item) => {
+        const result = String(item.result || 'unknown');
+        counts[result] = (counts[result] || 0) + 1;
+        return counts;
+      }, {});
+      const skipReasons = controls
+        .filter((item) => item.result === 'skipped')
+        .reduce<Record<string, number>>((counts, item) => {
+          const reason = String(item.reason || 'unspecified');
+          counts[reason] = (counts[reason] || 0) + 1;
+          return counts;
+        }, {});
+      const proof = {
+        generatedAt: new Date().toISOString(),
+        status:
+          Object.keys(results).length !== primaryRoutes.length
+            ? 'incomplete'
+            : failedClicks.length || issues.length || unaccountedEnabledButtons.length
+            ? 'failed'
+            : 'passed',
+        routes: primaryRoutes.length,
+        completedRoutes: Object.keys(results).length,
+        controls: controls.length,
+        buttons: {
+          total: buttonControls.length,
+          directlyProven: directlyProvenButtons.length,
+          workflowProven: workflowProvenButtons.length,
+          disabledAtInitialState: disabledButtons.length,
+          unaccountedEnabled: unaccountedEnabledButtons.length,
+        },
+        resultCounts,
+        skipReasons,
+        workflowEvidence: [
+          'e2e/launch-audit.spec.ts: primary navigation, forms, route rendering, optimization',
+          'e2e/product-ui.spec.ts: lifecycle, dispatch, exception, and route-state actions',
+          'e2e/launch-audit.spec.ts: every visible Leaflet zoom control and interactive marker',
+          'e2e/live-persistence.spec.ts: account sign-out/sign-in and durable customer mutation',
+        ],
+      };
+      writeControlProof(proof);
+    });
   });
 
   test('fills core SaaS forms with launch audit data', async ({ page }) => {

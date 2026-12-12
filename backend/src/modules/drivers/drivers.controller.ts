@@ -1,3 +1,4 @@
+import { Roles } from '../../common/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -34,12 +35,14 @@ type AuthenticatedRequest = {
 };
 
 @ApiTags('drivers')
+@Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
 @Controller('drivers')
 @ApiBearerAuth()
 export class DriversController {
   constructor(private readonly driversService: DriversService) {}
 
   @Post()
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Create a new driver' })
   @ApiResponse({ status: 201, description: 'Driver created successfully', type: Driver })
   @ApiResponse({ status: 400, description: 'Invalid input data' })
@@ -153,6 +156,7 @@ export class DriversController {
   }
 
   @Put(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Update a driver' })
   @ApiParam({ name: 'id', type: 'string', format: 'uuid' })
   @ApiResponse({ status: 200, description: 'Driver updated successfully', type: Driver })
@@ -169,6 +173,7 @@ export class DriversController {
   }
 
   @Patch(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Partially update a driver' })
   @ApiParam({ name: 'id', type: 'string', format: 'uuid' })
   @ApiResponse({ status: 200, description: 'Driver updated successfully', type: Driver })
@@ -185,6 +190,7 @@ export class DriversController {
   }
 
   @Delete(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Delete a driver (soft delete)' })
   @ApiParam({ name: 'id', type: 'string', format: 'uuid' })

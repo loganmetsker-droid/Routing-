@@ -12,6 +12,7 @@ export type NotificationDeliveryStatus =
   | 'PENDING'
   | 'SENT'
   | 'FAILED'
+  | 'UNKNOWN'
   | 'SKIPPED';
 
 @Entity('notification_deliveries')

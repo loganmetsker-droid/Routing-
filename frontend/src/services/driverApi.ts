@@ -13,45 +13,74 @@ import {
 } from './api.preview';
 import { queryKeys } from './queryKeys';
 
+const terminalStops = new Set(['SERVICED', 'FAILED', 'RESCHEDULED', 'SKIPPED']);
+const activeStops = new Set(['PENDING', 'DISPATCHED', 'ARRIVED']);
+// Accept both the persisted RouteStatus and the documented legacy lifecycle.
+const routeStatuses = new Set(['planned', 'assigned', 'draft', 'simulated', 'optimized', 'approved',
+  'dispatched', 'in_progress', 'completed', 'failed', 'cancelled']);
+const terminalRoute = (status: string) => ['completed', 'failed', 'cancelled'].includes(status);
+const recordId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-z\d][a-z\d_-]*$/i.test(value);
+const identified = (value: unknown): value is Record<string, unknown> & { id: string } =>
+  isRecord(value) && recordId(value.id);
+const invalidManifest = () => new Error('The driver manifest did not contain a verifiable assignment list.');
+const numberOrNull = (value: unknown): number | null => {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+};
+const verifiedLocation = (value: unknown) => {
+  if (!isRecord(value)) return null;
+  const latitude = numberOrNull(value.latitude), longitude = numberOrNull(value.longitude);
+  return latitude !== null && Math.abs(latitude) <= 90 && longitude !== null && Math.abs(longitude) <= 180
+    ? { latitude, longitude } : null;
+};
+
 const normalizeStop = (value: unknown) => {
-  const record = isRecord(value) ? value : {};
+  if (!isRecord(value) || !recordId(value.id) || typeof value.status !== 'string') throw invalidManifest();
+  const status = value.status.toUpperCase();
+  if (!terminalStops.has(status) && !activeStops.has(status)) throw invalidManifest();
+  const record = value;
   const presentation = isRecord(record.presentation) ? record.presentation : {};
-  const location = isRecord(presentation.location) ? presentation.location : null;
   const proofRequirements = isRecord(record.proofRequirements)
     ? record.proofRequirements
     : {};
   const proofStatus = isRecord(record.proofStatus) ? record.proofStatus : {};
-  const proofRequired = Boolean(proofStatus.proofRequired ?? record.proofRequired);
+  const proofRequired = typeof proofStatus.proofRequired === 'boolean'
+    ? proofStatus.proofRequired
+    : typeof record.proofRequired === 'boolean'
+      ? record.proofRequired
+      : null;
   const normalizedProofRequirements = {
     signature:
       proofRequirements.signature === 'required' ||
       proofRequirements.signature === 'optional' ||
-      proofRequirements.signature === 'not_required'
+      proofRequirements.signature === 'not_required' ||
+      proofRequirements.signature === 'unknown'
         ? proofRequirements.signature
         : proofRequired
           ? 'required'
-          : 'not_required',
+          : 'unknown',
     bol:
       proofRequirements.bol === 'required' ||
       proofRequirements.bol === 'optional' ||
-      proofRequirements.bol === 'not_required'
+      proofRequirements.bol === 'not_required' ||
+      proofRequirements.bol === 'unknown'
         ? proofRequirements.bol
-        : 'optional',
+        : 'unknown',
     documents:
       proofRequirements.documents === 'required' ||
       proofRequirements.documents === 'optional' ||
-      proofRequirements.documents === 'not_required'
+      proofRequirements.documents === 'not_required' ||
+      proofRequirements.documents === 'unknown'
         ? proofRequirements.documents
-        : 'optional',
+        : 'unknown',
   } as const;
   return {
-    id:
-      typeof record.id === 'string'
-        ? record.id
-        : `driver-stop-${Math.random().toString(36).slice(2, 8)}`,
+    id: value.id,
     stopSequence:
       typeof record.stopSequence === 'number' ? record.stopSequence : 0,
-    status: typeof record.status === 'string' ? record.status : 'PENDING',
+    status,
     plannedArrival:
       typeof record.plannedArrival === 'string' ? record.plannedArrival : null,
     actualArrival:
@@ -76,12 +105,7 @@ const normalizeStop = (value: unknown) => {
         typeof presentation.address === 'string'
           ? presentation.address
           : null,
-      location: location
-        ? {
-            latitude: Number(location.latitude || 0),
-            longitude: Number(location.longitude || 0),
-          }
-        : null,
+      location: verifiedLocation(presentation.location),
       instructions:
         typeof presentation.instructions === 'string'
           ? presentation.instructions
@@ -98,16 +122,16 @@ const normalizeStop = (value: unknown) => {
     proofRequirements: normalizedProofRequirements,
     proofStatus: {
       proofRequired,
-      proofCaptured: Boolean(proofStatus.proofCaptured),
-      signatureCaptured: Boolean(proofStatus.signatureCaptured),
-      bolCaptured: Boolean(proofStatus.bolCaptured),
-      documentsCaptured: Boolean(proofStatus.documentsCaptured),
-      bolSkipped: Boolean(proofStatus.bolSkipped),
-      documentsSkipped: Boolean(proofStatus.documentsSkipped),
-      requiredProofComplete: Boolean(
-        proofStatus.requiredProofComplete ??
-          (!proofRequired || proofStatus.signatureCaptured),
-      ),
+      proofCaptured: proofStatus.proofCaptured === true,
+      signatureCaptured: proofStatus.signatureCaptured === true,
+      bolCaptured: proofStatus.bolCaptured === true,
+      documentsCaptured: proofStatus.documentsCaptured === true,
+      bolSkipped: proofStatus.bolSkipped === true,
+      documentsSkipped: proofStatus.documentsSkipped === true,
+      requiredProofComplete:
+        typeof proofStatus.requiredProofComplete === 'boolean'
+          ? proofStatus.requiredProofComplete
+          : proofRequired === false,
       proofCount: Number(proofStatus.proofCount || 0),
       capturedCount: Number(proofStatus.capturedCount ?? proofStatus.proofCount ?? 0),
       skippedCount: Number(proofStatus.skippedCount || 0),
@@ -126,27 +150,45 @@ const normalizeStop = (value: unknown) => {
 };
 
 const normalizeManifestRoute = (value: unknown): DriverManifestRouteRecord => {
-  const record = isRecord(value) ? value : {};
-  const routeRun = isRecord(record.routeRun) ? record.routeRun : {};
-  const progress = isRecord(record.progress) ? record.progress : {};
-  const vehicle = isRecord(record.vehicle) ? record.vehicle : null;
+  if (!isRecord(value) || !isRecord(value.routeRun) || !Array.isArray(value.stops)) throw invalidManifest();
+  const record = value;
+  const routeRun = value.routeRun;
+  if (!recordId(routeRun.id) || typeof routeRun.status !== 'string') throw invalidManifest();
+  const routeStatus = routeRun.status.toLowerCase();
+  if (!routeStatuses.has(routeStatus)) throw invalidManifest();
+  const vehicle = identified(record.vehicle) ? record.vehicle : null;
   const latestTelemetry = isRecord(record.latestTelemetry)
     ? record.latestTelemetry
     : null;
   const messageSummary = isRecord(record.messageSummary)
     ? record.messageSummary
     : {};
-  const normalizedStops = Array.isArray(record.stops)
-    ? record.stops.map(normalizeStop)
-    : [];
+  const normalizedStops = value.stops.map(normalizeStop);
+  const byId = new Map(normalizedStops.map(stop => [stop.id, stop]));
+  if (byId.size !== normalizedStops.length) throw invalidManifest();
+  let nextStop = null;
+  if ('nextStop' in record) {
+    // A deliberate null is authoritative; never substitute another assignment.
+    if (record.nextStop !== null) {
+      if (!isRecord(record.nextStop) || !recordId(record.nextStop.id)) throw invalidManifest();
+      const found = byId.get(record.nextStop.id);
+      if (!found || (record.nextStop.status !== undefined && (
+        typeof record.nextStop.status !== 'string' || record.nextStop.status.toUpperCase() !== found.status
+      ))) throw invalidManifest();
+      if (activeStops.has(found.status)) nextStop = found;
+    }
+  } else {
+    // Older servers omitted nextStop. Use only known, non-terminal stops in this route.
+    nextStop = normalizedStops.find(stop => activeStops.has(stop.status)) ?? null;
+  }
+  if (terminalRoute(routeStatus)) nextStop = null;
+  const completedStops = normalizedStops.filter(stop => terminalStops.has(stop.status)).length;
+  const observed = verifiedLocation(latestTelemetry);
 
   return {
     routeRun: {
-      id:
-        typeof routeRun.id === 'string'
-          ? routeRun.id
-          : `driver-route-${Math.random().toString(36).slice(2, 8)}`,
-      status: typeof routeRun.status === 'string' ? routeRun.status : 'planned',
+      id: routeRun.id,
+      status: routeStatus,
       workflowStatus:
         typeof routeRun.workflowStatus === 'string'
           ? routeRun.workflowStatus
@@ -167,17 +209,10 @@ const normalizeManifestRoute = (value: unknown): DriverManifestRouteRecord => {
         typeof routeRun.vehicleId === 'string' ? routeRun.vehicleId : null,
     },
     stops: normalizedStops,
-    nextStop: isRecord(record.nextStop)
-      ? normalizeStop(record.nextStop)
-      : normalizedStops.find(
-          (stop) =>
-            !['SERVICED', 'FAILED', 'SKIPPED'].includes(
-              String(stop.status).toUpperCase(),
-            ),
-        ) || null,
+    nextStop,
     vehicle: vehicle
       ? {
-          id: typeof vehicle.id === 'string' ? vehicle.id : 'vehicle-unknown',
+          id: vehicle.id,
           make: typeof vehicle.make === 'string' ? vehicle.make : 'Vehicle',
           model: typeof vehicle.model === 'string' ? vehicle.model : 'Unknown',
           licensePlate:
@@ -188,39 +223,20 @@ const normalizeManifestRoute = (value: unknown): DriverManifestRouteRecord => {
             typeof vehicle.status === 'string' ? vehicle.status : undefined,
         }
       : null,
-    latestTelemetry: latestTelemetry
+    latestTelemetry: observed && latestTelemetry && typeof latestTelemetry.timestamp === 'string' &&
+      Number.isFinite(Date.parse(latestTelemetry.timestamp))
       ? {
-          latitude: Number(latestTelemetry.latitude || 0),
-          longitude: Number(latestTelemetry.longitude || 0),
-          speed:
-            latestTelemetry.speed !== undefined
-              ? Number(latestTelemetry.speed)
-              : null,
-          heading:
-            latestTelemetry.heading !== undefined
-              ? Number(latestTelemetry.heading)
-              : null,
-          timestamp:
-            typeof latestTelemetry.timestamp === 'string'
-              ? latestTelemetry.timestamp
-              : new Date().toISOString(),
+          ...observed,
+          speed: numberOrNull(latestTelemetry.speed),
+          heading: numberOrNull(latestTelemetry.heading),
+          timestamp: latestTelemetry.timestamp,
         }
       : null,
     progress: {
-      totalStops:
-        typeof progress.totalStops === 'number'
-          ? progress.totalStops
-          : Number(progress.totalStops || 0),
-      completedStops:
-        typeof progress.completedStops === 'number'
-          ? progress.completedStops
-          : Number(progress.completedStops || 0),
-      remainingStops:
-        typeof progress.remainingStops === 'number'
-          ? progress.remainingStops
-          : Number(progress.remainingStops || 0),
-      nextStopId:
-        typeof progress.nextStopId === 'string' ? progress.nextStopId : null,
+      totalStops: normalizedStops.length,
+      completedStops,
+      remainingStops: normalizedStops.length - completedStops,
+      nextStopId: nextStop?.id ?? null,
     },
     messageSummary: {
       unreadCount: Number(messageSummary.unreadCount || 0),
@@ -328,7 +344,7 @@ const buildPreviewManifest = async (): Promise<DriverManifestRecord> => {
         };
       });
       const completedStops = stops.filter((stop) =>
-        ['SERVICED', 'FAILED', 'SKIPPED'].includes(String(stop.status).toUpperCase()),
+        terminalStops.has(String(stop.status).toUpperCase()),
       ).length;
 
       return {
@@ -346,9 +362,7 @@ const buildPreviewManifest = async (): Promise<DriverManifestRecord> => {
         nextStop:
           stops.find(
             (stop) =>
-              !['SERVICED', 'FAILED', 'SKIPPED'].includes(
-                String(stop.status).toUpperCase(),
-              ),
+              activeStops.has(String(stop.status).toUpperCase()),
           ) || null,
         vehicle: vehicle
           ? {
@@ -375,9 +389,7 @@ const buildPreviewManifest = async (): Promise<DriverManifestRecord> => {
           nextStopId:
             stops.find(
               (stop) =>
-                !['SERVICED', 'FAILED', 'SKIPPED'].includes(
-                  String(stop.status).toUpperCase(),
-                ),
+                activeStops.has(String(stop.status).toUpperCase()),
             )?.id || null,
         },
         messageSummary: {
@@ -398,15 +410,24 @@ export const getDriverManifest = async (): Promise<DriverManifestRecord> => {
   const data = unwrapApiData<{ ok?: boolean } & Record<string, unknown>>(
     await response.json(),
   );
-  const driver = isRecord(data.driver) ? data.driver : {};
+  if (!isRecord(data) || !identified(data.driver)) throw invalidManifest();
+  const hasItems = 'items' in data;
+  const rows = hasItems ? data.items : data.routes;
+  // A manifest is the whole assignment set, never a paginated count. A mixed,
+  // partial or contradictory wire shape must not turn into a green empty state.
+  if (!Array.isArray(rows) || (hasItems && 'routes' in data) ||
+      ('total' in data && data.total !== rows.length)) throw invalidManifest();
+  const routes = rows.map(normalizeManifestRoute);
+  if (new Set(routes.map(route => route.routeRun.id)).size !== routes.length) throw invalidManifest();
+  const driver = data.driver;
 
   return {
     generatedAt:
       typeof data.generatedAt === 'string'
         ? data.generatedAt
-        : new Date().toISOString(),
+        : '',
     driver: {
-      id: typeof driver.id === 'string' ? driver.id : 'driver-unknown',
+      id: driver.id,
       firstName:
         typeof driver.firstName === 'string' ? driver.firstName : 'Driver',
       lastName:
@@ -418,9 +439,7 @@ export const getDriverManifest = async (): Promise<DriverManifestRecord> => {
           ? driver.currentVehicleId
           : null,
     },
-    routes: Array.isArray(data.routes)
-      ? data.routes.map(normalizeManifestRoute)
-      : [],
+    routes,
   };
 };
 

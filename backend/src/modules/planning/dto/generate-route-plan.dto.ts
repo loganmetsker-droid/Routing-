@@ -1,5 +1,6 @@
-import { IsArray, IsDateString, IsOptional, IsString, IsUUID } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsDateString, IsOptional, IsString, IsUUID } from 'class-validator';
 import type { OptimizationObjective } from '../../../../../shared/contracts';
+import { MAX_OPTIMIZER_STOPS, MAX_OPTIMIZER_VEHICLES } from '../../../common/routing/optimizer-budget.util';
 
 export class GenerateRoutePlanDto {
   @IsDateString()
@@ -15,9 +16,11 @@ export class GenerateRoutePlanDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(MAX_OPTIMIZER_STOPS)
   jobIds?: string[];
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(MAX_OPTIMIZER_VEHICLES)
   vehicleIds?: string[];
 }

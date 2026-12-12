@@ -1,5 +1,4 @@
 import { unwrapApiData } from '@shared/contracts';
-import { getApiBaseUrl } from './apiClient';
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from './api.session';
 import {
@@ -20,17 +19,18 @@ import type {
 import { isRecord } from './api.types';
 import { queryKeys } from './queryKeys';
 
-const API_BASE_URL = getApiBaseUrl();
-
 const normalizeTrackingLocation = (
   location: unknown,
 ): TrackingVehicleLocation | null => {
   const value = isRecord(location) ? location : {};
   const nestedLocation = isRecord(value.location) ? value.location : {};
-  const latitude = Number(
+  // A null or blank reading is not a reported position at zero degrees.
+  const numericCoordinate = (raw: unknown) =>
+    typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN;
+  const latitude = numericCoordinate(
     value.latitude ?? value.lat ?? nestedLocation.lat ?? nestedLocation.latitude,
   );
-  const longitude = Number(
+  const longitude = numericCoordinate(
     value.longitude ?? value.lng ?? nestedLocation.lng ?? nestedLocation.longitude,
   );
 
@@ -57,6 +57,8 @@ const normalizeTrackingLocation = (
     vehicleId: String(value.vehicleId ?? value.id ?? ''),
     latitude,
     longitude,
+    ...(typeof value.accuracyMeters === 'number' && Number.isFinite(value.accuracyMeters) && value.accuracyMeters >= 0
+      ? { accuracyMeters: value.accuracyMeters } : {}),
     speed: Number.isFinite(Number(value.speed)) ? Number(value.speed) : undefined,
     heading: Number.isFinite(Number(value.heading))
       ? Number(value.heading)
@@ -419,24 +421,3 @@ export const useTrackingStatisticsQuery = () =>
     queryKey: queryKeys.trackingStatistics,
     queryFn: getTrackingStatistics,
   });
-
-export const connectSSE = (
-  onMessage: (data: unknown) => void,
-): EventSource => {
-  const eventSource = new EventSource(`${API_BASE_URL}/stream-route`);
-
-  eventSource.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data) as unknown;
-      onMessage(data);
-    } catch (error) {
-      console.error('SSE parse error:', error);
-    }
-  };
-
-  eventSource.onerror = (error) => {
-    console.error('SSE error:', error);
-  };
-
-  return eventSource;
-};

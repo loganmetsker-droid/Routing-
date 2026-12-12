@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
 
 export class WorkosCallbackDto {
   @IsString()
@@ -12,5 +12,8 @@ export class WorkosCallbackDto {
   @IsOptional()
   @IsString()
   state?: string;
-}
 
+  @IsString()
+  @Matches(/^[a-zA-Z0-9_-]{43}$/)
+  codeVerifier!: string;
+}

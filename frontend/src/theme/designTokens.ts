@@ -103,6 +103,8 @@ export const trovanGradients = {
 } as const;
 
 export const trovanBrandAssets = {
+  // Exact A2 half-script crop selected in the fleet desk study; original public lockups remain independent.
+  halfScript: '/brand/assets/trovan-half-script.png',
   logoHorizontal: '/brand/assets/trovan-logo-horizontal.svg',
   logoStacked: '/brand/assets/trovan-logo-stacked.svg',
   logoIcon: '/brand/assets/trovan-logo-icon.svg',

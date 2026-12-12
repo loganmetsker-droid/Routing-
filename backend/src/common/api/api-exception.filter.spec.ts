@@ -66,4 +66,28 @@ describe('ApiExceptionFilter', () => {
 
     errorSpy.mockRestore();
   });
+
+  it('does not print a support capability echoed by an unexpected error', () => {
+    const capability = 'a'.repeat(43);
+    const errorSpy = vi.spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined as any);
+    try {
+      const filter = new ApiExceptionFilter();
+      const response = {
+        status: vi.fn(() => response),
+        json: vi.fn(),
+      };
+      filter.catch(
+        new Error(`Upstream rejected x-trovan-support-capability: ${capability}`),
+        createHost({
+          request: { method: 'GET', originalUrl: '/api/staff/support', requestId: 'req_1' },
+          response,
+        }),
+      );
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(capability);
+      expect(response.status).toHaveBeenCalledWith(500);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });

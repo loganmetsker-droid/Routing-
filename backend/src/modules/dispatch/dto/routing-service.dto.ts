@@ -45,6 +45,7 @@ export class JobInRoute {
 }
 
 export class RoutingServiceResponse {
+  cargoInputs?: Record<string, string | null>;
   success: boolean;
   route: JobInRoute[];
   total_distance_km: number;
@@ -72,6 +73,7 @@ export class GlobalRoutingServiceRequest {
 }
 
 export class RouteInfo {
+  cargoInputs?: Record<string, string | null>;
   route: JobInRoute[];
   total_distance_km: number;
   total_duration_minutes: number;
@@ -110,6 +112,7 @@ export class OptimizeVehicleInput {
   capacity_volume: number;
   capacity_pallet_positions?: number;
   driver_id?: string | null;
+  start_offset_seconds?: number;
   max_route_minutes: number;
 }
 
@@ -145,6 +148,7 @@ export class OptimizeRouteStopOutput {
 
 export class OptimizeRouteOutput {
   vehicle_id: string;
+  start_offset_seconds?: number;
   ordered_stops: OptimizeRouteStopOutput[];
   total_distance_m: number;
   total_duration_s: number;

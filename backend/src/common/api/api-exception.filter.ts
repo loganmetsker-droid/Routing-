@@ -10,7 +10,7 @@ import { Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { errorEnvelope } from '../../../../shared/contracts';
 import { sanitizePath } from '../http/request-logging.middleware';
-import { ErrorMonitoringService } from '../monitoring/error-monitoring.service';
+import { ErrorMonitoringService, sanitizeErrorText } from '../monitoring/error-monitoring.service';
 
 @Catch()
 export class ApiExceptionFilter implements ExceptionFilter {
@@ -60,12 +60,12 @@ export class ApiExceptionFilter implements ExceptionFilter {
       }
     } else if (exception instanceof Error) {
       this.logger.error(
-        `Unhandled ${request.method} ${safePath} (${requestId}): ${exception.message}`,
-        exception.stack,
+        `Unhandled ${request.method} ${safePath} (${requestId}): ${sanitizeErrorText(exception.message)}`,
+        exception.stack ? sanitizeErrorText(exception.stack) : undefined,
       );
     } else {
       this.logger.error(
-        `Unhandled ${request.method} ${safePath} (${requestId}): ${String(exception)}`,
+        `Unhandled ${request.method} ${safePath} (${requestId}): ${sanitizeErrorText(exception)}`,
       );
     }
 

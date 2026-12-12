@@ -1,4 +1,11 @@
 {
+  "git": {
+    "deploymentEnabled": {
+      "product/fleet-desk-refresh": false,
+      "review/fleet-desk-paid": false,
+      "release/first-fleet-polished-20261208": false
+    }
+  },
   "version": 2,
   "builds": [
     {

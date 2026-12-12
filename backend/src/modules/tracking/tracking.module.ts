@@ -9,6 +9,7 @@ import { TrackingGateway } from './tracking.gateway';
 import { TrackingController } from './tracking.controller';
 import { AuthModule } from '../auth/auth.module';
 import { AuthSession } from '../auth/entities/auth-session.entity';
+import { TelemetryAdmissionService } from './telemetry-admission.service';
 
 const scheduleImports = process.env.ENABLE_SCHEDULER === '1' ? [ScheduleModule.forRoot()] : [];
 
@@ -19,7 +20,11 @@ const scheduleImports = process.env.ENABLE_SCHEDULER === '1' ? [ScheduleModule.f
     ...scheduleImports,
   ],
   controllers: [TrackingController],
-  providers: [TrackingService, TrackingGateway],
+  providers: [
+    { provide: TelemetryAdmissionService, useFactory: () => new TelemetryAdmissionService() },
+    TrackingService,
+    TrackingGateway,
+  ],
   exports: [TrackingService, TrackingGateway],
 })
 export class TrackingModule {}

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import csv
 import os
+import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -32,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "frontend" / "public" / "downloads"
 TMP = ROOT / "tmp" / "pdfs"
 VERSION = "1.2"
+GUIDE_REVISION = "2026-12-10"
 ACADEMY_URL = "https://trytrovan.com/academy"
 GUIDE_SCREENSHOTS = ROOT / "frontend" / "public" / "training" / "guides"
 
@@ -104,7 +107,8 @@ class DocketDoc(BaseDocTemplate):
             canvas.drawString(self.leftMargin, letter[1] - 0.31 * inch, "TROVAN CUSTOMER LAUNCH DOCKET")
             canvas.setFont("Helvetica", 7.2)
             canvas.setFillColor(MUTED)
-            canvas.drawRightString(letter[0] - self.rightMargin, letter[1] - 0.31 * inch, f"Version {VERSION} | 2026-08-19")
+            revision = GUIDE_REVISION if self.cover_page else "2026-08-19"
+            canvas.drawRightString(letter[0] - self.rightMargin, letter[1] - 0.31 * inch, f"Version {VERSION} | {revision}")
             canvas.line(self.leftMargin, 0.4 * inch, letter[0] - self.rightMargin, 0.4 * inch)
             canvas.drawString(self.leftMargin, 0.24 * inch, "Canonical instructions: trytrovan.com/academy")
             canvas.drawRightString(letter[0] - self.rightMargin, 0.24 * inch, f"Page {doc.page}")
@@ -143,7 +147,7 @@ def cover():
         Spacer(1, 0.55 * inch),
         Table(
             [[P("VERSION", "table_head"), P("OWNER", "table_head"), P("STANDARD LIVE SUPPORT", "table_head")],
-             [P(f"{VERSION} | August 19, 2026", "table"), P("Customer Champion", "table"), P("One 30-minute readiness review", "table")]],
+             [P(f"{VERSION} | updated {GUIDE_REVISION}", "table"), P("Customer Champion", "table"), P("One 30-minute readiness review", "table")]],
             colWidths=[1.7 * inch, 2.0 * inch, 2.65 * inch],
             style=TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), COPPER),
@@ -234,17 +238,19 @@ def main_story():
         ["Viewer Basics", "Viewer", "5 min", "Optional"],
     ], [1.35 * inch, 1.75 * inch, 0.7 * inch, 2.5 * inch]), PageBreak()]
 
-    story += [P("4. Data preparation", "h1"), P("Use the included CSV template for one representative route day. Start with the minimum fields, then add routing-critical constraints only when they affect the actual operation.", "body"),
+    story += [P("4. Data preparation", "h1"), P("The Jobs import dialog and this docket include the same CSV: two synthetic Kansas City stops for practice. Replace both sample rows, coordinates, windows and loads before importing real work. Preview the rows in Jobs before you confirm the import.", "body"),
     table([
         ["Field", "Required", "Purpose / example"],
         ["customerName", "Yes", "Receiver or location display name"],
         ["deliveryAddress", "Yes", "Complete street, city, state, and postal code"],
-        ["timeWindowStart / timeWindowEnd", "Recommended", "ISO timestamp or agreed import format"],
+        ["deliveryLat / deliveryLng", "For planning", "Supply both verified coordinates; an address alone does not prove a routable location."],
+        ["timeWindowStart / timeWindowEnd", "Recommended", "Start and end timestamps with UTC offset, e.g. 2030-01-02T09:00:00-06:00."],
         ["serviceDuration", "Recommended", "Minutes expected at the stop"],
-        ["weight / volume / pallet dimensions", "When applicable", "Vehicle capacity and floor-position fit"],
-        ["requiredEquipment / certifications", "When applicable", "Liftgate, refrigeration, hazmat, credential rules"],
+        ["palletCount / palletLengthIn / palletWidthIn / palletHeightIn / palletWeightLb", "When applicable", "Number of pallets; dimensions in inches and weight per pallet in pounds. Do not substitute total shipment weight or volume."],
+        ["requiredEquipment / requiredCertifications", "When applicable", "Add columns only for actual vehicle equipment or driver credential requirements."],
         ["accessCode / gateInstructions", "Sensitive", "Enter only in approved Trovan fields; never email or paste into tickets"],
-        ["temperature / hazmat / handling", "When applicable", "Safety and compatibility constraints"],
+        ["hazmatClass", "When applicable", "For the non-hazardous sample loads, leave blank; do not enter the word false. Use the actual class when required."],
+        ["temperatureRequirement / handlingRequirement", "When applicable", "Enter actual temperature or special handling requirements."],
     ], [1.85 * inch, 1.05 * inch, 3.4 * inch]),
     P("Import acceptance checklist", "h2")] + bullets([
         "Every row has a recognizable customer name and complete delivery address.",
@@ -381,8 +387,8 @@ def written_guide_appendices():
         ], "The Champion can identify the tenant, explain the Jobs-to-Tracking flow, and find help."),
         ("Confirm users and roles", "Champion or Admin", "settings-team.png", [
             ("Review", "Settings > Team", "Every pilot participant appears once with the correct work email."),
-            ("Set roles", "Role selector beside each user", "Owner/Admin, Dispatcher, Driver, and Viewer boundaries match the person's work."),
-            ("Test", "Send or resend invitation", "Each person signs in and sees the correct role-based workspace."),
+            ("Request", "Invite teammate > Email > Role", "Choose the least-privileged role. Record invitation sends no email; WorkOS acknowledgement is not inbox delivery."),
+            ("Verify", "Invitation records / Team members", "If unconfirmed, ask support before resubmitting. Confirm approved membership and each person's own sign-in."),
         ], "The pilot team can sign in without shared accounts or unnecessary Admin access."),
         ("Set timezone and depot", "Champion or Admin", "settings-operations.png", [
             ("Open", "Settings > Operations", "The service timezone matches the local operating day."),
@@ -408,8 +414,8 @@ def written_guide_appendices():
             ("Import", "Jobs > Import CSV", "The preview has the intended row count and identifies invalid data."),
             ("Correct", "Job row > readiness details", "Every pilot location is routable and constraint blockers are explained."),
         ], "All intended jobs are saved and excluded rows have an explicit reason."),
-        ("Review imported jobs", "Dispatcher or Champion", "jobs-import.png", [
-            ("Reconcile", "Jobs > service-date filter", "Saved, rejected, duplicate, and excluded counts explain every source row."),
+        ("Review imported jobs", "Dispatcher or Champion", "jobs-review.png", [
+            ("Reconcile", "Jobs > List > Search jobs", "Keep All dates selected. Match each source row by customer, address, and appointment window; do not reimport uncertain rows."),
             ("Inspect", "Open a representative job", "Address, time, service, quantity, units, and constraints match the source."),
             ("Clear", "Job readiness details", "All included jobs are routable and exclusions have a reason and owner."),
         ], "The saved count is reconciled, a sample is field-checked, and included jobs are ready."),
@@ -504,7 +510,7 @@ def written_guide_appendices():
             story.append(PageBreak())
 
     troubleshooting = [
-        ("Invitation or sign-in fails", "Wrong email, expired invite, revoked membership, or stale session.", "Confirm the invited address; resend from Settings > Team; sign out of other organizations; retry in a current browser.", "Correct active membership still fails in a clean session."),
+        ("Invitation or sign-in fails", "Wrong email, local-only record, unconfirmed request, or missing approved membership.", "Check Settings > Team > Invitation records. A local record sends no email; reconcile unconfirmed requests with support before resubmitting.", "Approved membership still fails in a fresh sign-in."),
         ("Expected page or action is missing", "Wrong role or signed-in identity.", "Compare the guide audience with the membership; confirm the email; correct the role only when the responsibility truly requires it.", "Correct role and identity still do not expose the documented control."),
         ("CSV import is rejected", "Changed headers, encoding, invalid dates, quoted commas, or inconsistent rows.", "Restart from the template; keep headers; export UTF-8 CSV; test a two-row sample.", "A minimal sanitized template file still fails."),
         ("Job is blocked from routing", "Address or appointment, capacity, equipment, certification, territory, access, temperature, or hazmat constraint.", "Open job readiness; correct the named field; revalidate before optimizing.", "Readiness conflicts with the saved record after refresh."),
@@ -580,20 +586,28 @@ def write_csv(path: Path, rows):
         writer.writerows(rows)
 
 
-def main():
+def write_job_template():
+    write_csv(OUTPUT / "trovan-job-import-template.csv", [
+        ["customerName", "deliveryAddress", "deliveryLat", "deliveryLng", "timeWindowStart", "timeWindowEnd", "serviceDuration", "palletCount", "palletLengthIn", "palletWidthIn", "palletHeightIn", "palletWeightLb", "hazmatClass"],
+        ["Synthetic Stop One", "Fixture delivery one, Kansas City, MO", "39.1068", "-94.5704", "2030-01-02T09:00:00-06:00", "2030-01-02T15:00:00-06:00", "8", "1", "36", "32", "18", "70", ""],
+        ["Synthetic Stop Two", "Fixture delivery two, Kansas City, MO", "39.0839", "-94.5854", "2030-01-02T09:00:00-06:00", "2030-01-02T15:00:00-06:00", "8", "1", "36", "32", "18", "80", ""],
+    ])
+
+
+def main(guide_only=False, refresh_job_guide=False):
     OUTPUT.mkdir(parents=True, exist_ok=True)
     TMP.mkdir(parents=True, exist_ok=True)
     docket = OUTPUT / "trovan-customer-launch-docket-v1.pdf"
     DocketDoc(str(docket), title="Trovan Customer Launch Docket", author="Trovan").build(main_story())
 
+    if not guide_only:
+        write_job_template()
+    if guide_only or refresh_job_guide:
+        bundle_docket()
+        return
+
     driver_pdf = OUTPUT / "trovan-driver-quick-start-v1.pdf"
     build_driver_quick_start(driver_pdf)
-
-    job_csv = OUTPUT / "trovan-job-import-template.csv"
-    write_csv(job_csv, [
-        ["customerName", "deliveryAddress", "timeWindowStart", "timeWindowEnd", "serviceDuration", "weight", "volume", "palletLength", "palletWidth", "palletHeight", "requiredEquipment", "requiredCertifications", "accessCode", "gateInstructions", "temperature", "hazmat", "handling"],
-        ["Sample Receiver", "123 Example St, Kansas City, MO 64106", "2026-08-24T09:00:00-05:00", "2026-08-24T11:00:00-05:00", "20", "450", "2.4", "48", "40", "52", "liftgate", "", "", "Call receiving on arrival", "ambient", "false", "Keep upright"],
-    ])
 
     roster_csv = OUTPUT / "trovan-implementation-roster.csv"
     write_csv(roster_csv, [
@@ -629,17 +643,29 @@ def main():
         encoding="utf-8",
     )
 
-    archive = OUTPUT / "trovan-customer-launch-docket-v1.zip"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-        for file in [docket, driver_pdf, job_csv, roster_csv, kpi_csv, readme]:
-            bundle.write(file, arcname=file.name)
-        for screenshot in sorted(GUIDE_SCREENSHOTS.glob("*.png")):
-            bundle.write(screenshot, arcname=f"guide-screenshots/{screenshot.name}")
-
+    bundle_docket()
     print(f"Created {docket}")
     print(f"Created {driver_pdf}")
+
+
+def bundle_docket():
+    names = ["trovan-customer-launch-docket-v1.pdf", "trovan-driver-quick-start-v1.pdf",
+             "trovan-job-import-template.csv", "trovan-implementation-roster.csv",
+             "trovan-launch-kpi-template.csv", "README-TROVAN-LAUNCH-DOCKET.txt"]
+    archive = OUTPUT / "trovan-customer-launch-docket-v1.zip"
+    with tempfile.TemporaryDirectory(dir=OUTPUT) as temp:
+        candidate = Path(temp) / archive.name
+        with zipfile.ZipFile(candidate, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for name in names:
+                bundle.write(OUTPUT / name, arcname=name)
+            for screenshot in sorted(GUIDE_SCREENSHOTS.glob("*.png")):
+                bundle.write(screenshot, arcname=f"guide-screenshots/{screenshot.name}")
+        candidate.replace(archive)
+
     print(f"Created {archive}")
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] not in ([], ["--guide-only"], ["--refresh-job-guide"]):
+        raise SystemExit("Usage: build-launch-docket.py [--guide-only | --refresh-job-guide]")
+    main(guide_only=sys.argv[1:] == ["--guide-only"], refresh_job_guide=sys.argv[1:] == ["--refresh-job-guide"])

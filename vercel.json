@@ -1,4 +1,11 @@
 {
+  "git": {
+    "deploymentEnabled": {
+      "product/fleet-desk-refresh": false,
+      "review/fleet-desk-paid": false,
+      "release/first-fleet-polished-20261208": false
+    }
+  },
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
   "installCommand": "npm install --workspace=frontend --include-workspace-root=false --legacy-peer-deps",

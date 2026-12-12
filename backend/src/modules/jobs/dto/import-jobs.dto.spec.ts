@@ -1,6 +1,7 @@
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { ImportJobsDto } from './import-jobs.dto';
+import { MAX_JOBS_PER_IMPORT } from './import-jobs.dto';
 
 async function validateDto(input: unknown) {
   const instance = plainToInstance(ImportJobsDto, input);
@@ -47,6 +48,18 @@ describe('ImportJobsDto', () => {
         ],
       }),
     ).resolves.toHaveLength(0);
+  });
+
+  it('rejects an oversized batch but accepts the documented maximum', async () => {
+    const job = {
+      customerName: 'Acme Co',
+      deliveryAddress: '100 Main St, Austin, TX',
+    };
+    await expect(validateDto({ jobs: Array.from({ length: MAX_JOBS_PER_IMPORT }, () => job) }))
+      .resolves.toHaveLength(0);
+    const errors = await validateDto({ jobs: Array.from({ length: MAX_JOBS_PER_IMPORT + 1 }, () => job) });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.property).toBe('jobs');
   });
 });
 

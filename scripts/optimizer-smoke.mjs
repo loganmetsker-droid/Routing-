@@ -1,19 +1,28 @@
+import { makeReleaseFetch } from './protected-staging-fetch.mjs';
+import { optimizerOrganizationHeader } from './staging-smoke-contracts.mjs';
+
 const baseUrl = (process.env.ROUTING_SERVICE_URL || 'http://127.0.0.1:8000')
   .replace(/\/+$/, '');
+const releaseFetch = makeReleaseFetch([baseUrl]);
 const routingToken =
   process.env.STAGING_ROUTING_SERVICE_INTERNAL_TOKEN ||
   process.env.ROUTING_SERVICE_INTERNAL_TOKEN ||
   '';
+const organizationId = process.env.STAGING_OPTIMIZER_ORGANIZATION_ID;
+const organizationHeader = organizationId || process.env.TROVAN_RELEASE_TARGET === 'staging'
+  ? optimizerOrganizationHeader(organizationId)
+  : {};
 
 function routingHeaders(extra = {}) {
   return {
     ...extra,
     ...(routingToken ? { 'x-routing-service-token': routingToken } : {}),
+    ...organizationHeader,
   };
 }
 
 async function fetchJson(path, init) {
-  const response = await fetch(`${baseUrl}${path}`, init);
+  const response = await releaseFetch(`${baseUrl}${path}`, init);
   const body = await response.text();
   let payload;
   try {
@@ -68,7 +77,7 @@ if (health.status !== 'healthy') {
 }
 
 if (routingToken) {
-  const anonymous = await fetch(`${baseUrl}/optimize`, {
+  const anonymous = await releaseFetch(`${baseUrl}/optimize`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...request, stops: [] }),

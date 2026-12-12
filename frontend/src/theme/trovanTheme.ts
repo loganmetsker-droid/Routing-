@@ -204,8 +204,20 @@ export function createTrovanTheme(mode: TrovanThemeMode = 'light') {
               fontSize: '20px !important',
             },
           },
-          '.leaflet-control-attribution': {
-            display: 'none !important',
+          // More specific than Leaflet's tile-credit rule, even when its CSS chunk loads later.
+          '.leaflet-container .leaflet-control-container .leaflet-control-attribution': {
+            fontSize: '10px',
+            backgroundColor: trovanColors.light.surface,
+            color: '#334155',
+            '& a': {
+              color: trovanColors.brand.navy800,
+              textDecoration: 'underline',
+              textUnderlineOffset: '2px',
+              '&:focus-visible': {
+                outline: '2px solid currentColor',
+                outlineOffset: '-1px',
+              },
+            },
           },
           '.leaflet-popup-content-wrapper': {
             borderRadius: '12px',

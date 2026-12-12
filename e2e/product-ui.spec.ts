@@ -66,9 +66,8 @@ async function gotoRoutingWorkspace(
 }
 
 async function setMapMode(page: Page, label: 'Selected route' | 'All routes' | 'Route density' | 'Exceptions only') {
-  await page.getByRole('button', { name: label }).click();
-  await expect(page.getByRole('button', { name: label })).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByTestId('routing-map-mode-state')).toHaveText(`Map view: ${label}`);
+  await page.getByRole('combobox', { name: 'Map display mode' }).selectOption({ label });
+  await expect(page.getByTestId('routing-map-mode-state').locator('option:checked')).toHaveText(label);
 }
 
 async function expandRouteLanes(page: Page) {
@@ -244,8 +243,7 @@ test.describe('routing workspace product UI', () => {
 
     await gotoRoutingWorkspace(page, testInfo, 'clean-route-day');
     await page.getByRole('button', { name: /^Scenario Compare$/ }).click();
-    await expect(page.getByRole('button', { name: /^Route density$/ })).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByTestId('routing-map-mode-state')).toHaveText('Map view: Route density');
+    await expect(page.getByTestId('routing-map-mode-state')).toHaveValue('density');
   });
 
   test('migrated routing panels expose current filters, summaries, and scenario content', async ({ page }, testInfo) => {
@@ -275,24 +273,25 @@ test.describe('routing workspace product UI', () => {
     await drawArea.click();
     await expect(drawArea).toHaveAttribute('aria-pressed', 'true');
     await expect(drawArea).toContainText('Drag around jobs');
-    const mapSurface = page.getByTestId('routing-map-panel').locator('.leaflet-container');
-    await expect(mapSurface).toBeVisible();
-    const mapBounds = await mapSurface.boundingBox();
+    const mapCanvas = page.getByTestId('routing-map-panel').locator('.leaflet-container');
+    await mapCanvas.scrollIntoViewIfNeeded();
+    const mapBounds = await mapCanvas.boundingBox();
     expect(mapBounds).not.toBeNull();
     if (!mapBounds) return;
-    const left = mapBounds.x + 48;
-    const right = mapBounds.x + mapBounds.width - 48;
-    const top = mapBounds.y + 48;
-    const bottom = mapBounds.y + mapBounds.height - 48;
-    await page.mouse.move(left, top);
+    const left = mapBounds.x + 12;
+    const right = mapBounds.x + mapBounds.width - 12;
+    const top = mapBounds.y + 12;
+    const bottom = mapBounds.y + mapBounds.height - 28;
+    // Start on open map, not the top-left layer/drawing controls.
+    await page.mouse.move(right, top);
     await page.mouse.down();
-    await page.mouse.move(right, top, { steps: 8 });
     await page.mouse.move(right, bottom, { steps: 8 });
     await page.mouse.move(left, bottom, { steps: 8 });
     await page.mouse.move(left, top, { steps: 8 });
+    await page.mouse.move(right, top, { steps: 8 });
     await page.mouse.up();
 
-    await expect(drawArea).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+    await expect(drawArea).toHaveAttribute('aria-pressed', 'false');
     await expect(page.getByTestId('routing-map-area-review')).toContainText(/Map cluster: \d+ unassigned jobs?/);
     await expect(page.getByTestId('routing-map-area-insert')).toBeEnabled();
     await page.getByTestId('routing-map-clear-area').click();
@@ -359,7 +358,7 @@ test.describe('routing workspace product UI', () => {
     const savedViewRow = viewsDialog.getByTestId('routing-saved-view-row').filter({ hasText: 'Morning capacity' });
     await savedViewRow.getByRole('button', { name: 'Apply' }).click();
     await expect(attentionFilter).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByTestId('routing-map-mode-state')).toHaveText('Map view: All routes');
+    await expect(page.getByTestId('routing-map-mode-state')).toHaveValue('all');
     await expect(page.getByTestId(`${firstSummaryTestId}-column-weight`)).toBeVisible();
     await expect(page.getByTestId(`${firstSummaryTestId}-column-driver`)).toHaveCount(0);
 
@@ -434,7 +433,7 @@ test.describe('routing workspace product UI', () => {
       timeout: 30_000,
     });
 
-    await expect(page.getByText('Telemetry monitoring', { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Tracking', exact: true }).first()).toBeVisible();
     await expect(page.getByText('Vehicles reporting', { exact: true })).toBeVisible();
     await expect(page.getByTestId('tracking-history-controls')).toContainText(
       'Preview telemetry · synthetic demo only',
@@ -910,7 +909,7 @@ test.describe('routing workspace product UI', () => {
     });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.getByTestId('routing-workspace-page')).toBeVisible({ timeout: 20_000 });
-    await expect(page.getByRole('button', { name: /^Selected route$/ })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('routing-map-mode-state')).toHaveValue('selected');
 
     const selectedRouteAfterTenantChange = await page.getByTestId('routing-workspace-page').getAttribute('data-selected-route-id');
     expect(selectedRouteAfterTenantChange).toBeTruthy();

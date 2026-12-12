@@ -269,15 +269,10 @@ export const getVehicles = async (): Promise<VehicleRecord[]> => {
     return clonePreview(previewState.vehicles).map(sanitizeVehicle);
   }
 
-  try {
-    const response = await apiFetch('/api/vehicles');
-    const data = await response.json();
-    const rawVehicles = unwrapListItems<unknown>(data, ['vehicles', 'items']);
-    return rawVehicles.map(sanitizeVehicle);
-  } catch (error) {
-    console.error('Error fetching vehicles:', error);
-    return [];
-  }
+  const response = await apiFetch('/api/vehicles');
+  const data = await response.json();
+  const rawVehicles = unwrapListItems<unknown>(data, ['vehicles', 'items']);
+  return rawVehicles.map(sanitizeVehicle);
 };
 
 export const getDrivers = async (): Promise<DriverRecord[]> => {
@@ -285,15 +280,10 @@ export const getDrivers = async (): Promise<DriverRecord[]> => {
     return clonePreview(previewState.drivers).map(sanitizeDriver);
   }
 
-  try {
-    const response = await apiFetch('/api/drivers');
-    const data = await response.json();
-    const rawDrivers = unwrapListItems<unknown>(data, ['drivers', 'items']);
-    return rawDrivers.map(sanitizeDriver);
-  } catch (error) {
-    console.error('Error fetching drivers:', error);
-    return [];
-  }
+  const response = await apiFetch('/api/drivers');
+  const data = await response.json();
+  const rawDrivers = unwrapListItems<unknown>(data, ['drivers', 'items']);
+  return rawDrivers.map(sanitizeDriver);
 };
 
 export const useVehiclesQuery = () =>

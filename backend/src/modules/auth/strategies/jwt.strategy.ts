@@ -3,8 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
 import { Strategy } from 'passport-jwt';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
 import { AuthSession } from '../entities/auth-session.entity';
+import { readCurrentAuthority } from '../current-authority';
+import { assertWorkosSessionAllowed } from '../workos-revocation.util';
 
 export interface JwtPayload {
   sub: string; // User ID
@@ -16,6 +18,7 @@ export interface JwtPayload {
   organizationSlug?: string;
   membershipId?: string;
   authProvider?: string;
+  authAudience?: 'customer' | 'staff';
   iat?: number;
   exp?: number;
 }
@@ -79,42 +82,52 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     // This is called after the token is verified
     // You can add additional validation here (e.g., check if user exists in DB)
 
-    if (!payload.sub || !payload.email) {
+    if (!payload.sub || !payload.email || !payload.organizationId) {
       throw new UnauthorizedException('Invalid token payload');
     }
 
-    const enforceSessions =
-      this.configService.get<string>('AUTH_SESSION_ENFORCEMENT', 'true') !==
-      'false';
-    if (enforceSessions) {
+    let currentSession: AuthSession;
+    {
       if (!payload.sid) {
         throw new UnauthorizedException('Session is required');
       }
       const session = await this.authSessions.findOne({
         where: { id: payload.sid, userId: payload.sub },
       });
-      if (!session || session.revokedAt) {
+      if (!session || session.revokedAt ||
+          session.organizationId !== payload.organizationId) {
         throw new UnauthorizedException('Session has expired');
       }
-      session.lastSeenAt = new Date();
-      await this.authSessions.save(session);
+      if (payload.authProvider && payload.authProvider !== session.authProvider) {
+        throw new UnauthorizedException('Session provider mismatch');
+      }
+      if (payload.authAudience === 'staff' && session.authProvider !== 'workos') {
+        throw new UnauthorizedException('Staff session requires WorkOS');
+      }
+      currentSession = session;
+      const touched = await this.authSessions.update(
+        { id: session.id, userId: payload.sub, revokedAt: IsNull() },
+        { lastSeenAt: new Date() },
+      );
+      if (touched.affected !== 1) {
+        throw new UnauthorizedException('Session has expired');
+      }
     }
 
-    // Return user object that will be attached to request.user
+    const authority = await readCurrentAuthority(this.authSessions.manager, payload.sub, payload.organizationId);
+    await assertWorkosSessionAllowed(this.authSessions.manager, currentSession, authority.user);
+    // Return current local authority, never role claims from an older token.
     return {
       userId: payload.sub,
       sessionId: payload.sid,
-      email: payload.email,
-      role: payload.role,
-      roles: Array.isArray(payload.roles)
-        ? payload.roles.map((role) => String(role).trim().toUpperCase())
-        : payload.role
-          ? [String(payload.role).trim().toUpperCase()]
-          : [],
+      email: authority.user.email,
+      role: authority.roles[0],
+      roles: authority.roles,
       organizationId: payload.organizationId,
       organizationSlug: payload.organizationSlug,
-      membershipId: payload.membershipId,
-      authProvider: payload.authProvider,
+      membershipId: authority.membership.id,
+      authProvider: currentSession.authProvider,
+      authAudience: payload.authAudience,
     };
   }
 }

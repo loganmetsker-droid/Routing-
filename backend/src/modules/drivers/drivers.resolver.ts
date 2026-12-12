@@ -1,3 +1,4 @@
+import { Roles } from '../../common/decorators/roles.decorator';
 import { Args, Context, Mutation, Query, Resolver } from '@nestjs/graphql';
 import { DriversService } from './drivers.service';
 import { Driver } from './entities/driver.entity';
@@ -13,6 +14,7 @@ type GraphqlContext = {
 };
 
 @Resolver(() => Driver)
+@Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
 export class DriversResolver {
   constructor(private driversService: DriversService) {}
 
@@ -30,6 +32,7 @@ export class DriversResolver {
   }
 
   @Mutation(() => Driver)
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async createDriver(
     @Context() context: GraphqlContext,
     @Args('data') data: CreateDriverDto,
@@ -38,6 +41,7 @@ export class DriversResolver {
   }
 
   @Mutation(() => Driver)
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async updateDriver(
     @Context() context: GraphqlContext,
     @Args('id') id: string,
@@ -47,6 +51,7 @@ export class DriversResolver {
   }
 
   @Mutation(() => Boolean)
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async deleteDriver(
     @Context() context: GraphqlContext,
     @Args('id') id: string,

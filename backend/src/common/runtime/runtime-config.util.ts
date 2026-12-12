@@ -1,5 +1,6 @@
 import { getMissingGeocodingConfig } from '../routing/geocoding-config.util';
 import { parseAccessCodeKey } from '../security/access-code-crypto.service';
+import { getMissingProofStorageConfig, getProofStorageMode } from './proof-storage-config.util';
 
 export function isStrictRuntime(
   env: Partial<Pick<NodeJS.ProcessEnv, 'STRICT_ENV_VALIDATION' | 'NODE_ENV'>> = process.env,
@@ -25,16 +26,25 @@ export function hasQueueConfig(env: NodeJS.ProcessEnv = process.env) {
   return Boolean(env.REDIS_URL || env.REDIS_HOST);
 }
 
-export function getMissingCoreRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
+export function getMissingRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
   const missing: string[] = [];
-  if (!env.JWT_SECRET) {
+  const jwtSecret = String(env.JWT_SECRET || '').trim();
+  if (!jwtSecret) {
     missing.push('JWT_SECRET');
+  } else if (jwtSecret === 'your-super-secret-jwt-key-change-in-production') {
+    missing.push('JWT_SECRET (replace the shipped placeholder)');
   }
   if (
     ['production', 'staging'].includes(env.NODE_ENV || '') &&
     !(env.CORS_ORIGINS || env.CORS_ORIGIN || env.FRONTEND_URL)
   ) {
     missing.push('CORS_ORIGINS or CORS_ORIGIN or FRONTEND_URL');
+  }
+  if (
+    ['production', 'staging'].includes(env.NODE_ENV || '') &&
+    ['1', 'true', 'yes', 'on'].includes(String(env.ALLOW_LOCAL_AUTH || '').toLowerCase())
+  ) {
+    missing.push('ALLOW_LOCAL_AUTH=false for hosted environments');
   }
   if (!hasDatabaseConfig(env)) {
     missing.push(
@@ -56,14 +66,6 @@ export function getMissingCoreRuntimeConfig(env: NodeJS.ProcessEnv = process.env
   ) {
     missing.push('ROUTING_SERVICE_INTERNAL_TOKEN');
   }
-
-  return missing;
-}
-
-export function getMissingPilotIntegrationConfig(
-  env: NodeJS.ProcessEnv = process.env,
-) {
-  const missing: string[] = [];
   if (
     ['production', 'staging'].includes(env.NODE_ENV || '') &&
     !String(env.ERROR_MONITORING_WEBHOOK_URL || '').trim()
@@ -71,6 +73,12 @@ export function getMissingPilotIntegrationConfig(
     missing.push('ERROR_MONITORING_WEBHOOK_URL');
   }
   if (['production', 'staging'].includes(env.NODE_ENV || '')) {
+    if (!String(env.TROVAN_OPERATOR_ORGANIZATION_ID || '').trim()) {
+      missing.push('TROVAN_OPERATOR_ORGANIZATION_ID');
+    }
+    if (!String(env.TROVAN_OPERATOR_WORKOS_USER_IDS || '').split(',').some((id) => id.trim())) {
+      missing.push('TROVAN_OPERATOR_WORKOS_USER_IDS');
+    }
     const postmarkRequirements = [
       'POSTMARK_SERVER_TOKEN',
       'POSTMARK_FROM_EMAIL',
@@ -96,20 +104,10 @@ export function getMissingPilotIntegrationConfig(
     }
   }
   missing.push(...getMissingGeocodingConfig(env));
+  missing.push(...getMissingProofStorageConfig(env));
+  if (['production', 'staging'].includes(env.NODE_ENV || '') && getProofStorageMode(env) === 'local') {
+    missing.push('STORAGE_MODE=r2 for hosted environments');
+  }
 
   return missing;
-}
-
-export function getMissingRuntimeConfig(env: NodeJS.ProcessEnv = process.env) {
-  return [
-    ...getMissingCoreRuntimeConfig(env),
-    ...getMissingPilotIntegrationConfig(env),
-  ];
-}
-
-export function requiresCompletePilotConfig(
-  env: Partial<Pick<NodeJS.ProcessEnv, 'REQUIRE_COMPLETE_PILOT_CONFIG'>> =
-    process.env,
-) {
-  return String(env.REQUIRE_COMPLETE_PILOT_CONFIG || 'false') === 'true';
 }

@@ -83,7 +83,7 @@ export const publicMarketingRoutes: PublicRoute[] = [
   { path: '/platform/proof', label: 'Proof & analytics' },
   { path: '/demo', label: 'Demo' },
   { path: '/pricing', label: 'Pricing' },
-  { path: '/testimonials', label: 'Testimonials' },
+  { path: '/testimonials', label: 'Operator scenarios' },
   { path: '/security', label: 'Security' },
   { path: '/accessibility', label: 'Accessibility' },
   { path: '/resources', label: 'Resources' },
@@ -273,8 +273,8 @@ export const securityControlCopy = [
   'Role-based access separates owner, admin, dispatcher, driver, and viewer workflows.',
   'Audit logs, route events, and request IDs help operators review changes and support incidents.',
   'Sensitive-field redaction is used for passwords, tokens, emails, phones, payment identifiers, and operational request logs.',
-  'Rate limiting, explicit CORS origins, signed webhook verification, environment-secret handling, and backup/restore posture are part of the verified baseline.',
-  'Data ownership, retention, DPA requests, and subprocessors should be reviewed during vendor diligence before production launch.',
+  'The application includes rate limits, allowed web origins, and signature checks for supported webhooks.',
+  'Request current recovery evidence, retention details, a data processing agreement, or the subprocessor list before sharing production data.',
   'SSO/SAML, formal audit claims, uptime SLAs, data residency, and encryption details are not claimed here unless confirmed in the customer agreement or security review.',
 ];
 
@@ -282,7 +282,7 @@ export const securityControls = [
   { icon: VerifiedUserRounded, title: 'Role-based access control', body: 'Owner, admin, dispatcher, driver, and viewer workflows stay separated so users see the right route-day surface.' },
   { icon: FactCheckRounded, title: 'Audit logs and request IDs', body: 'Route events, audit trails, and request IDs give support and operations a review path when something changes.' },
   { icon: ShieldRounded, title: 'Data handling and redaction', body: 'Sensitive fields are redacted in logs, and production secrets are expected from environment configuration.' },
-  { icon: LockRounded, title: 'Operational guardrails', body: 'Rate limiting, CORS origin control, signed webhook verification, and backup/restore posture are represented in the baseline.' },
+  { icon: LockRounded, title: 'Request safeguards', body: 'The application limits requests, checks allowed web origins, and verifies signatures on supported webhooks.' },
 ];
 
 export const testimonialProofItems = [
@@ -305,13 +305,13 @@ export const testimonialProofItems = [
 
 export const resourceCards = [
   { icon: ArrowForwardRounded, title: 'Product walkthrough', body: 'See how one route day moves from imported stops to dispatch, driver execution, customer tracking, and proof.', href: '/demo' },
-  { icon: RouteRounded, title: 'Route audit checklist', body: 'Prepare one real route day so Trovan can review wasted miles, late-risk stops, and dispatch bottlenecks.', href: '/resources/downloads' },
+  { icon: RouteRounded, title: 'Route audit checklist', body: 'Outline a typical route day, the constraints you work with and where delays usually start. Use examples without customer details.', href: '/resources/downloads' },
   { icon: TimelineRounded, title: 'Dispatch readiness checklist', body: 'Review the route handoff, driver status flow, exception handling, and support path before rollout.', href: '/resources/downloads' },
   { icon: Inventory2Rounded, title: 'Buyer guide', body: 'How to evaluate route planning software around planning, live dispatch, driver proof, and customer visibility.', href: '/resources/downloads' },
   { icon: CloudDoneRounded, title: 'Implementation checklist', body: 'Map first-route rollout steps: imports, depots, drivers, permissions, pilot day, training, and KPIs.', href: '/support' },
   { icon: FactCheckRounded, title: 'ROI calculator', body: 'Estimate route-day savings from minutes saved, miles reduced, and failed deliveries avoided.', href: '/pricing' },
   { icon: SecurityRounded, title: 'Security overview', body: 'Review RBAC, audit logs, request IDs, redaction, guardrails, DPA questions, and security review paths.', href: '/security' },
-  { icon: ContactSupportRounded, title: 'Support hub', body: 'Login help, implementation questions, security review, and account-access paths without a fake ticket system.', href: '/support' },
+  { icon: ContactSupportRounded, title: 'Support hub', body: 'Login help, implementation questions, security review, and account-access paths.', href: '/support' },
 ];
 
 export const supportTopics = [
@@ -332,7 +332,7 @@ export const supportFaqs = [
   { category: 'Exceptions', question: 'Who owns same-day route exceptions?', answer: 'The Driver records the on-road condition and messages Dispatch. The Dispatcher owns route changes and customer-impact coordination. An Owner or Admin handles policy, access, or escalation issues.' },
   { category: 'Driver', question: 'What must a driver do at every stop?', answer: 'Review instructions, record arrival at the physical stop, capture required proof, record an exception when service fails, message Dispatch when timing changes, and record departure before moving on.' },
   { category: 'Proof', question: 'What counts as complete proof of delivery?', answer: 'The exact requirement is configured per stop and may include a photo, signature, recipient name, note, and timestamps. Trovan readiness requires at least one persisted proof artifact from the practice route.' },
-  { category: 'Tracking', question: 'Can a public tracking link expose another customer’s route?', answer: 'Public links are scoped to one tracking token and delivery context. Report any unexpected data immediately and include the link and request ID without forwarding private access codes.' },
+  { category: 'Tracking', question: 'What if a tracking page shows an unexpected delivery?', answer: 'Contact Support and describe what you saw. Include the request ID if one is visible. Do not share the tracking link, access codes, addresses, or other delivery details.' },
   { category: 'Training', question: 'Who should be the Trovan Champion?', answer: 'Choose an Owner or Admin who can coordinate data, users, dispatch, the pilot driver, internal follow-through, and the launch-readiness signoff.' },
   { category: 'Training', question: 'Is live team training included?', answer: 'The standard assisted pilot includes the Academy, Customer Launch Docket, best-effort support, and one 30-minute readiness review. Live team training, data cleanup, onsite work, and custom process design are separately scoped.' },
   { category: 'Billing', question: 'Can customers start a subscription through public checkout?', answer: 'No. Launch and Scale remain manually approved assisted pilots. Billing, entitlements, and cancellation are operator-managed according to the signed order form.' },
@@ -346,15 +346,15 @@ export const legalPages = {
     sections: [
       ['Our approach', 'We include keyboard access, visible focus, semantic structure, readable contrast, responsive layouts, and automated accessibility checks in the release process.'],
       ['Known limitations', 'Some complex maps, route-planning controls, and third-party services may still need additional accessibility work. We review these areas as the product and hosted integrations mature.'],
-      ['Request help or report a barrier', 'Use the Support page and choose Support / login help. Include the page, task, assistive technology or browser when relevant, and the barrier you encountered. Do not include passwords, tokens, access codes, or customer secrets.'],
+      ['Request help or report a barrier', 'Choose Support in the request form. Tell us which page and task were affected and, if relevant, which browser or assistive technology you used. Do not include passwords, tracking links, or customer records.'],
       ['Response target', 'Accessibility reports follow the pilot support process: best effort with a one-business-day initial-response target, without a contractual service-level agreement.'],
     ],
   },
   privacy: {
     heading: 'Privacy Policy',
-    body: 'Trovan handles route, driver, customer, and operational data for last-mile planning, dispatch, tracking, and proof workflows. Counsel review is recommended before launch; this page is written for product-specific buyer diligence.',
+    body: 'Learn what information Trovan handles for route planning, dispatch, delivery tracking, and proof of service, and how to ask about your data.',
     sections: [
-      ['Company and contact', 'TryTrovan public requests can be routed through the support, sales, security review, or privacy-rights request paths until a dedicated legal contact is finalized.'],
+      ['Company and contact', 'Use Privacy Rights Request for questions about your personal information, or Security review for a company’s vendor questionnaire.'],
       ['Data we expect to process', 'Account information, company users, route records, stop details, driver and vehicle records, customer delivery information, location/ETA context, proof-of-delivery photos, signatures, notes, support requests, and operational logs needed to provide the service.'],
       ['Customer data and end-customer data', 'Trovan customers control the route, delivery, driver, proof, and end-customer records they submit to the service. Trovan uses that data to provide routing, dispatch, tracking, proof, support, implementation, security review, and account administration.'],
       ['Cookies and analytics', 'Essential preferences are supported. Analytics and marketing categories are off by default until configured and should not load before consent preferences are honored.'],
@@ -376,11 +376,11 @@ export const legalPages = {
   },
   cookies: {
     heading: 'Cookie Policy',
-    body: 'Trovan prepares preference controls for essential, analytics, and marketing categories. Analytics and marketing remain off by default until those tools are configured.',
+    body: 'Essential storage supports core site functions. Analytics and marketing preferences are optional and off by default.',
     sections: [
       ['Essential storage', 'Essential browser storage supports auth/session behavior, preview state, and saved preferences.'],
-      ['Analytics', 'Analytics storage is optional and off by default in this pass.'],
-      ['Marketing', 'Marketing storage is optional and off by default in this pass.'],
+      ['Analytics', 'Analytics storage is optional and off by default.'],
+      ['Marketing', 'Marketing storage is optional and off by default.'],
       ['Changing preferences', 'Use Cookie preferences in the footer to update stored preferences. Essential storage remains on because it is required for core site behavior.'],
     ],
   },
@@ -388,9 +388,9 @@ export const legalPages = {
     heading: 'Privacy Rights Request',
     body: 'Use this page to request access, correction, deletion, export, or review of personal or operational information associated with Trovan.',
     sections: [
-      ['Submit a request', 'Use the support or privacy request path with your work email, company, request type, and the details needed to identify the account or record.'],
+      ['Submit a request', 'Tell us what you want to access, correct, export, or delete. Do not send route data, tracking links, identification documents, or passwords in your initial message.'],
       ['Verification', 'Trovan may need to verify account association before acting on data requests.'],
-      ['Response path', 'Requests are routed through support or implementation review until a dedicated privacy operations workflow is configured.'],
+      ['Response path', 'Trovan will use your reply address if it needs more information to identify the record.'],
     ],
   },
 };
@@ -429,7 +429,7 @@ export const footerGroups = [
       { label: 'About', href: '/company' },
       { label: 'Mission', href: '/mission' },
       { label: 'Careers', href: '/careers' },
-      { label: 'Testimonials', href: '/testimonials' },
+      { label: 'Operator scenarios', href: '/testimonials' },
     ],
   },
   {

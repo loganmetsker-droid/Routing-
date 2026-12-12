@@ -11,6 +11,7 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+dist-staff/
 # Ignore Python packaging output at the repository root. Customer-facing
 # versioned files under frontend/public/downloads are release assets.
 /downloads/
@@ -118,7 +119,6 @@ venv.bak/
 .tmp/
 .artifacts/
 .codex/
-.wrangler/
 playwright-report*/
 frontend/artifacts/
 

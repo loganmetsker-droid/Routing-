@@ -14,14 +14,16 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Server, Socket } from 'socket.io';
 import { Interval } from '@nestjs/schedule';
 import { Repository } from 'typeorm';
+import { SocketAuthority } from '../../common/websocket/socket-authority';
+import { canReadFleet, FLEET_READ_ROLES } from '../../common/guards/fleet-read.roles';
 import { AuthSession } from '../auth/entities/auth-session.entity';
 import { TrackingService, VehicleLocation } from './tracking.service';
 import { createCorsOriginValidator } from '../../common/http/cors-origin.util';
 import {
   authenticateSocket,
-  getSocketAuth,
   socketOrganizationRoom,
 } from '../../common/websocket/socket-auth.util';
+import { TelemetryAdmissionUnavailableError, TelemetryRateLimitError } from './telemetry-admission.service';
 
 /**
  * WebSocket Gateway for real-time vehicle tracking
@@ -41,13 +43,29 @@ export class TrackingGateway
 
   private readonly logger = new Logger(TrackingGateway.name);
   private connectedClients = new Map<string, string>();
+  private readonly locationBursts = new Map<string, { start: number; count: number }>();
+  private readonly authority: SocketAuthority;
 
   constructor(
     private readonly trackingService: TrackingService,
     private readonly jwtService: JwtService,
     @InjectRepository(AuthSession)
     private readonly authSessions: Repository<AuthSession>,
-  ) {}
+  ) { this.authority = new SocketAuthority(authSessions); }
+
+  onModuleDestroy() { this.authority.close(); this.locationBursts.clear(); }
+
+  private admitLocationMessage(clientId: string) {
+    const now = Date.now();
+    const current = this.locationBursts.get(clientId);
+    if (!current || now - current.start >= 1000) {
+      this.locationBursts.set(clientId, { start: now, count: 1 });
+      return true;
+    }
+    if (current.count >= 4) return false;
+    current.count += 1;
+    return true;
+  }
 
   private emitToOrganization(
     organizationId: string,
@@ -56,7 +74,7 @@ export class TrackingGateway
     channel?: string,
   ) {
     const room = socketOrganizationRoom('tracking', organizationId, channel);
-    this.server.to(room).emit(event, { ...payload, organizationId });
+    void this.authority.emit(room, event, { ...payload, organizationId }, FLEET_READ_ROLES);
   }
 
   private organizationIdsWithClients() {
@@ -76,19 +94,20 @@ export class TrackingGateway
   async handleConnection(client: Socket) {
     let organizationId: string;
     try {
-      const auth = await authenticateSocket(
+      if (!await this.authority.authenticateAndAttach(client, () => authenticateSocket(
         this.jwtService,
         client,
         this.authSessions,
-      );
-      client.data.auth = auth;
-      organizationId = auth.organizationId;
+      ))) return;
+      const currentAuth = await this.authority.authorize(client);
+      if (!currentAuth) return;
+      organizationId = currentAuth.organizationId;
+      if (!canReadFleet(currentAuth.roles)) return;
       client.join(socketOrganizationRoom('tracking', organizationId));
       this.connectedClients.set(client.id, organizationId);
       this.logger.log(`Client connected: ${client.id} org=${organizationId}`);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.logger.warn(`Rejected tracking socket ${client.id}: ${message}`);
+      this.logger.warn(`Rejected tracking socket ${client.id}`);
       client.emit('error', { message: 'Unauthorized socket connection' });
       client.disconnect(true);
       return;
@@ -100,6 +119,8 @@ export class TrackingGateway
         organizationId,
       });
 
+      const currentAuth = await this.authority.authorize(client);
+      if (!currentAuth || !canReadFleet(currentAuth.roles)) return;
       client.emit('vehicle:locations', {
         vehicles: locations,
         timestamp: new Date().toISOString(),
@@ -111,9 +132,7 @@ export class TrackingGateway
         `Sent ${locations.length} vehicle locations to client ${client.id}`,
       );
     } catch (error) {
-      this.logger.error(
-        `Error sending initial locations to client ${client.id}: ${error.message}`,
-      );
+      this.logger.error(`Failed to send initial tracking locations to client ${client.id}`);
     }
   }
 
@@ -121,6 +140,8 @@ export class TrackingGateway
    * Handle client disconnection
    */
   handleDisconnect(client: Socket) {
+    this.authority.remove(client);
+    this.locationBursts.delete(client.id);
     this.logger.log(`Client disconnected: ${client.id}`);
     this.connectedClients.delete(client.id);
   }
@@ -129,10 +150,13 @@ export class TrackingGateway
    * Subscribe to vehicle location updates
    */
   @SubscribeMessage('subscribe:locations')
-  handleSubscribeLocations(@ConnectedSocket() client: Socket) {
-    const auth = getSocketAuth(client);
+  async handleSubscribeLocations(@ConnectedSocket() client: Socket) {
+    const auth = await this.authority.authorize(client);
     if (!auth) {
       return { event: 'error', data: { message: 'Unauthorized' } };
+    }
+    if (!canReadFleet(auth.roles)) {
+      return { event: 'error', data: { message: 'Fleet tracking access required' } };
     }
     this.logger.log(
       `Client ${client.id} subscribed to location updates org=${auth.organizationId}`,
@@ -157,9 +181,12 @@ export class TrackingGateway
     @ConnectedSocket() client: Socket,
     @MessageBody() data: { vehicleId: string; hours?: number },
   ) {
-    const auth = getSocketAuth(client);
+    const auth = await this.authority.authorize(client);
     if (!auth) {
       return { event: 'error', data: { message: 'Unauthorized' } };
+    }
+    if (!canReadFleet(auth.roles)) {
+      return { event: 'error', data: { message: 'Fleet tracking access required' } };
     }
     this.logger.log(
       `Client ${client.id} requested history for vehicle ${data.vehicleId} org=${auth.organizationId}`,
@@ -172,6 +199,8 @@ export class TrackingGateway
         auth.organizationId,
       );
 
+      const currentAuth = await this.authority.authorize(client);
+      if (!currentAuth || !canReadFleet(currentAuth.roles)) return;
       return {
         event: 'vehicle:history',
         data: {
@@ -181,15 +210,11 @@ export class TrackingGateway
         },
       };
     } catch (error) {
-      this.logger.error(
-        `Error fetching vehicle history: ${error.message}`,
-        error.stack,
-      );
+      this.logger.error('Failed to fetch tracking vehicle history');
       return {
         event: 'error',
         data: {
           message: 'Failed to fetch vehicle history',
-          error: error.message,
         },
       };
     }
@@ -232,10 +257,7 @@ export class TrackingGateway
         `Broadcast vehicle locations for ${this.organizationIdsWithClients().length} organizations`,
       );
     } catch (error) {
-      this.logger.error(
-        `Error broadcasting vehicle locations: ${error.message}`,
-        error.stack,
-      );
+      this.logger.error('Failed to broadcast tracking vehicle locations');
     }
   }
 
@@ -273,18 +295,23 @@ export class TrackingGateway
    */
   @SubscribeMessage('get:statistics')
   async handleGetStatistics(@ConnectedSocket() client: Socket) {
-    const auth = getSocketAuth(client);
+    const auth = await this.authority.authorize(client);
     if (!auth) {
       return { event: 'error', data: { message: 'Unauthorized' } };
     }
+    if (!canReadFleet(auth.roles)) {
+      return { event: 'error', data: { message: 'Fleet tracking access required' } };
+    }
     try {
       const stats = await this.trackingService.getStatistics(auth.organizationId);
+      const currentAuth = await this.authority.authorize(client);
+      if (!currentAuth || !canReadFleet(currentAuth.roles)) return;
       return {
         event: 'tracking:statistics',
         data: { ...stats, organizationId: auth.organizationId },
       };
     } catch (error) {
-      this.logger.error(`Error fetching statistics: ${error.message}`);
+      this.logger.error('Failed to fetch tracking statistics');
       return {
         event: 'error',
         data: { message: 'Failed to fetch statistics' },
@@ -328,12 +355,21 @@ export class TrackingGateway
       timestamp: string;
     },
   ) {
-    const auth = getSocketAuth(client);
+    // This cheap per-socket guard runs before the database-backed authority
+    // check. The shared per-driver gate in TrackingService covers reconnects
+    // and requests spread across backend replicas.
+    if (!this.admitLocationMessage(client.id)) {
+      return {
+        event: 'error',
+        data: { code: 'RATE_LIMITED', message: 'Location update rate limit exceeded' },
+      };
+    }
+    const auth = await this.authority.authorize(client);
     if (!auth) {
       return { event: 'error', data: { message: 'Unauthorized' } };
     }
     try {
-      this.logger.log(
+      this.logger.debug(
         `Received location update for vehicle ${data.vehicleId} from client ${client.id} org=${auth.organizationId}`,
       );
 
@@ -361,31 +397,35 @@ export class TrackingGateway
         organizationId: auth.organizationId,
       }, auth);
 
-      this.emitToOrganization(auth.organizationId, 'vehicle:location-update', {
-        vehicleId: persisted.vehicleId,
-        lat: data.lat,
-        lng: data.lng,
-        speed: data.speed,
-        heading: data.heading,
-        timestamp: persisted.timestamp,
-      });
+      if (persisted.persisted !== false && persisted.currentPositionUpdated !== false) {
+        this.emitToOrganization(auth.organizationId, 'vehicle:location-update', {
+          vehicleId: persisted.vehicleId,
+          lat: data.lat,
+          lng: data.lng,
+          speed: data.speed,
+          heading: data.heading,
+          timestamp: persisted.timestamp,
+        });
+      }
 
-      this.logger.log(
-        `✅ Location updated for vehicle ${persisted.vehicleId} and broadcast to clients`,
-      );
+      this.logger.debug(persisted.currentPositionUpdated === false
+        ? `Stored late location history for vehicle ${persisted.vehicleId}; current position left unchanged`
+        : `Location updated for vehicle ${persisted.vehicleId} and broadcast to clients`);
 
       return {
         event: 'location:acknowledged',
         data: {
           vehicleId: persisted.vehicleId,
           timestamp: persisted.timestamp,
+          currentPositionUpdated: persisted.currentPositionUpdated !== false,
+          ...(persisted.persisted === false ? { duplicate: true } : {}),
         },
       };
     } catch (error) {
-      this.logger.error(
-        `Error handling driver location: ${error.message}`,
-        error.stack,
-      );
+      if (error instanceof TelemetryRateLimitError || error instanceof TelemetryAdmissionUnavailableError) {
+        return { event: 'error', data: error.getResponse() };
+      }
+      this.logger.error('Failed to handle driver location');
       return {
         event: 'error',
         data: { message: 'Failed to update location' },

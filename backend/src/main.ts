@@ -16,15 +16,14 @@ import { createCorsOriginValidator } from './common/http/cors-origin.util';
 import { configureTrustProxy } from './common/http/trust-proxy.util';
 import { isSwaggerEnabled } from './common/http/swagger-enabled.util';
 import {
-  getMissingCoreRuntimeConfig,
-  getMissingPilotIntegrationConfig,
   getMissingRuntimeConfig,
   hasDatabaseConfig,
   hasQueueConfig,
   isStrictRuntime,
-  requiresCompletePilotConfig,
 } from './common/runtime/runtime-config.util';
 import { isGraphqlEnabled } from './config/graphql.config';
+import { assertProofStorageConfig } from './common/runtime/proof-storage-config.util';
+import { RootNamespaceRejectingIoAdapter } from './common/websocket/root-namespace-rejecting.adapter';
 
 function preloadEnvFiles() {
   const candidates = [
@@ -92,32 +91,19 @@ function getConfigSummary() {
 }
 
 function validateRuntimeConfig(logger: Logger) {
+  // Proof uploads must never fall back to ephemeral local disk when R2 was intended.
+  assertProofStorageConfig();
   const strict = isStrictRuntime();
-  const missingCore = getMissingCoreRuntimeConfig();
-  const missingIntegrations = getMissingPilotIntegrationConfig();
   const missing = getMissingRuntimeConfig();
 
-  if (missingCore.length > 0) {
-    const message = `Missing required core runtime config: ${missingCore.join(', ')}`;
-    if (strict || requiresCompletePilotConfig()) {
+  if (missing.length > 0) {
+    const message = `Missing required runtime config: ${missing.join(', ')}`;
+    if (strict) {
       throw new Error(message);
     }
     logger.warn(message);
   }
 
-  if (missingIntegrations.length > 0) {
-    const message = `Missing pilot integration config: ${missingIntegrations.join(', ')}`;
-    if (requiresCompletePilotConfig()) {
-      throw new Error(message);
-    }
-    logger.warn(
-      `${message}. The API will start so authentication and diagnostics remain available; /health/readiness will remain unavailable until launch-critical integrations are configured.`,
-    );
-  }
-
-  if (missing.length === 0) {
-    logger.log('Runtime configuration is complete.');
-  }
 }
 
 async function bootstrap() {
@@ -140,6 +126,7 @@ async function bootstrap() {
     abortOnError: false,
     rawBody: true,
   });
+  app.useWebSocketAdapter(new RootNamespaceRejectingIoAdapter(app));
 
   app.getHttpAdapter().getInstance().disable('x-powered-by');
   configureTrustProxy(app);
@@ -158,7 +145,7 @@ async function bootstrap() {
 
   // Global prefix for all routes
   app.setGlobalPrefix('api', {
-    exclude: ['health', 'graphql', 'stream-route'],
+    exclude: ['health', 'graphql'],
   });
 
   // Global validation pipe with detailed error messages
@@ -184,8 +171,9 @@ async function bootstrap() {
       'Accept',
       'x-api-key',
       'x-request-id',
+      'x-trovan-support-capability',
     ],
-    exposedHeaders: ['x-request-id'],
+    exposedHeaders: ['x-request-id', 'Content-Disposition'],
   });
 
   const swaggerEnabled = isSwaggerEnabled();

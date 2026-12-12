@@ -99,10 +99,13 @@ async function expectOk(response, action) {
   }
 }
 
-export async function runR2RecoveryExercise(config, options = {}) {
+export async function runR2RoundtripExercise(config, options = {}) {
   const key =
     options.key ||
     `trovan-launch-smoke/recovery-${Date.now()}-${randomBytes(4).toString('hex')}.txt`;
+  if (!/^trovan-launch-smoke\/recovery-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(key)) {
+    throw new Error('R2 round trip requires a key under the synthetic smoke prefix');
+  }
   const payload = Buffer.from(
     options.payload || `trovan-r2-recovery-${Date.now()}-${randomBytes(8).toString('hex')}`,
   );
@@ -121,26 +124,27 @@ export async function runR2RecoveryExercise(config, options = {}) {
       throw new Error('initial R2 read did not match the uploaded bytes');
     }
 
-    const simulatedLoss = await signedFetch(config, 'DELETE', key);
-    await expectOk(simulatedLoss, 'simulated R2 object loss');
+    const syntheticDelete = await signedFetch(config, 'DELETE', key);
+    await expectOk(syntheticDelete, 'synthetic R2 object delete');
     cleanupRequired = false;
 
-    const restorePut = await signedFetch(config, 'PUT', key, initialBytes);
-    await expectOk(restorePut, 'R2 recovery write');
+    const reuploadPut = await signedFetch(config, 'PUT', key, initialBytes);
+    await expectOk(reuploadPut, 'R2 captured-byte reupload');
     cleanupRequired = true;
 
-    const restoredGet = await signedFetch(config, 'GET', key);
-    await expectOk(restoredGet, 'restored R2 read');
-    const restoredBytes = Buffer.from(await restoredGet.arrayBuffer());
-    if (sha256(restoredBytes) !== expectedHash) {
-      throw new Error('restored R2 object did not match the recovery source bytes');
+    const reuploadedGet = await signedFetch(config, 'GET', key);
+    await expectOk(reuploadedGet, 'reuploaded R2 read');
+    const reuploadedBytes = Buffer.from(await reuploadedGet.arrayBuffer());
+    if (sha256(reuploadedBytes) !== expectedHash) {
+      throw new Error('reuploaded R2 object did not match the captured source bytes');
     }
 
     return {
       key,
       bytes: payload.length,
       sha256: expectedHash,
-      restored: true,
+      roundtripVerified: true,
+      providerVersionRecovered: false,
     };
   } finally {
     if (cleanupRequired) {

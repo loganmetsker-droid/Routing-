@@ -31,7 +31,7 @@ export function StatusPill({
       background: alpha(baseText, isDark ? 0.045 : 0.055),
     },
     success: {
-      color: isDark ? '#7DE2AD' : '#137C4B',
+      color: isDark ? '#7DE2AD' : '#10663D',
       border: alpha(trovanColors.semantic.success, isDark ? 0.18 : 0.26),
       background: alpha(trovanColors.semantic.success, isDark ? 0.065 : 0.095),
     },
@@ -66,7 +66,7 @@ export function StatusPill({
           gap: 0.5,
           minHeight: 20,
           px: 0.75,
-          borderRadius: '5px',
+          borderRadius: '999px',
           border: '1px solid',
           borderColor: style.border,
           bgcolor: style.background,
@@ -79,14 +79,14 @@ export function StatusPill({
         variant="caption"
         sx={{
           color: style.color,
-          fontWeight: 750,
-          lineHeight: 1,
-          letterSpacing: '0.04em',
-          textTransform: 'uppercase',
+          fontWeight: 650,
+          lineHeight: 1.2,
+          letterSpacing: 0,
+          textTransform: 'none',
           whiteSpace: 'nowrap',
           overflow: 'hidden',
           textOverflow: 'ellipsis',
-          fontSize: '0.64rem',
+          fontSize: '0.7rem',
           fontFamily: 'inherit',
         }}
       >

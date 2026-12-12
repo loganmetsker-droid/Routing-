@@ -40,6 +40,12 @@ import {
 } from '@mui/icons-material';
 import { alpha, useTheme } from '@mui/material/styles';
 import MultiRouteMap, { type MapDisplayMode } from '../components/maps/MultiRouteMap';
+import FleetMapLink from './fleet-map/FleetMapLink';
+import {
+  isConfirmedPublishedPlan,
+  resolveRoutingWorkspaceMode,
+  type RoutingWorkspaceRuntimeMode,
+} from './routing-workspace/routingWorkspaceMode';
 import { OpsCommandBar } from '../components/ops';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
@@ -54,6 +60,7 @@ import { useJobsQuery } from '../services/jobsApi';
 import {
   acceptRoutePlanPublishRisk,
   batchMoveRoutePlanStops,
+  freshlyCheckedPublishReadiness,
   generateDraftRoutePlan,
   insertJobIntoRoutePlan,
   publishRoutePlan,
@@ -184,7 +191,6 @@ type RouteFitRecommendation = {
   fits: boolean;
   blocker?: string | null;
 };
-type RoutingWorkspaceRuntimeMode = 'dev-test' | 'production';
 type RoutingWorkspaceCapabilities = {
   exceptionDecisionApi: boolean;
   publishReadinessApi: boolean;
@@ -243,13 +249,6 @@ const enabledRoutingWorkspaceCapabilities: RoutingWorkspaceCapabilities = {
   structuredPlannerErrors: true,
   rolePermissions: true,
 };
-
-function getRoutingWorkspaceRuntimeMode(searchParams: URLSearchParams): RoutingWorkspaceRuntimeMode {
-  const requestedMode = searchParams.get('workspaceMode');
-  if (requestedMode === 'production') return 'production';
-  if (requestedMode === 'dev' || requestedMode === 'test') return 'dev-test';
-  return import.meta.env.PROD ? 'production' : 'dev-test';
-}
 
 function getRoutingWorkspaceCapabilities(
   searchParams: URLSearchParams,
@@ -779,14 +778,17 @@ function buildMarketingPlannerSeed(serviceDate: string) {
 
 export default function RoutingWorkspacePage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const routingWorkspaceRuntimeMode = getRoutingWorkspaceRuntimeMode(searchParams);
+  const routingWorkspaceRuntimeMode = resolveRoutingWorkspaceMode(
+    window.location,
+    import.meta.env.DEV || import.meta.env.MODE === 'test',
+  );
   const routingWorkspaceCapabilities = getRoutingWorkspaceCapabilities(
     searchParams,
     routingWorkspaceRuntimeMode,
   );
   const areRoutingWorkspaceQueryStatesAllowed = routingWorkspaceRuntimeMode !== 'production';
   const scenarioParam = areRoutingWorkspaceQueryStatesAllowed ? searchParams.get('scenario') : null;
-  const captureParam = searchParams.get('capture');
+  const captureParam = areRoutingWorkspaceQueryStatesAllowed ? searchParams.get('capture') : null;
   const frameParam = searchParams.get('frame');
   const forcedFailure = areRoutingWorkspaceQueryStatesAllowed ? searchParams.get('failure') : null;
   const theme = useTheme();
@@ -1561,9 +1563,9 @@ export default function RoutingWorkspacePage() {
   const routeBalanceScore = groups.length
     ? Math.max(0, Math.round(100 - (averageDistanceKm ? (maxDistanceSpreadKm / averageDistanceKm) * 100 : 0)))
     : 0;
-  const slaCompliance = totalJobCount
-    ? Math.max(0, Math.round(100 - ((unassignedJobCount + openPlanExceptionCount) / totalJobCount) * 100))
-    : 100;
+  const plannedCoverage = totalJobCount
+    ? Math.min(100, Math.round((routedStopCount / totalJobCount) * 100))
+    : 0;
   const estimatedFuelCost = totalDistanceMiles * 0.68;
   const estimatedLaborCost = (totalDurationMinutes / 60) * 32;
   const isPlanPublished = plan?.status === 'published';
@@ -1874,6 +1876,7 @@ export default function RoutingWorkspacePage() {
           hasException,
           polyline: {
             coordinates: roadGeometry.coordinates,
+            kind: 'road',
           },
         };
       }),
@@ -1952,11 +1955,8 @@ export default function RoutingWorkspacePage() {
       setSaving(true);
       setError(null);
       try {
-        const latestReadiness = await publishReadinessQuery.refetch();
-        if (!latestReadiness.data) {
-          throw new Error('Publish readiness could not be verified.');
-        }
-        if (!latestReadiness.data.ready) {
+        const latestReadiness = freshlyCheckedPublishReadiness(plan.id, await publishReadinessQuery.refetch());
+        if (!latestReadiness.ready) {
           setWarningsExpanded(true);
           return;
         }
@@ -1985,20 +1985,30 @@ export default function RoutingWorkspacePage() {
       let publishResult: PublishRoutePlanResult | null = null;
       if (!isLocalPlannerScenario) {
         if (routingWorkspaceCapabilities.publishReadinessApi) {
-          const latestReadiness = await publishReadinessQuery.refetch();
-          if (latestReadiness.data && !latestReadiness.data.ready) {
+          const latestReadiness = freshlyCheckedPublishReadiness(plan.id, await publishReadinessQuery.refetch());
+          if (!latestReadiness.ready) {
             throw new Error('Route plan is not ready to publish.');
           }
         }
         publishResult = await publishRoutePlan(plan.id);
+        if (publishResult?.ok !== true || !isConfirmedPublishedPlan(publishResult.routePlan, plan.id)) {
+          throw new Error('The server did not confirm publication. Refresh the route day before dispatching.');
+        }
+        const refreshedPlan = (await plannerQuery.refetch()).data?.plan;
+        if (!isConfirmedPublishedPlan(refreshedPlan, plan.id)) {
+          throw new Error('Publication could not be verified from the route day. Refresh before dispatching.');
+        }
+        setPlan(refreshedPlan || null);
       } else if (routingWorkspaceRuntimeMode !== 'production') {
         publishResult = {
           ok: true,
           routePlan: plan,
           routeRuns: groups,
         };
+        setPlan((current) => (current ? { ...current, status: 'published' } : current));
+      } else {
+        throw new Error('Local route scenarios cannot be published from a hosted workspace.');
       }
-      setPlan((current) => (current ? { ...current, status: 'published' } : current));
       setRouteVersion(nextVersion);
       setPublishedRouteRunCount(Array.isArray(publishResult?.routeRuns) ? publishResult.routeRuns.length : 0);
       setIsRevisionMode(false);
@@ -3265,48 +3275,34 @@ export default function RoutingWorkspacePage() {
           xs: 'repeat(2, minmax(0, 1fr))',
           md: 'repeat(5, minmax(0, 1fr))',
         },
-        gap: 0,
-        border: '1px solid',
-        borderColor: 'divider',
-        borderRadius: 1.4,
-        overflow: 'hidden',
-        bgcolor: 'background.paper',
+        gap: { xs: 2, md: 0 },
+        py: 1.5,
+        bgcolor: 'transparent',
       }}
     >
       {[
-        ['Total Miles', formatRouteDistance(totalDistanceKm), '+ live plan'],
-        ['Est. Fuel Cost', formatMoney(estimatedFuelCost), '+ derived from miles'],
-        ['Labor Hours', formatPlanningDuration(totalDurationMinutes || totalServiceMinutes), '+ route duration'],
-        ['Route Balance Score', `${routeBalanceScore} / 100`, '+ workload spread'],
-        ['SLA Compliance', `${slaCompliance}%`, '+ routable work'],
-      ].map(([label, value, delta], index) => (
+        ['Total miles', formatRouteDistance(totalDistanceKm), 'Planned distance'],
+        ['Est. fuel cost', formatMoney(estimatedFuelCost), 'Based on mileage'],
+        ['Labor hours', formatPlanningDuration(totalDurationMinutes || totalServiceMinutes), 'Route duration'],
+        ['Route balance', `${routeBalanceScore} / 100`, 'Workload spread'],
+        ['Planned coverage', `${plannedCoverage}%`, `${routedStopCount} of ${totalJobCount} jobs routed`],
+      ].map(([label, value, delta]) => (
         <Box
           key={label}
           sx={{
-            p: 1.15,
-            minHeight: 70,
-            gridColumn: {
-              xs: index === 4 ? '1 / -1' : 'auto',
-              md: 'auto',
-            },
-            borderRight: {
-              xs: index < 4 && index % 2 === 0 ? '1px solid' : 'none',
-              md: index === 4 ? 'none' : '1px solid',
-            },
-            borderBottom: {
-              xs: index < 4 ? '1px solid' : 'none',
-              md: 'none',
-            },
-            borderColor: 'divider',
+            px: { xs: 1.5, md: 2 },
+            minHeight: 66,
+            borderLeft: '2px solid',
+            borderColor: isDark ? '#344357' : '#D8DDE3',
           }}
         >
-          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 800 }}>
+          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 400, fontSize: 13 }}>
             {label}
           </Typography>
-          <Typography sx={{ mt: 0.35, fontSize: { xs: 22, md: 19, xl: 22 }, fontWeight: 900, lineHeight: 1 }}>
+          <Typography sx={{ mt: 0.6, fontSize: { xs: 24, md: 23, xl: 26 }, fontWeight: 600, lineHeight: 1.2, fontVariantNumeric: 'tabular-nums' }}>
             {value}
           </Typography>
-          <Typography variant="caption" sx={{ mt: 0.7, display: 'block', color: 'success.main', fontWeight: 750 }}>
+          <Typography variant="caption" sx={{ mt: 0.5, display: 'block', color: 'text.secondary', fontWeight: 400 }}>
             {delta}
           </Typography>
         </Box>
@@ -4234,48 +4230,27 @@ export default function RoutingWorkspacePage() {
         justifyContent="space-between"
         alignItems="center"
         gap={1}
-        sx={{ px: 1.35, py: 0.95, borderBottom: '1px solid', borderColor: 'divider' }}
+        sx={{ px: 1.35, py: 0.95, borderBottom: '1px solid', borderColor: 'divider', flexWrap: 'wrap' }}
       >
         <Box sx={{ minWidth: 0 }}>
-          <Typography variant="h6" noWrap sx={{ display: { xs: 'none', xl: 'block' }, fontSize: 15 }}>
-            Route map
+          <Typography variant="h6" noWrap sx={{ fontSize: 15 }}>
+            {selectedGroup ? selectedGroup.label : 'Route map'}
           </Typography>
         </Box>
-        <Stack direction="row" spacing={0.8} alignItems="center" sx={{ flex: '0 0 auto' }}>
-          <Typography
-            data-testid="routing-map-mode-state"
-            variant="caption"
-            color="text.secondary"
-            sx={{ fontWeight: 850, whiteSpace: 'nowrap' }}
-          >
-            {`Map view: ${mapDisplayModeLabel[mapDisplayMode]}`}
-          </Typography>
-          <ToggleButtonGroup
-            size="small"
-            exclusive
-            value={mapDisplayMode}
-            onChange={(_, value) => value && setMapDisplayMode(value)}
+        <FleetMapLink />
+        <Box component="label" sx={{ display: 'flex', gap: 1, alignItems: 'center', fontSize: 12, color: 'text.secondary' }}>
+          View
+          <Box
+            component="select"
             aria-label="Map display mode"
-            data-testid="routing-map-mode-toggle"
-            sx={{
-              '& .MuiToggleButton-root': {
-                textTransform: 'none',
-                fontWeight: 800,
-                px: 0.8,
-                py: 0.45,
-              },
-            }}
+            data-testid="routing-map-mode-state"
+            value={mapDisplayMode}
+            onChange={(event) => setMapDisplayMode(event.target.value as MapDisplayMode)}
+            sx={{ bgcolor: 'background.paper', color: 'text.primary', border: '1px solid', borderColor: 'divider', borderRadius: '6px', px: 1, py: 0.9, minHeight: 36, fontSize: 13, fontFamily: 'inherit', maxWidth: 175 }}
           >
-            <ToggleButton value="selected">Selected route</ToggleButton>
-            <ToggleButton value="all">All routes</ToggleButton>
-            <ToggleButton value="density">Route density</ToggleButton>
-            <ToggleButton value="exceptions">Exceptions only</ToggleButton>
-          </ToggleButtonGroup>
-          <StatusPill
-            label={selectedGroup ? selectedGroup.label : 'No lane selected'}
-            tone={selectedGroup ? 'accent' : 'default'}
-          />
-        </Stack>
+            {Object.entries(mapDisplayModeLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </Box>
+        </Box>
       </Stack>
       {selectedAreaJobs.length ? (
         <Paper
@@ -4318,6 +4293,7 @@ export default function RoutingWorkspacePage() {
       <Box sx={{ flex: 1, minHeight: 0 }}>
         {displayedMapRoutes.length ? (
           <MultiRouteMap
+            defaultMapStyle="clean"
             routes={displayedMapRoutes}
             height="100%"
             showLegend={false}
@@ -4343,6 +4319,11 @@ export default function RoutingWorkspacePage() {
           </Box>
         )}
       </Box>
+      {displayedMapRoutes.some((route) => route.polyline?.kind === 'sequence' && (route.polyline.coordinates?.length || 0) >= 2) ? (
+        <Typography data-testid="routing-map-geometry-note" variant="caption" color="text.secondary" sx={{ px: 1.5, py: 0.75 }}>
+          Dashed lines connect stops in sequence. Road-following geometry is unavailable for these routes.
+        </Typography>
+      ) : null}
     </SurfacePanel>
   );
 
@@ -4469,6 +4450,14 @@ export default function RoutingWorkspacePage() {
       sx={{
         display: 'grid',
         gap: 1.5,
+        fontFamily: theme.typography.fontFamily,
+        '& .MuiTypography-root, & .MuiButtonBase-root, & .MuiInputBase-root, & .MuiInputLabel-root, & .MuiChip-root': { fontFamily: 'inherit' },
+        '& .MuiTypography-subtitle2': { textTransform: 'none', letterSpacing: 0, fontSize: 14, fontWeight: 600 },
+        '& .MuiTypography-caption': { textTransform: 'none', letterSpacing: 0 },
+        '& .MuiChip-root': { textTransform: 'none', letterSpacing: 0, fontWeight: 500 },
+        '& .MuiPaper-root': { boxShadow: 'none', borderRadius: '6px' },
+        '& .MuiButton-root': { fontWeight: 600, borderRadius: '6px' },
+        '& .MuiButton-containedPrimary': { boxShadow: 'none' },
         ...(isMarketingCapture
           ? {
               '& *': {
@@ -4503,7 +4492,9 @@ export default function RoutingWorkspacePage() {
           padding={1.15}
           data-testid="optimizer-provenance"
           sx={{
-            borderColor: optimizerProvenance.fallbackUsed ? 'warning.main' : 'divider',
+            borderColor: 'divider',
+            borderLeft: '3px solid',
+            borderLeftColor: optimizerProvenance.fallbackUsed ? '#C58A44' : 'divider',
             bgcolor: optimizerProvenance.fallbackUsed
               ? alpha(isDark ? '#352512' : '#FFF4E1', isDark ? 0.26 : 0.7)
               : undefined,
@@ -4645,21 +4636,26 @@ export default function RoutingWorkspacePage() {
                       xl: 'minmax(218px, 248px) minmax(0, 1fr) minmax(270px, 310px)',
                     }
                   : {
-                      md: '190px minmax(360px, 1fr) 280px',
-                      xl: 'minmax(228px, 286px) minmax(0, 1fr) minmax(300px, 360px)',
+                      md: 'minmax(280px, .85fr) minmax(0, 1.65fr)',
+                      xl: 'minmax(320px, .8fr) minmax(0, 1.7fr)',
                     },
               alignItems: 'stretch',
               minHeight: 0,
               overflow: 'visible',
             }}
           >
-            {isHeroMarketingCapture ? null : planningUnassignedPanel}
+            {isMarketingCapture ? (isHeroMarketingCapture ? null : planningUnassignedPanel) : (
+              <Stack component="section" aria-label="Planning board" spacing={1.2} sx={{ minWidth: 0 }}>
+                {routeSummariesPanel}
+                {planningUnassignedPanel}
+              </Stack>
+            )}
 
             <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
               <Box
                 sx={{
                   minHeight: 238,
-                  height: isMarketingCapture ? '41vh' : 'clamp(250px, 31vh, 380px)',
+                  height: isMarketingCapture ? '41vh' : 'clamp(360px, 44vh, 560px)',
                   minWidth: 0,
                 }}
               >
@@ -4694,12 +4690,16 @@ export default function RoutingWorkspacePage() {
               )}
             </Stack>
 
-            <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
+            {isMarketingCapture && <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
               {routeSummariesPanel}
               {planningAlertsPanel}
               {inspectorPanel}
-            </Stack>
+            </Stack>}
           </Box>
+          {!isMarketingCapture && <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: 1.2, alignItems: 'start' }}>
+            {planningAlertsPanel}
+            {inspectorPanel}
+          </Box>}
           <Box sx={{ display: { xs: 'none', xl: 'block' } }}>
             {scenarioCardsPanel}
           </Box>

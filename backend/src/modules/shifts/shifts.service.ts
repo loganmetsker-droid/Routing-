@@ -4,13 +4,18 @@ import {
   ConflictException,
   Logger,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, LessThan, MoreThan } from 'typeorm';
+import { EntityManager, Repository, LessThan, IsNull, FindOptionsWhere } from 'typeorm';
 import { Shift } from '../drivers/entities/shift.entity';
 import { Driver } from '../drivers/entities/driver.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { CreateShiftDto } from '../drivers/dto/create-shift.dto';
+import { Organization } from '../organizations/entities/organization.entity';
+import { activeRouteReservations } from '../planning/route-reservation';
+
+export type ShiftActor = { organizationId?: string };
 
 @Injectable()
 export class ShiftsService {
@@ -19,96 +24,100 @@ export class ShiftsService {
   constructor(
     @InjectRepository(Shift)
     private readonly shiftRepository: Repository<Shift>,
-    @InjectRepository(Driver)
-    private readonly driverRepository: Repository<Driver>,
-    @InjectRepository(Vehicle)
-    private readonly vehicleRepository: Repository<Vehicle>,
   ) {}
 
-  /**
-   * Create a new shift with automatic status = "scheduled"
-   */
-  async create(createShiftDto: CreateShiftDto): Promise<Shift> {
-    this.logger.log(`Creating new shift for driver: ${createShiftDto.driverId}`);
+  private organizationId(actor?: ShiftActor): string {
+    if (!actor?.organizationId) throw new ForbiddenException('Organization scope required');
+    return actor.organizationId;
+  }
 
-    // Validate driver exists
-    const driver = await this.driverRepository.findOne({
-      where: { id: createShiftDto.driverId },
-    });
+  private scopedWhere(actor?: ShiftActor, extra: FindOptionsWhere<Shift> = {}): FindOptionsWhere<Shift>[] {
+    const organizationId = this.organizationId(actor);
+    return [
+      { ...extra, driver: { organizationId }, vehicleId: IsNull() },
+      { ...extra, driver: { organizationId }, vehicle: { organizationId } },
+    ];
+  }
 
-    if (!driver) {
-      throw new NotFoundException(
-        `Driver with ID ${createShiftDto.driverId} not found`,
-      );
-    }
-
-    // Validate vehicle exists if provided
-    if (createShiftDto.vehicleId) {
-      const vehicle = await this.vehicleRepository.findOne({
-        where: { id: createShiftDto.vehicleId },
+  /** Serialize with route publication before reading any reservation. READ COMMITTED
+   * gives a waiter a fresh view in the statement following the organization lock. */
+  private write<T>(actor: ShiftActor | undefined, run: (manager: EntityManager) => Promise<T>): Promise<T> {
+    const organizationId = this.organizationId(actor);
+    return this.shiftRepository.manager.transaction('READ COMMITTED', async manager => {
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId }, lock: { mode: 'pessimistic_write' },
       });
+      if (!organization) throw new NotFoundException('Organization not found');
+      return run(manager);
+    });
+  }
 
-      if (!vehicle) {
+  private async assertAvailable(manager: EntityManager, organizationId: string,
+    driverId: string, vehicleId: string | undefined, start: Date, end: Date, startingId?: string) {
+    const collisions = manager.getRepository(Shift).createQueryBuilder('s')
+      .innerJoin('s.driver', 'driver')
+      .leftJoin('s.vehicle', 'vehicle')
+      .where('driver.organization_id = :organizationId AND (s.vehicle_id IS NULL OR vehicle.organization_id = :organizationId)', { organizationId })
+      .andWhere('(s.driver_id = :driverId OR s.vehicle_id = :vehicleId)', { driverId, vehicleId: vehicleId ?? null })
+      .andWhere('s.status IN (:...active)', { active: ['scheduled', 'in_progress'] })
+      .andWhere(startingId
+        ? "(s.status = 'in_progress' OR (s.scheduled_start < :end AND s.scheduled_end > :start))"
+        : '(s.scheduled_start < :end AND s.scheduled_end > :start)', { start, end });
+    if (startingId) collisions.andWhere('s.id <> :startingId', { startingId });
+    if (await collisions.getExists()) throw new ConflictException('Driver or vehicle already has a conflicting shift');
+
+    const routes = await activeRouteReservations(manager, organizationId, [driverId], vehicleId ? [vehicleId] : []);
+    for (const route of routes) {
+      // A planned return frees a scheduling slot, not a driver or truck still on the road.
+      // A live start may share that route only with its own fully covering shift below.
+      const liveHandoff = startingId !== undefined && route.inProgress;
+      if (!liveHandoff && (route.start >= end.getTime() || route.end <= start.getTime())) continue;
+      // A shift may cover already-published work for the same crew. A driver-only
+      // shift can cover that driver's existing truck; it does not reserve any truck itself.
+      if (route.driverId === driverId && (!vehicleId || route.vehicleId === vehicleId)
+        && route.start >= start.getTime() && route.end <= end.getTime()) continue;
+      throw new ConflictException('Driver or vehicle has a conflicting published route');
+    }
+  }
+
+  async create(createShiftDto: CreateShiftDto, actor?: ShiftActor): Promise<Shift> {
+    return this.write(actor, async manager => {
+      const organizationId = this.organizationId(actor);
+      const { driverId, vehicleId } = createShiftDto;
+      if (!await manager.getRepository(Driver).findOne({ where: { id: driverId, organizationId } })) {
+        throw new NotFoundException(`Driver with ID ${driverId} not found`);
+      }
+      if (vehicleId && !await manager.getRepository(Vehicle).findOne({ where: { id: vehicleId, organizationId } })) {
         throw new NotFoundException(
-          `Vehicle with ID ${createShiftDto.vehicleId} not found`,
+          `Vehicle with ID ${vehicleId} not found`,
         );
       }
-    }
-
-    // Validate scheduled times
-    const scheduledStart = new Date(createShiftDto.scheduledStart);
-    const scheduledEnd = new Date(createShiftDto.scheduledEnd);
-
-    if (scheduledEnd <= scheduledStart) {
-      throw new BadRequestException(
-        'Scheduled end time must be after scheduled start time',
-      );
-    }
-
-    // Check for overlapping shifts for the same driver
-    const overlappingShift = await this.shiftRepository
-      .createQueryBuilder('shift')
-      .where('shift.driver_id = :driverId', {
-        driverId: createShiftDto.driverId,
-      })
-      .andWhere('shift.status NOT IN (:...statuses)', {
-        statuses: ['completed', 'cancelled'],
-      })
-      .andWhere(
-        '(shift.scheduled_start < :end AND shift.scheduled_end > :start)',
-        {
-          start: scheduledStart,
-          end: scheduledEnd,
-        },
-      )
-      .getOne();
-
-    if (overlappingShift) {
-      throw new ConflictException(
-        `Driver already has a shift scheduled during this time period`,
-      );
-    }
-
-    // Create shift with automatic "scheduled" status
-    const shift = this.shiftRepository.create({
-      ...createShiftDto,
-      status: 'scheduled', // Automatically set to "scheduled"
-      shiftType: createShiftDto.shiftType || 'regular',
-      totalBreakMinutes: 0,
-      deliveriesCompleted: 0,
+      // A repeated civil time occurs twice at fall-back. Do not let the API
+      // host timezone choose which instant a driver or vehicle is reserving.
+      if (![createShiftDto.scheduledStart, createShiftDto.scheduledEnd].every(v => /(?:Z|[+-]\d{2}:?\d{2})$/i.test(v))) {
+        throw new BadRequestException('Shift start and end must include a UTC offset or Z');
+      }
+      const start = new Date(createShiftDto.scheduledStart), end = new Date(createShiftDto.scheduledEnd);
+      if (!(end.getTime() > start.getTime())) {
+        throw new BadRequestException('Scheduled end time must be after scheduled start time');
+      }
+      await this.assertAvailable(manager, organizationId, driverId, vehicleId, start, end);
+      const repository = manager.getRepository(Shift);
+      return repository.save(repository.create({
+        ...createShiftDto, scheduledStart: start, scheduledEnd: end,
+        status: 'scheduled', shiftType: createShiftDto.shiftType || 'regular',
+        totalBreakMinutes: 0, deliveriesCompleted: 0,
+      }));
     });
-
-    const saved = await this.shiftRepository.save(shift);
-    this.logger.log(`Shift created successfully with ID: ${saved.id}`);
-    return saved;
   }
 
   /**
    * Find all shifts
    */
-  async findAll(): Promise<Shift[]> {
+  async findAll(actor?: ShiftActor): Promise<Shift[]> {
     this.logger.log('Fetching all shifts');
     return this.shiftRepository.find({
+      where: this.scopedWhere(actor),
       relations: ['driver', 'vehicle'],
       order: { shiftDate: 'DESC', scheduledStart: 'DESC' },
     });
@@ -117,11 +126,15 @@ export class ShiftsService {
   /**
    * Find one shift by ID
    */
-  async findOne(id: string): Promise<Shift> {
+  async findOne(id: string, actor?: ShiftActor): Promise<Shift> {
     this.logger.log(`Fetching shift with ID: ${id}`);
 
-    const shift = await this.shiftRepository.findOne({
-      where: { id },
+    return this.findScoped(this.shiftRepository, id, actor);
+  }
+
+  private async findScoped(repository: Repository<Shift>, id: string, actor?: ShiftActor): Promise<Shift> {
+    const shift = await repository.findOne({
+      where: this.scopedWhere(actor, { id }),
       relations: ['driver', 'vehicle'],
     });
 
@@ -135,10 +148,10 @@ export class ShiftsService {
   /**
    * Find shifts by status
    */
-  async findByStatus(status: string): Promise<Shift[]> {
+  async findByStatus(status: string, actor?: ShiftActor): Promise<Shift[]> {
     this.logger.log(`Fetching shifts with status: ${status}`);
     return this.shiftRepository.find({
-      where: { status },
+      where: this.scopedWhere(actor, { status }),
       relations: ['driver', 'vehicle'],
       order: { shiftDate: 'DESC', scheduledStart: 'DESC' },
     });
@@ -147,10 +160,10 @@ export class ShiftsService {
   /**
    * Find shifts for a specific date
    */
-  async findByDate(date: string): Promise<Shift[]> {
+  async findByDate(date: string, actor?: ShiftActor): Promise<Shift[]> {
     this.logger.log(`Fetching shifts for date: ${date}`);
     return this.shiftRepository.find({
-      where: { shiftDate: new Date(date) },
+      where: this.scopedWhere(actor, { shiftDate: new Date(date) }),
       relations: ['driver', 'vehicle'],
       order: { scheduledStart: 'ASC' },
     });
@@ -159,49 +172,40 @@ export class ShiftsService {
   /**
    * Start a shift (set actual_start and change status to in_progress)
    */
-  async startShift(id: string): Promise<Shift> {
+  async startShift(id: string, actor?: ShiftActor): Promise<Shift> {
     this.logger.log(`Starting shift: ${id}`);
 
-    const shift = await this.findOne(id);
-
-    if (shift.status !== 'scheduled') {
-      throw new BadRequestException(
-        `Shift cannot be started. Current status: ${shift.status}`,
-      );
-    }
-
-    shift.actualStart = new Date();
-    shift.status = 'in_progress';
-
-    const updated = await this.shiftRepository.save(shift);
-    this.logger.log(`Shift started: ${id}`);
-    return updated;
+    return this.write(actor, async manager => {
+      const repository = manager.getRepository(Shift);
+      const shift = await this.findScoped(repository, id, actor);
+      if (shift.status !== 'scheduled') {
+        throw new BadRequestException(`Shift cannot be started. Current status: ${shift.status}`);
+      }
+      await this.assertAvailable(manager, this.organizationId(actor), shift.driverId, shift.vehicleId,
+        shift.scheduledStart, shift.scheduledEnd, shift.id);
+      shift.actualStart = new Date();
+      shift.status = 'in_progress';
+      return repository.save(shift);
+    });
   }
 
   /**
    * End a shift (set actual_end and change status to completed)
    */
-  async endShift(id: string): Promise<Shift> {
+  async endShift(id: string, actor?: ShiftActor): Promise<Shift> {
     this.logger.log(`Ending shift: ${id}`);
 
-    const shift = await this.findOne(id);
-
-    if (shift.status !== 'in_progress') {
-      throw new BadRequestException(
-        `Shift cannot be ended. Current status: ${shift.status}`,
-      );
-    }
-
-    if (!shift.actualStart) {
-      throw new BadRequestException('Shift has not been started yet');
-    }
-
-    shift.actualEnd = new Date();
-    shift.status = 'completed';
-
-    const updated = await this.shiftRepository.save(shift);
-    this.logger.log(`Shift ended: ${id}`);
-    return updated;
+    return this.write(actor, async manager => {
+      const repository = manager.getRepository(Shift);
+      const shift = await this.findScoped(repository, id, actor);
+      if (shift.status !== 'in_progress') {
+        throw new BadRequestException(`Shift cannot be ended. Current status: ${shift.status}`);
+      }
+      if (!shift.actualStart) throw new BadRequestException('Shift has not been started yet');
+      shift.actualEnd = new Date();
+      shift.status = 'completed';
+      return repository.save(shift);
+    });
   }
 
   /**
@@ -228,23 +232,23 @@ export class ShiftsService {
 
     this.logger.log(`Found ${expiredShifts.length} expired shifts to complete`);
 
-    // Update all expired shifts
+    // Release only the in-progress row we observed; a concurrent cancellation
+    // or manual completion is not a pending write to be resurrected/overwritten.
+    let completed = 0;
     for (const shift of expiredShifts) {
-      shift.status = 'completed';
-      if (!shift.actualEnd) {
-        shift.actualEnd = shift.scheduledEnd; // Use scheduled end if actual end not set
-      }
-      await this.shiftRepository.save(shift);
+      const result = await this.shiftRepository.update({id: shift.id, status: 'in_progress', scheduledEnd: LessThan(now)},
+        {status: 'completed', actualEnd: shift.actualEnd ?? shift.scheduledEnd});
+      completed += result.affected || 0;
     }
 
-    this.logger.log(`Auto-completed ${expiredShifts.length} shifts`);
-    return expiredShifts.length;
+    this.logger.log(`Auto-completed ${completed} shifts`);
+    return completed;
   }
 
   /**
    * Get shift statistics
    */
-  async getStatistics(): Promise<{
+  async getStatistics(actor?: ShiftActor): Promise<{
     total: number;
     scheduled: number;
     inProgress: number;
@@ -254,12 +258,12 @@ export class ShiftsService {
   }> {
     const [total, scheduled, inProgress, completed, cancelled, noShow] =
       await Promise.all([
-        this.shiftRepository.count(),
-        this.shiftRepository.count({ where: { status: 'scheduled' } }),
-        this.shiftRepository.count({ where: { status: 'in_progress' } }),
-        this.shiftRepository.count({ where: { status: 'completed' } }),
-        this.shiftRepository.count({ where: { status: 'cancelled' } }),
-        this.shiftRepository.count({ where: { status: 'no_show' } }),
+        this.shiftRepository.count({ where: this.scopedWhere(actor) }),
+        this.shiftRepository.count({ where: this.scopedWhere(actor, { status: 'scheduled' }) }),
+        this.shiftRepository.count({ where: this.scopedWhere(actor, { status: 'in_progress' }) }),
+        this.shiftRepository.count({ where: this.scopedWhere(actor, { status: 'completed' }) }),
+        this.shiftRepository.count({ where: this.scopedWhere(actor, { status: 'cancelled' }) }),
+        this.shiftRepository.count({ where: this.scopedWhere(actor, { status: 'no_show' }) }),
       ]);
 
     return {
@@ -275,10 +279,10 @@ export class ShiftsService {
   /**
    * Get active shifts (scheduled or in progress)
    */
-  async getActiveShifts(): Promise<Shift[]> {
+  async getActiveShifts(actor?: ShiftActor): Promise<Shift[]> {
     this.logger.log('Fetching active shifts');
     return this.shiftRepository.find({
-      where: [{ status: 'scheduled' }, { status: 'in_progress' }],
+      where: [...this.scopedWhere(actor, { status: 'scheduled' }), ...this.scopedWhere(actor, { status: 'in_progress' })],
       relations: ['driver', 'vehicle'],
       order: { scheduledStart: 'ASC' },
     });
@@ -287,24 +291,20 @@ export class ShiftsService {
   /**
    * Cancel a shift
    */
-  async cancelShift(id: string, reason?: string): Promise<Shift> {
+  async cancelShift(id: string, reason?: string, actor?: ShiftActor): Promise<Shift> {
     this.logger.log(`Cancelling shift: ${id}`);
 
-    const shift = await this.findOne(id);
-
-    if (shift.status === 'completed') {
-      throw new BadRequestException('Cannot cancel a completed shift');
-    }
-
-    shift.status = 'cancelled';
-    if (reason) {
-      shift.notes = shift.notes
-        ? `${shift.notes}\n\nCancellation reason: ${reason}`
-        : `Cancellation reason: ${reason}`;
-    }
-
-    const updated = await this.shiftRepository.save(shift);
-    this.logger.log(`Shift cancelled: ${id}`);
-    return updated;
+    return this.write(actor, async manager => {
+      const repository = manager.getRepository(Shift);
+      const shift = await this.findScoped(repository, id, actor);
+      if (shift.status === 'completed') throw new BadRequestException('Cannot cancel a completed shift');
+      shift.status = 'cancelled';
+      if (reason) {
+        shift.notes = shift.notes
+          ? `${shift.notes}\n\nCancellation reason: ${reason}`
+          : `Cancellation reason: ${reason}`;
+      }
+      return repository.save(shift);
+    });
   }
 }

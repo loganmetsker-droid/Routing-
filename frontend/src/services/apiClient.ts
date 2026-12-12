@@ -1,3 +1,6 @@
+import { isApiEnvelope } from '@shared/contracts';
+import { sessionChanged } from './customerSessionBoundary';
+
 export class ApiError extends Error {
   status: number;
   details?: unknown;
@@ -9,6 +12,12 @@ export class ApiError extends Error {
     this.details = details;
   }
 }
+
+export const isAccessDeniedError = (error: unknown): boolean =>
+  error instanceof ApiError && (error.status === 401 || error.status === 403);
+
+export const shouldRetryApiQuery = (failureCount: number, error: unknown): boolean =>
+  failureCount < 1 && !isAccessDeniedError(error);
 
 export const AUTH_TOKEN_KEY = 'authToken';
 
@@ -31,11 +40,10 @@ export function getAuthToken(): string | null {
 
 export function setAuthToken(token: string | null) {
   if (typeof window === 'undefined') return;
-  if (!token) {
-    localStorage.removeItem(AUTH_TOKEN_KEY);
-    return;
-  }
-  localStorage.setItem(AUTH_TOKEN_KEY, token);
+  if (getAuthToken() === (token || null)) return;
+  if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
+  else localStorage.removeItem(AUTH_TOKEN_KEY);
+  sessionChanged();
 }
 
 export function clearAuthToken() {
@@ -88,6 +96,7 @@ export async function apiFetchResponse(
   );
 
   let response: Response;
+  const requestToken = getAuthToken();
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...init,
@@ -109,16 +118,20 @@ export async function apiFetchResponse(
 
   clearTimeout(timer);
 
+  // Neither a late success nor an old 401 belongs to the replacement session.
+  if (requestToken !== getAuthToken()) throw new ApiError('The active session changed. Retry this request.', 409);
   if (response.status === 401) {
     clearAuthToken();
   }
 
   if (!response.ok) {
-    const body = await parseResponseBody(response);
+    const body: unknown = await parseResponseBody(response);
+    const envelopeMessage = response.status >= 400 && response.status < 500 &&
+      isApiEnvelope(body) && body.data === null ? body.error?.message.trim() : undefined;
     const message =
-      typeof body === 'object' && body && 'message' in body
+      envelopeMessage || (typeof body === 'object' && body && 'message' in body
         ? String((body as { message?: unknown }).message)
-        : `Request failed: ${response.status}`;
+        : `Request failed: ${response.status}`);
     throw new ApiError(message, response.status, body);
   }
 

@@ -1,30 +1,30 @@
-import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import {
   Avatar,
-  Badge,
   Box,
   Button,
+  Drawer,
   IconButton,
-  InputAdornment,
   ListItemIcon,
   Menu,
   MenuItem,
   Popover,
   Stack,
-  TextField,
   Tooltip,
   Typography,
+  useMediaQuery,
 } from '@mui/material';
 import { alpha, useTheme } from '@mui/material/styles';
+import { fleetDesk } from '../theme/operationalTheme';
+import { OperationalThemeBoundary } from '../theme/OperationalThemeBoundary';
 import {
   CalendarTodayOutlined,
+  CloseOutlined,
   DarkModeOutlined,
-  KeyboardCommandKeyOutlined,
   KeyboardDoubleArrowLeftOutlined,
   LightModeOutlined,
   MenuOutlined,
   NotificationsNoneOutlined,
-  SearchOutlined,
   LogoutOutlined,
   SchoolOutlined,
 } from '@mui/icons-material';
@@ -34,12 +34,14 @@ import { trovanBrandAssets, trovanColors, trovanLayout } from '../theme/designTo
 import { useTrovanThemeMode } from '../contexts/ThemeContext';
 import { getSession, type AuthUser } from '../services/api';
 import { PreviewBanner } from '../components/PreviewBanner';
+import { WorkspacePolish } from './WorkspacePolish';
 import {
   useRuntimeReadinessQuery,
   workspaceRuntimeStatus,
   type WorkspaceRuntimeStatus,
 } from '../services/runtimeReadiness';
 import { getTrovanDataMode } from '../services/dataMode';
+import { useNotificationsOverviewQuery } from '../services/notificationsApi';
 
 type AppShellProps = {
   onLogout: () => void;
@@ -51,37 +53,41 @@ const COLLAPSED_SIDEBAR_WIDTH = 72;
 
 const pageCopy: Record<string, [string, string]> = {
   '/dashboard': ['Operations Dashboard', ''],
-  '/jobs': ['Jobs', 'Create, assign, prioritize, and manage delivery or service jobs'],
+  '/jobs': ['Jobs', 'Create and manage your jobs.'],
   '/customers': ['Customers', 'Manage accounts, service locations, contacts, and delivery requirements'],
-  '/drivers': ['Drivers', 'Monitor driver availability, compliance, utilization, and performance'],
+  '/drivers': ['Drivers', 'Maintain driver records, credentials, and vehicle assignments.'],
   '/vehicles': ['Vehicles', 'Track fleet availability, capacity, maintenance, and assignment readiness'],
   '/planning': ['Route Planning & Optimization', ''],
   '/routing': ['Route Planning & Optimization', ''],
   '/dispatch': ['Dispatch Board', 'Assign, release, and monitor live work across routes and drivers.'],
-  '/tracking': ['Tracking', 'Monitor route progress, driver status, POD, and ETA changes in real time'],
+  '/route-runs': ['Dispatch', 'Route execution and delivery details'],
+  '/tracking': ['Tracking', 'Review reported route progress, driver status, proof, and ETA updates.'],
   '/pod': ['Proof of Delivery', 'Review proof capture, delivery evidence, exceptions, and route-linked records'],
   '/exceptions': ['Exceptions', 'Resolve route blockers, missed windows, POD gaps, and dispatch risks'],
-  '/analytics': ['Reports', 'Measure service, efficiency, utilization, POD completion, and profitability'],
-  '/settings': ['Settings', 'Configure users, rules, notifications, depots, integrations, and preferences'],
+  '/analytics': ['Reports', 'Review the operational measures available for this workspace.'],
+  // Settings owns its visible H1. The shell identifies its broader workspace
+  // context instead of repeating the page title a second time.
+  '/settings': ['Workspace', 'Configure users, rules, notifications, depots, integrations, and preferences'],
   '/academy': ['Trovan Academy', 'Role-based training, workspace tasks, and launch-readiness evidence'],
 };
 
-const searchPlaceholders: Record<string, string> = {
-  '/dashboard': 'Search jobs, drivers, vehicles, customers...',
-  '/customers': 'Search customers, locations, contacts...',
-  '/drivers': 'Search jobs, drivers, vehicles, customers...',
-  '/vehicles': 'Search vehicles, drivers, routes...',
-  '/jobs': 'Search jobs, customers, routes...',
-};
+// These destinations provide their own visible h1 through a PageHeader or an
+// equivalent page heading. Other destinations retain the shell h1.
+const localHeadingPaths = new Set([
+  '/academy',
+  '/billing',
+  '/exceptions',
+  '/integrations',
+  '/jobs',
+  '/route-runs',
+  '/settings',
+  '/tracking',
+  '/vehicles',
+]);
 
 function getPageCopy(pathname: string, fallback: string): [string, string] {
   const match = Object.entries(pageCopy).find(([path]) => pathname === path || pathname.startsWith(`${path}/`));
   return match?.[1] ?? [fallback, 'Real-time operational workspace'];
-}
-
-function getSearchPlaceholder(pathname: string) {
-  const match = Object.entries(searchPlaceholders).find(([path]) => pathname === path || pathname.startsWith(`${path}/`));
-  return match?.[1] ?? 'Search jobs, drivers, vehicles, customers...';
 }
 
 function TrovanBrand({ collapsed }: { collapsed: boolean }) {
@@ -96,12 +102,12 @@ function TrovanBrand({ collapsed }: { collapsed: boolean }) {
     >
       <Box
         component="img"
-        src={collapsed ? trovanBrandAssets.standaloneIconCrop : trovanBrandAssets.primaryLockupCrop}
+        src={trovanBrandAssets.halfScript}
         alt="Trovan Dispatch"
         sx={{
           position: 'relative',
-          width: collapsed ? 46 : 194,
-          height: collapsed ? 46 : 50,
+          width: collapsed ? 52 : 144,
+          height: collapsed ? 20 : 37,
           flex: '0 0 auto',
           objectFit: 'contain',
           objectPosition: collapsed ? 'center center' : 'left center',
@@ -126,18 +132,19 @@ function NavigationContent({
 }) {
   const shellFg = '#eef6fc';
   const shellMuted = alpha(shellFg, 0.68);
-  const shellLow = alpha(shellFg, 0.44);
+  const shellLow = alpha(shellFg, 0.60);
 
   return (
-    <Box sx={{ display: 'flex', height: '100%', flexDirection: 'column' }}>
+    <Box component="nav" aria-label="Primary navigation" sx={{ display: 'flex', height: '100%', flexDirection: 'column' }}>
       <Box
         sx={{
-          height: 72,
-          px: collapsed ? 0 : 1.25,
+          height: 84,
+          flexShrink: 0,
+          px: collapsed ? 0 : 2,
           display: 'flex',
           alignItems: 'center',
           justifyContent: collapsed ? 'center' : 'flex-start',
-          bgcolor: '#010C1B',
+          bgcolor: fleetDesk.rail,
         }}
       >
         <TrovanBrand collapsed={collapsed} />
@@ -159,7 +166,7 @@ function NavigationContent({
         }}
       >
         {navSections.map((section) => (
-          <Box key={section.label}>
+          <Box key={section.label} sx={{ mb: 2 }}>
             {!collapsed ? (
               <Typography
                 sx={{
@@ -183,23 +190,22 @@ function NavigationContent({
                     key={item.to}
                     component={NavLink}
                     to={item.to}
+                    aria-current={selected ? 'page' : undefined}
                     onClick={onNavigate}
                     sx={{
-                      minHeight: 40,
+                      minHeight: 42,
                       px: collapsed ? 0.6 : 1.25,
                       py: 0.6,
-                      borderRadius: '9px',
+                      borderRadius: '6px',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: collapsed ? 'center' : 'flex-start',
                       gap: 1.15,
                       textDecoration: 'none',
-                      color: selected ? trovanColors.copper[100] : shellMuted,
-                      background: selected
-                        ? `linear-gradient(90deg, ${alpha(trovanColors.copper[500], 0.28)} 0%, ${alpha(trovanColors.copper[500], 0.13)} 100%)`
-                        : 'transparent',
-                      border: `1px solid ${selected ? alpha(trovanColors.copper[400], 0.36) : 'transparent'}`,
-                      boxShadow: selected ? `inset 3px 0 0 ${trovanColors.copper[400]}` : 'none',
+                      color: selected ? '#fff' : shellFg,
+                      background: selected ? fleetDesk.railSelected : 'transparent',
+                      border: '1px solid transparent',
+                      boxShadow: 'none',
                       transition: 'background-color 150ms ease, border-color 150ms ease, color 150ms ease',
                       '&:hover': {
                         bgcolor: selected ? undefined : alpha('#fff', 0.055),
@@ -208,8 +214,8 @@ function NavigationContent({
                       '&:focus-visible': {
                         outline: 'none',
                         boxShadow: selected
-                          ? `inset 3px 0 0 ${trovanColors.copper[400]}, 0 0 0 2px ${alpha(trovanColors.copper[300], 0.32)}`
-                          : `0 0 0 2px ${alpha(trovanColors.copper[300], 0.32)}`,
+                          ? `inset 3px 0 0 ${fleetDesk.mint}, 0 0 0 2px ${fleetDesk.mint}`
+                          : `0 0 0 2px ${fleetDesk.mint}`,
                       },
                       '& svg': {
                         fontSize: 20,
@@ -219,7 +225,7 @@ function NavigationContent({
                   >
                     <item.icon />
                     {!collapsed ? (
-                      <Typography sx={{ fontSize: 13.5, fontWeight: 700, color: 'inherit' }}>
+                      <Typography sx={{ fontSize: 15, fontWeight: 400, color: 'inherit' }}>
                         {item.label}
                       </Typography>
                     ) : null}
@@ -279,17 +285,24 @@ function NavigationContent({
   );
 }
 
-export function AppShell({ onLogout, children }: AppShellProps) {
+export function AppShell(props: AppShellProps) {
+  return <OperationalThemeBoundary><AppShellContent {...props} /></OperationalThemeBoundary>;
+}
+
+function AppShellContent({ onLogout, children }: AppShellProps) {
   const location = useLocation();
   const theme = useTheme();
   const { mode, toggleMode } = useTrovanThemeMode();
   const isDark = theme.palette.mode === 'dark';
+  const isNarrow = useMediaQuery(theme.breakpoints.down('md'));
   const [mobileOpen, setMobileOpen] = useState(false);
+  const drawerClose = useRef<HTMLButtonElement>(null);
   const [desktopCollapsed, setDesktopCollapsed] = useState(false);
   const [sessionUser, setSessionUser] = useState<AuthUser | null>(null);
   const [notificationsAnchorEl, setNotificationsAnchorEl] = useState<HTMLElement | null>(null);
   const [accountAnchorEl, setAccountAnchorEl] = useState<HTMLElement | null>(null);
   const runtimeReadinessQuery = useRuntimeReadinessQuery();
+  const notificationsQuery = useNotificationsOverviewQuery(Boolean(notificationsAnchorEl));
   const runtimeStatus = workspaceRuntimeStatus(
     getTrovanDataMode(),
     runtimeReadinessQuery.data,
@@ -297,8 +310,11 @@ export function AppShell({ onLogout, children }: AppShellProps) {
   );
   const activeItem = getActiveNavItem(location.pathname);
   const [pageTitle, pageSubtitle] = getPageCopy(location.pathname, activeItem.label);
-  const searchPlaceholder = getSearchPlaceholder(location.pathname);
-  const sidebarWidth = desktopCollapsed ? COLLAPSED_SIDEBAR_WIDTH : trovanLayout.sidebarWidth;
+  const pageOwnsHeading = [...localHeadingPaths].some(
+    (path) => location.pathname === path || location.pathname.startsWith(`${path}/`),
+  );
+  const sidebarWidth = desktopCollapsed ? COLLAPSED_SIDEBAR_WIDTH : 256;
+  const isToday = location.pathname === '/dashboard';
   const currentDateLabel = new Date().toLocaleDateString([], {
     month: 'short',
     day: 'numeric',
@@ -316,6 +332,10 @@ export function AppShell({ onLogout, children }: AppShellProps) {
   const roleLabel = sessionUser?.role
     ? sessionUser.role.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (char) => char.toUpperCase())
     : 'Operator';
+
+  useEffect(() => {
+    if (!isNarrow) setMobileOpen(false);
+  }, [isNarrow]);
 
   useEffect(() => {
     try {
@@ -355,51 +375,108 @@ export function AppShell({ onLogout, children }: AppShellProps) {
     setNotificationsAnchorEl(event.currentTarget);
   };
 
+  const skipToMainContent = (event: MouseEvent<HTMLAnchorElement>) => {
+    const mainContent = document.getElementById('main-content');
+    if (!mainContent) return;
+
+    event.preventDefault();
+    window.history.replaceState(window.history.state, '', '#main-content');
+    mainContent.focus({ preventScroll: true });
+    mainContent.scrollIntoView({ block: 'start' });
+  };
+
   return (
     <Box
       sx={{
         display: 'grid',
         gridTemplateColumns: { xs: '1fr', md: `${sidebarWidth}px minmax(0, 1fr)` },
-        height: '100vh',
-        width: '100vw',
+        height: '100dvh',
+        width: '100%',
         overflow: 'hidden',
-        bgcolor: isDark ? trovanColors.dark.appBg : trovanColors.light.appBg,
+        bgcolor: 'background.default',
         color: 'text.primary',
       }}
     >
       <Box
+        component="a"
+        href="#main-content"
+        onClick={skipToMainContent}
         sx={{
           position: 'fixed',
-          inset: 0,
-          bgcolor: alpha(trovanColors.brand.navy950, 0.55),
-          opacity: mobileOpen ? 1 : 0,
-          pointerEvents: mobileOpen ? 'auto' : 'none',
-          zIndex: 1198,
-          display: { xs: 'block', md: 'none' },
+          left: 12,
+          top: 12,
+          zIndex: 1400,
+          transform: 'translateY(-180%)',
+          transition: 'transform 150ms ease',
+          px: 1.5,
+          py: 0.9,
+          borderRadius: '7px',
+          bgcolor: 'background.paper',
+          color: 'text.primary',
+          fontSize: 13,
+          fontWeight: 800,
+          textDecoration: 'none',
+          boxShadow: 6,
+          '&:focus-visible': { transform: 'translateY(0)', outline: `3px solid ${theme.palette.primary.main}`, outlineOffset: 2 },
         }}
-        onClick={() => setMobileOpen(false)}
-      />
+      >
+        Skip to main content
+      </Box>
+      {/* A lazy destination can suspend while the sheet is closing. Unmount the
+          portal on close so an aria-hidden backdrop cannot cover the new page. */}
+      {isNarrow && mobileOpen ? <Drawer
+        open
+        SlideProps={{ appear: true, onEntered: () => {
+          const close = drawerClose.current;
+          const dialog = close?.closest('[role="dialog"]');
+          if (close && (dialog === document.activeElement || !dialog?.contains(document.activeElement))) close.focus();
+        } }}
+        onClose={() => setMobileOpen(false)}
+        PaperProps={{
+          id: 'mobile-navigation',
+          role: 'dialog',
+          'aria-modal': true,
+          'aria-label': 'Navigation',
+          sx: { width: 256, maxWidth: 'calc(100vw - 48px)', bgcolor: fleetDesk.rail, color: '#fff' },
+        }}
+      >
+        <Box sx={{ display: 'flex', justifyContent: 'flex-end', px: 1, pt: 1 }}>
+          <IconButton
+            ref={drawerClose}
+            aria-label="Close navigation"
+            onClick={() => setMobileOpen(false)}
+            sx={{ color: 'inherit', width: 44, height: 44 }}
+          >
+            <CloseOutlined />
+          </IconButton>
+        </Box>
+        <Box sx={{ flex: 1, minHeight: 0 }}>
+          <NavigationContent
+            pathname={location.pathname}
+            collapsed={false}
+            runtimeStatus={runtimeStatus}
+            onNavigate={() => setMobileOpen(false)}
+          />
+        </Box>
+      </Drawer> : null}
 
       <Box
         component="aside"
         sx={{
-          width: { xs: trovanLayout.sidebarWidth, md: sidebarWidth },
-          height: '100vh',
+          display: { xs: 'none', md: 'block' },
+          width: sidebarWidth,
+          height: '100dvh',
           minHeight: 0,
           overflow: 'hidden',
-          position: { xs: 'fixed', md: 'relative' },
+          position: 'relative',
           left: 0,
           top: 0,
           zIndex: 1199,
-          transform: { xs: mobileOpen ? 'translateX(0)' : 'translateX(-100%)', md: 'translateX(0)' },
-          transition: 'transform 180ms ease, width 180ms ease',
-          bgcolor: '#010C1B',
-          background: [
-            'linear-gradient(180deg, #010C1B 0%, #010D1B 42%, #020B16 100%)',
-          ].join(','),
+          transition: 'width 180ms ease',
+          bgcolor: fleetDesk.rail,
           color: '#fff',
           borderRight: `1px solid ${alpha('#fff', 0.08)}`,
-          boxShadow: '10px 0 30px rgba(5, 15, 27, 0.14)',
+          boxShadow: 'none',
         }}
       >
         <NavigationContent
@@ -429,16 +506,15 @@ export function AppShell({ onLogout, children }: AppShellProps) {
 
       <Box
         component="main"
+        id="main-content"
+        tabIndex={-1}
         sx={{
           minWidth: 0,
-          height: '100vh',
+          height: '100dvh',
           overflow: 'hidden',
           display: 'flex',
           flexDirection: 'column',
-          bgcolor: isDark ? trovanColors.dark.appBg : trovanColors.light.appBg,
-          background: isDark
-            ? `radial-gradient(circle at 78% -10%, ${alpha(trovanColors.copper[500], 0.12)}, transparent 32%), ${trovanColors.dark.appBg}`
-            : trovanColors.light.appBg,
+          bgcolor: isToday && !isDark ? '#fff' : 'background.default',
         }}
       >
         <Box
@@ -446,13 +522,12 @@ export function AppShell({ onLogout, children }: AppShellProps) {
           sx={{
             height: trovanLayout.headerHeight,
             flex: '0 0 auto',
-            borderBottom: `1px solid ${isDark ? trovanColors.dark.border : trovanColors.light.border}`,
+            borderBottom: `1px solid ${theme.palette.divider}`,
             display: 'flex',
             alignItems: 'center',
             gap: { xs: 1, md: 1.4 },
             px: { xs: 1.25, md: 2.25 },
-            bgcolor: isDark ? alpha(trovanColors.dark.surface, 0.86) : alpha('#fff', 0.88),
-            backdropFilter: 'blur(18px) saturate(135%)',
+            bgcolor: 'background.paper',
             boxShadow: isDark ? '0 1px 0 rgba(255,255,255,.018)' : '0 1px 8px rgba(11,19,36,.035)',
             position: 'relative',
             zIndex: 10,
@@ -460,23 +535,26 @@ export function AppShell({ onLogout, children }: AppShellProps) {
         >
           <IconButton
             aria-label="Open navigation"
+            aria-haspopup="dialog"
+            aria-expanded={isNarrow && mobileOpen}
+            aria-controls={isNarrow && mobileOpen ? 'mobile-navigation' : undefined}
             onClick={() => setMobileOpen(true)}
             sx={{ display: { xs: 'inline-flex', md: 'none' } }}
           >
             <MenuOutlined />
           </IconButton>
-          <Box sx={{ minWidth: 0, flex: { xs: 1, xl: '0 0 440px' } }}>
+          <Box sx={{ minWidth: 0, flex: 1 }}>
             <Typography
-              component="h1"
+              component={pageOwnsHeading ? 'div' : 'h1'}
               sx={{
                 m: 0,
-                fontSize: { xs: 18, md: 20 },
+                fontSize: isToday ? 16 : { xs: 18, md: 20 },
                 lineHeight: 1.08,
                 letterSpacing: '-0.025em',
                 fontWeight: 800,
               }}
             >
-              {pageTitle}
+              {isToday ? sessionUser?.organizationSlug || 'Route workspace' : pageTitle}
             </Typography>
             {pageSubtitle ? (
               <Typography sx={{ mt: 0.25, color: 'text.secondary', fontSize: 12.5, lineHeight: 1.25 }}>
@@ -485,58 +563,8 @@ export function AppShell({ onLogout, children }: AppShellProps) {
             ) : null}
           </Box>
 
-          <Box sx={{ display: { xs: 'none', lg: 'block' }, flex: '0 1 300px', minWidth: 0, overflow: 'hidden' }}>
-            <PreviewBanner />
-          </Box>
-
-          <TextField
-            size="small"
-            placeholder={searchPlaceholder}
-            aria-label={searchPlaceholder}
-            sx={{
-              display: { xs: 'none', xl: 'block' },
-              flex: '0 1 320px',
-              width: 320,
-              maxWidth: 320,
-              ml: 'auto',
-              '& .MuiOutlinedInput-root': {
-                height: 40,
-                borderRadius: '9px',
-                bgcolor: isDark ? trovanColors.dark.panel : '#fff',
-              },
-            }}
-            InputProps={{
-              startAdornment: (
-                <InputAdornment position="start">
-                  <SearchOutlined sx={{ color: 'text.secondary', fontSize: 20 }} />
-                </InputAdornment>
-              ),
-              endAdornment: (
-                <InputAdornment position="end">
-                  <Box
-                    sx={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 0.2,
-                      border: '1px solid',
-                      borderColor: 'divider',
-                      borderRadius: '6px',
-                      px: 0.7,
-                      py: 0.2,
-                      color: 'text.secondary',
-                      fontSize: 11,
-                      fontWeight: 800,
-                      bgcolor: 'background.default',
-                    }}
-                  >
-                    <KeyboardCommandKeyOutlined sx={{ fontSize: 13 }} /> K
-                  </Box>
-                </InputAdornment>
-              ),
-            }}
-          />
-
           <Box
+            role="group"
             aria-label={`Current operating date: ${currentDateLabel}`}
             sx={{
               height: 40,
@@ -561,7 +589,7 @@ export function AppShell({ onLogout, children }: AppShellProps) {
             <IconButton
               onClick={toggleMode}
               aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              sx={{ width: 38, height: 38, border: '1px solid', borderColor: 'divider', borderRadius: '9px' }}
+              sx={{ width: { xs: 44, md: 38 }, height: { xs: 44, md: 38 }, border: '1px solid', borderColor: 'divider', borderRadius: '9px' }}
             >
               {mode === 'dark' ? <LightModeOutlined /> : <DarkModeOutlined />}
             </IconButton>
@@ -571,11 +599,9 @@ export function AppShell({ onLogout, children }: AppShellProps) {
             aria-haspopup="dialog"
             aria-expanded={Boolean(notificationsAnchorEl)}
             onClick={openNotifications}
-            sx={{ width: 38, height: 38, border: '1px solid', borderColor: 'divider', borderRadius: '9px' }}
+            sx={{ width: { xs: 44, md: 38 }, height: { xs: 44, md: 38 }, border: '1px solid', borderColor: 'divider', borderRadius: '9px' }}
           >
-            <Badge badgeContent={0} color="error">
-              <NotificationsNoneOutlined />
-            </Badge>
+            <NotificationsNoneOutlined />
           </IconButton>
           <Button
             aria-label={`Open account menu for ${userLabel}`}
@@ -593,7 +619,7 @@ export function AppShell({ onLogout, children }: AppShellProps) {
             }}
           >
             <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
-              <Avatar sx={{ width: 36, height: 36, bgcolor: trovanColors.copper[500], fontSize: 13, fontWeight: 800 }}>{userInitials}</Avatar>
+              <Avatar sx={{ width: 36, height: 36, bgcolor: fleetDesk.railSelected, color: '#fff', fontSize: 13, fontWeight: 800 }}>{userInitials}</Avatar>
               <Box sx={{ display: { xs: 'none', xl: 'block' }, minWidth: 0, textAlign: 'left' }}>
                 <Typography noWrap sx={{ maxWidth: 180, fontSize: 13, fontWeight: 850 }}>{userLabel}</Typography>
                 <Typography sx={{ fontSize: 11, color: 'text.secondary' }}>{roleLabel}</Typography>
@@ -613,17 +639,58 @@ export function AppShell({ onLogout, children }: AppShellProps) {
           <Typography variant="subtitle2" sx={{ fontWeight: 850 }}>
             Notifications
           </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-            You are all caught up. There are no new operational alerts.
-          </Typography>
+          {notificationsQuery.isLoading && !notificationsQuery.data ? (
+            <Typography role="status" variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+              Checking notification delivery status…
+            </Typography>
+          ) : null}
+          {notificationsQuery.isError ? (
+            <Stack spacing={1} sx={{ mt: 0.5 }}>
+              <Typography role="alert" variant="body2" color="text.secondary">
+                Notification status could not be loaded. This does not mean that no notifications were sent.
+              </Typography>
+              <Button size="small" onClick={() => void notificationsQuery.refetch()} sx={{ alignSelf: 'flex-start', px: 0 }}>
+                Retry notification status
+              </Button>
+            </Stack>
+          ) : null}
+          {notificationsQuery.data && !notificationsQuery.isError ? (
+            <Stack spacing={0.65} sx={{ mt: 0.5 }}>
+              {notificationsQuery.isFetching ? (
+                <Typography role="status" variant="caption" color="text.secondary">
+                  Refreshing notification delivery status…
+                </Typography>
+              ) : null}
+              {notificationsQuery.data.sentLast24Hours + notificationsQuery.data.failedLast24Hours + notificationsQuery.data.unconfirmedLast24Hours === 0 ? (
+                <Typography variant="body2" color="text.secondary">
+                  No notification delivery activity was reported in the last 24 hours.
+                </Typography>
+              ) : (
+                <Typography variant="body2" color="text.secondary">
+                  {notificationsQuery.data.sentLast24Hours} sent, {notificationsQuery.data.failedLast24Hours} failed, and {notificationsQuery.data.unconfirmedLast24Hours} unconfirmed in the last 24 hours.
+                </Typography>
+              )}
+              {notificationsQuery.data.unconfirmedLast24Hours > 0 ? (
+                <Typography variant="caption" color="warning.main">
+                  Unconfirmed sends need provider reconciliation; they are not retried automatically.
+                </Typography>
+              ) : null}
+              <Typography variant="caption" color="text.secondary">
+                Email {notificationsQuery.data.controls.emailReady ? 'ready' : 'not ready'} · SMS {notificationsQuery.data.controls.smsReady ? 'ready' : 'disabled'}
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                Updated {new Date(notificationsQuery.data.generatedAt).toLocaleString()}
+              </Typography>
+            </Stack>
+          ) : null}
           <Button
             component={NavLink}
-            to="/settings"
+            to="/exceptions"
             size="small"
             onClick={() => setNotificationsAnchorEl(null)}
             sx={{ mt: 1, px: 0 }}
           >
-            Open notification settings
+            Open exceptions
           </Button>
         </Popover>
         <Menu
@@ -659,10 +726,11 @@ export function AppShell({ onLogout, children }: AppShellProps) {
 
         <Box
           sx={{
-            height: `calc(100vh - ${trovanLayout.headerHeight}px)`,
+            minHeight: 0,
+            flex: 1,
             overflow: 'auto',
-            px: { xs: 1.25, md: `${trovanLayout.pagePaddingX}px` },
-            py: { xs: 1.25, md: `${trovanLayout.pagePaddingY}px` },
+            px: { xs: 1.5, md: isToday ? '28px' : `${trovanLayout.pagePaddingX}px` },
+            py: { xs: 2, md: isToday ? '24px' : `${trovanLayout.pagePaddingY}px` },
             scrollbarGutter: 'stable',
             scrollbarWidth: 'thin',
             scrollbarColor: `${alpha(isDark ? '#fff' : trovanColors.brand.navy950, 0.18)} transparent`,
@@ -674,7 +742,8 @@ export function AppShell({ onLogout, children }: AppShellProps) {
           }}
         >
           <Box sx={{ width: '100%', maxWidth: trovanLayout.pageMaxWidth, mx: 'auto' }}>
-            {children}
+            <Box sx={{ '&:has(> *)': { mb: 1.5 } }}><PreviewBanner /></Box>
+            <WorkspacePolish pathname={location.pathname}>{children}</WorkspacePolish>
           </Box>
         </Box>
       </Box>

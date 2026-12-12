@@ -1,208 +1,59 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Box, Button, type SxProps, type Theme } from '@mui/material';
-import { alpha } from '@mui/material/styles';
-import {
-  trovanColors,
-  trovanMapTokens,
-  trovanShadows,
-} from '../../theme/designTokens';
+import { trovanMapTokens } from '../../theme/designTokens';
+import './mapPresentation.css';
 
 export const trovanRoutePalette = trovanMapTokens.routePalette;
-
-export type TrovanMapStyle = 'satellite' | 'streets';
-
-export const TROVAN_MAP_STYLE_STORAGE_KEY = 'trovan.map.baseStyle';
-const TROVAN_MAP_STYLE_EVENT = 'trovan-map-style-change';
-
-export const trovanMapLayers: Record<TrovanMapStyle, {
-  label: string;
-  url: string;
-  labelUrl?: string;
-  attribution: string;
-  tileFilter: string;
-  labelOpacity?: number;
-}> = {
-  satellite: {
-    label: 'Satellite',
-    url: trovanMapTokens.tileUrl,
-    labelUrl: trovanMapTokens.labelTileUrl,
-    attribution: trovanMapTokens.attribution,
-    tileFilter: 'saturate(1.14) brightness(0.92) contrast(1.1)',
-    labelOpacity: 0.82,
-  },
-  streets: {
-    label: 'Streets',
-    url: trovanMapTokens.streetTileUrl,
-    labelUrl: trovanMapTokens.streetOverlayTileUrl,
-    attribution: trovanMapTokens.streetAttribution,
-    tileFilter: 'saturate(1.28) brightness(1.04) contrast(1.06)',
-    labelOpacity: 0.62,
-  },
+// Preserve callers' internal identifiers; UI labels describe the actual views.
+export type TrovanMapStyle = 'clean' | 'streets' | 'satellite';
+export const trovanMapLayers = {
+  clean: { label: 'Daylight', tileFilter: 'none' },
+  streets: { label: 'Dusk', tileFilter: 'none' },
+  satellite: { label: 'Aerial', tileFilter: 'none' },
 } as const;
+export const trovanMapLayer = trovanMapLayers.clean;
+export const trovanOverviewMapLayer = trovanMapLayer;
+export const TROVAN_MAP_STYLE_STORAGE_KEY = 'trovan.map.appearance.v3';
+const eventName = 'trovan-map-appearance';
+const valid = (value: unknown): value is TrovanMapStyle => value === 'clean' || value === 'streets' || value === 'satellite';
 
-export const trovanMapLayer = trovanMapLayers.satellite;
-
-const normalizeMapStyle = (value: unknown): TrovanMapStyle =>
-  value === 'streets' ? 'streets' : 'satellite';
-
-const readStoredMapStyle = (): TrovanMapStyle => {
-  if (typeof window === 'undefined') return 'satellite';
-  return normalizeMapStyle(window.localStorage.getItem(TROVAN_MAP_STYLE_STORAGE_KEY));
-};
-
-export function usePersistedTrovanMapStyle() {
-  const [mapStyle, setMapStyleState] = useState<TrovanMapStyle>(() => readStoredMapStyle());
-
-  const setMapStyle = useCallback((nextStyle: TrovanMapStyle) => {
-    setMapStyleState(nextStyle);
-    if (typeof window === 'undefined') return;
-    window.localStorage.setItem(TROVAN_MAP_STYLE_STORAGE_KEY, nextStyle);
-    window.dispatchEvent(new CustomEvent(TROVAN_MAP_STYLE_EVENT, { detail: nextStyle }));
-  }, []);
-
+export function usePersistedTrovanMapStyle(initial: TrovanMapStyle = 'clean', independent = false) {
+  const [style, setStyle] = useState<TrovanMapStyle>(() => {
+    if (independent || typeof window === 'undefined') return initial;
+    try {
+      const saved = window.localStorage.getItem(TROVAN_MAP_STYLE_STORAGE_KEY);
+      return valid(saved) ? saved : initial;
+    } catch { return initial; }
+  });
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const sync = (event: Event) => {
-      const nextStyle =
-        event instanceof CustomEvent
-          ? normalizeMapStyle(event.detail)
-          : readStoredMapStyle();
-      setMapStyleState(nextStyle);
+    if (independent) return;
+    const sync = (e: Event) => {
+      if (e instanceof StorageEvent && e.key !== TROVAN_MAP_STYLE_STORAGE_KEY) return;
+      const next = e instanceof CustomEvent ? e.detail : (e as StorageEvent).newValue;
+      if (valid(next)) setStyle(next);
     };
+    window.addEventListener(eventName, sync);
     window.addEventListener('storage', sync);
-    window.addEventListener(TROVAN_MAP_STYLE_EVENT, sync);
-    return () => {
-      window.removeEventListener('storage', sync);
-      window.removeEventListener(TROVAN_MAP_STYLE_EVENT, sync);
-    };
-  }, []);
-
-  return [mapStyle, setMapStyle] as const;
+    return () => { window.removeEventListener(eventName, sync); window.removeEventListener('storage', sync); };
+  }, [independent]);
+  const choose = useCallback((next: TrovanMapStyle) => {
+    setStyle(next);
+    if (independent) return;
+    try { window.localStorage.setItem(TROVAN_MAP_STYLE_STORAGE_KEY, next); } catch { /* still usable in memory */ }
+    window.dispatchEvent(new CustomEvent(eventName, { detail: next }));
+  }, [independent]);
+  return [style, choose] as const;
 }
 
-export function MapStyleToggle({
-  value,
-  onChange,
-}: {
-  value: TrovanMapStyle;
-  onChange: (style: TrovanMapStyle) => void;
-}) {
-  return (
-    <Box
-      data-testid="map-style-toggle"
-      sx={{
-        position: 'absolute',
-        top: 12,
-        left: 58,
-        zIndex: 1000,
-        display: 'inline-flex',
-        overflow: 'hidden',
-        borderRadius: '10px',
-        border: '1px solid rgba(255,255,255,0.58)',
-        bgcolor: alpha('#FFFFFF', 0.92),
-        boxShadow: '0 8px 18px rgba(11,19,36,0.18)',
-        backdropFilter: 'blur(10px)',
-      }}
-    >
-      {(['satellite', 'streets'] as const).map((style) => {
-        const selected = value === style;
-        return (
-          <Button
-            key={style}
-            size="small"
-            aria-pressed={selected}
-            data-map-style={style}
-            data-active={selected ? 'true' : 'false'}
-            onClick={() => onChange(style)}
-            sx={{
-              minWidth: 78,
-              height: 34,
-              borderRadius: 0,
-              color: selected ? '#FFFFFF !important' : trovanColors.black[800],
-              bgcolor: selected ? trovanColors.copper[500] : 'transparent',
-              fontSize: 12,
-              fontWeight: 850,
-              textTransform: 'none',
-              '&:hover': {
-                bgcolor: selected ? trovanColors.copper[600] : alpha(trovanColors.black[950], 0.06),
-              },
-            }}
-          >
-            {trovanMapLayers[style].label}
-          </Button>
-        );
-      })}
-    </Box>
-  );
+export function MapStyleToggle({ value, onChange }: { value: TrovanMapStyle; onChange: (next: TrovanMapStyle) => void }) {
+  return <Box className="fleet-map-style" role="group" aria-label="Map appearance" data-testid="map-style-toggle">
+    {(['clean', 'streets', 'satellite'] as const).map(key =>
+      <Button key={key} size="small" aria-pressed={value === key} data-map-style={key}
+        data-active={key === value} onClick={() => onChange(key)}>{trovanMapLayers[key].label}</Button>)}
+  </Box>;
 }
-
 export const mapFloatingPanelSx: SxProps<Theme> = {
-  bgcolor: alpha(trovanColors.utility.panel, 0.86),
-  border: `1px solid ${trovanColors.utility.borderStrong}`,
-  boxShadow: trovanShadows.soft,
-  backdropFilter: 'blur(18px)',
-  color: '#FFF8ED',
+  bgcolor: '#172e38', color: '#fff', border: '1px solid #54666c', boxShadow: '0 2px 6px #14232d22',
 };
-
-export function MapFilmOverlay({ variant = 'satellite' }: { variant?: TrovanMapStyle }) {
-  const satellite = variant === 'satellite';
-  return (
-    <Box
-      aria-hidden
-      sx={{
-        position: 'absolute',
-        inset: 0,
-        pointerEvents: 'none',
-        zIndex: 350,
-      }}
-    >
-      <Box
-        sx={{
-          position: 'absolute',
-          inset: 0,
-          background: satellite
-            ? [
-                `linear-gradient(180deg, ${alpha(trovanColors.black[950], 0.12)} 0%, transparent 36%, ${alpha(
-                  trovanColors.black[950],
-                  0.18,
-                )} 100%)`,
-                `radial-gradient(circle at 18% 18%, ${alpha(trovanColors.copper[300], 0.08)} 0%, transparent 46%)`,
-                `linear-gradient(90deg, ${alpha('#123D2C', 0.16)} 0%, transparent 48%, ${alpha(
-                  '#0A1D35',
-                  0.14,
-                )} 100%)`,
-              ].join(',')
-            : [
-                `linear-gradient(180deg, ${alpha('#FFFFFF', 0.02)} 0%, transparent 58%, ${alpha(
-                  '#5D6F91',
-                  0.03,
-                )} 100%)`,
-                `radial-gradient(circle at 18% 18%, ${alpha('#BFEFD8', 0.04)} 0%, transparent 46%)`,
-              ].join(','),
-          mixBlendMode: satellite ? 'multiply' : 'normal',
-        }}
-      />
-      <Box
-        sx={{
-          position: 'absolute',
-          inset: 0,
-          boxShadow: satellite
-            ? `inset 0 0 0 1px ${alpha(
-                '#FFFFFF',
-                0.18,
-              )}, inset 0 -70px 120px ${alpha(
-                trovanColors.black[950],
-                0.16,
-              )}, inset 0 0 80px ${alpha(
-                trovanColors.black[950],
-                0.12,
-              )}`
-            : `inset 0 0 0 1px ${alpha('#FFFFFF', 0.32)}, inset 0 0 56px ${alpha(
-                trovanColors.black[950],
-                0.035,
-              )}`,
-        }}
-      />
-    </Box>
-  );
-}
+// Preserve callers without drawing any decorative film over geographic data.
+export function MapFilmOverlay(_props: { variant?: TrovanMapStyle }) { return null; }

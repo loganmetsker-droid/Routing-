@@ -36,7 +36,7 @@
     "description": "Estimate route-day savings and review Trovan Launch, Scale, and Enterprise rollout packages."
   },
   "/testimonials": {
-    "title": "TryTrovan Testimonials | Route operation scenarios",
+    "title": "TryTrovan Operator Scenarios | Route operations",
     "description": "Review realistic delivery, distribution, and support scenarios for route-day planning, dispatch, customer status, and proof."
   },
   "/security": {

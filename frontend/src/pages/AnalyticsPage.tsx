@@ -1,12 +1,12 @@
-import { useState, type ReactNode } from 'react';
-import { Box, Button, Grid, Stack, Typography } from '@mui/material';
+import type { ReactNode } from 'react';
+import { Alert, Box, Button, Grid, Stack, Typography } from '@mui/material';
 import { alpha, useTheme } from '@mui/material/styles';
-import { PageHeader } from '../components/PageHeader';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import { KpiTile } from '../components/KpiTile';
 import LoadingState from '../components/ui/LoadingState';
 import { useAnalyticsOverviewQuery } from '../services/analyticsApi';
+import { isAccessDeniedError } from '../services/apiClient';
 import { trovanColors } from '../theme/designTokens';
 
 function percent(value: number, total: number) {
@@ -89,10 +89,19 @@ function ModuleHeader({
 export default function AnalyticsPage() {
   const analyticsQuery = useAnalyticsOverviewQuery();
   const analytics = analyticsQuery.data ?? null;
-  const [viewMode, setViewMode] = useState<'overview' | 'details'>('overview');
 
   if (analyticsQuery.isLoading) {
     return <LoadingState label="Loading analytics overview..." minHeight="50vh" />;
+  }
+
+  if (isAccessDeniedError(analyticsQuery.error) || (analyticsQuery.isError && !analytics)) {
+    return (
+      <Stack spacing={2}>
+        <Typography variant="h5" component="h2">Reports unavailable</Typography>
+        <Alert severity="error">The report could not be loaded. This does not mean there was no activity.</Alert>
+        <Button disabled={analyticsQuery.isFetching} onClick={() => void analyticsQuery.refetch()}>Retry reports</Button>
+      </Stack>
+    );
   }
 
   const routeBreakdown = analytics?.routeStatusBreakdown ?? [];
@@ -102,6 +111,7 @@ export default function AnalyticsPage() {
   const hasServicedStops = (analytics?.workload.servicedStops ?? 0) > 0;
   const hasProofSignal = (analytics?.serviceLevel.proofCaptureRate ?? 0) > 0;
   const handleExport = () => {
+    if (!analytics || analyticsQuery.isError || analyticsQuery.isFetching) return;
     const blob = new Blob([JSON.stringify(analytics ?? {}, null, 2)], {
       type: 'application/json;charset=utf-8;',
     });
@@ -115,25 +125,18 @@ export default function AnalyticsPage() {
 
   return (
     <Stack spacing={1.75}>
-      <PageHeader
-        eyebrow="Intelligence"
-        title="Analytics"
-        subtitle="Service-level, fleet readiness, and route pressure arranged as an operator intelligence workspace."
-        actions={
-          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
-            <StatusPill label={`${viewMode === 'overview' ? 'Overview' : 'Detailed'} view`} tone="accent" />
-            <Button
-              variant="outlined"
-              onClick={() => setViewMode((current) => (current === 'overview' ? 'details' : 'overview'))}
-            >
-              View
-            </Button>
-            <Button variant="contained" onClick={handleExport}>
-              Export
-            </Button>
-          </Stack>
-        }
-      />
+      <Stack direction="row" justifyContent="flex-end">
+        <Button variant="contained" onClick={handleExport} disabled={!analytics || analyticsQuery.isError || analyticsQuery.isFetching}>
+          Export
+        </Button>
+      </Stack>
+
+      {analyticsQuery.isError ? (
+        <Alert severity="warning" action={<Button disabled={analyticsQuery.isFetching} onClick={() => void analyticsQuery.refetch()}>Retry reports</Button>}>
+          Report refresh failed. Showing the last loaded report; values may not be current. Export is unavailable until a successful refresh.
+          {analyticsQuery.dataUpdatedAt ? ` Last successful load: ${new Date(analyticsQuery.dataUpdatedAt).toLocaleString()}.` : ''}
+        </Alert>
+      ) : null}
 
       <Grid container spacing={1.5}>
         <Grid item xs={12} sm={6} xl={3}>
@@ -176,7 +179,7 @@ export default function AnalyticsPage() {
               <ModuleHeader
                 title="Performance snapshot"
                 subtitle="Read service delivery quality and route throughput without leaving the dispatcher workspace."
-                badge={<StatusPill label="Live" tone="accent" />}
+                badge={<StatusPill label={analyticsQuery.isError ? 'Refresh failed' : 'Loaded report'} tone={analyticsQuery.isError ? 'warning' : 'default'} />}
               />
               <Grid container spacing={1.2}>
                 <Grid item xs={12} md={6}>

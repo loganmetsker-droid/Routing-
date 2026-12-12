@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { useNavigate } from '../router';
 import AppShell from '../layout/AppShell';
-import { clearAuthSession, logout } from '../services/api';
+import { logout } from '../services/api';
 import ErrorBoundary from './ui/ErrorBoundary';
 
 export function Layout({ children }: { children: ReactNode }) {
@@ -11,8 +11,7 @@ export function Layout({ children }: { children: ReactNode }) {
     try {
       await logout();
     } catch {
-      clearAuthSession();
-      navigate('/login');
+      navigate('/login?logout=incomplete');
       return;
     }
     navigate('/login');

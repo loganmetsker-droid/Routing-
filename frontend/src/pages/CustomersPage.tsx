@@ -6,10 +6,8 @@ import {
   DownloadOutlined,
   EditOutlined,
   EmailOutlined,
-  FilterListOutlined,
   Inventory2Outlined,
   LocalShippingOutlined,
-  LockOutlined,
   MoreHorizOutlined,
   PhoneOutlined,
   SearchOutlined,
@@ -19,7 +17,6 @@ import {
 import {
   Alert,
   Box,
-  Avatar,
   Button,
   Dialog,
   DialogActions,
@@ -39,10 +36,10 @@ import {
   Tabs,
   TextField,
   Typography,
+  useMediaQuery,
 } from '@mui/material';
 import { alpha, useTheme } from '@mui/material/styles';
 import LoadingState from '../components/ui/LoadingState';
-import LiveRouteMapPanel from '../components/maps/LiveRouteMapPanel';
 import {
   getCustomerErrorMessage,
   type CustomerFormInput,
@@ -51,8 +48,6 @@ import {
   useCustomersQuery,
   useUpdateCustomerMutation,
 } from '../services/customersApi';
-import { useRoutesQuery } from '../services/dispatchApi';
-import { useDriversQuery, useVehiclesQuery } from '../services/fleetApi';
 import { useJobsQuery } from '../services/jobsApi';
 import { trovanColors } from '../theme/designTokens';
 
@@ -175,6 +170,26 @@ function PrototypePanel({ children, sx }: { children: React.ReactNode; sx?: obje
   );
 }
 
+function CustomerDetailSurface({ children, compact, open, onClose }: {
+  children: React.ReactNode;
+  compact: boolean;
+  open: boolean;
+  onClose: () => void;
+}) {
+  if (!compact) return <PrototypePanel sx={{ minHeight: 720 }}>{children}</PrototypePanel>;
+  return (
+    <Dialog fullScreen open={open} onClose={onClose} aria-labelledby="customer-detail-title">
+      <DialogTitle id="customer-detail-heading" sx={{ borderBottom: '1px solid', borderColor: 'divider' }}>
+        <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+          <Typography id="customer-detail-title" component="span" variant="h6">Customer details</Typography>
+          <Button autoFocus onClick={onClose}>Back to customers</Button>
+        </Stack>
+      </DialogTitle>
+      <DialogContent sx={{ p: 0 }}>{children}</DialogContent>
+    </Dialog>
+  );
+}
+
 function MetricCard({
   icon,
   label,
@@ -205,11 +220,11 @@ function MetricCard({
           {icon}
         </Box>
         <Box>
-          <Typography sx={{ fontSize: 12, fontWeight: 800, color: 'text.secondary' }}>{label}</Typography>
-          <Typography sx={{ mt: 0.25, fontSize: 23, fontWeight: 900, letterSpacing: '-0.04em' }}>{value}</Typography>
+          <Typography sx={{ fontSize: 12, fontWeight: 600, color: 'text.secondary' }}>{label}</Typography>
+          <Typography sx={{ mt: 0.25, fontSize: 23, fontWeight: 600, letterSpacing: '-0.04em' }}>{value}</Typography>
         </Box>
       </Stack>
-      <Typography sx={{ mt: 1.35, fontSize: 12, color: trovanColors.semantic.success, fontWeight: 800 }}>
+      <Typography sx={{ mt: 1.35, fontSize: 12, color: 'text.secondary', fontWeight: 400 }}>
         {footer}
       </Typography>
     </PrototypePanel>
@@ -229,7 +244,7 @@ function CustomerBadge({ name, index }: { name: string; index: number }) {
         display: 'grid',
         placeItems: 'center',
         fontSize: 11,
-        fontWeight: 900,
+        fontWeight: 600,
         flex: '0 0 auto',
       }}
     >
@@ -239,31 +254,25 @@ function CustomerBadge({ name, index }: { name: string; index: number }) {
 }
 
 export default function CustomersPage() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const theme = useTheme();
+  const compactDetails = useMediaQuery(theme.breakpoints.down('md'));
+  const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
   const isDark = theme.palette.mode === 'dark';
   const softSurface = isDark ? alpha(trovanColors.dark.surfaceAlt, 0.72) : '#fff';
   const selectedSurface = alpha(trovanColors.copper[500], isDark ? 0.18 : 0.09);
   const hoverSurface = isDark ? alpha('#FFFFFF', 0.04) : alpha(trovanColors.brand.navy950, 0.025);
   const customersQuery = useCustomersQuery();
   const jobsQuery = useJobsQuery();
-  const routesQuery = useRoutesQuery();
-  const driversQuery = useDriversQuery();
-  const vehiclesQuery = useVehiclesQuery();
   const createCustomerMutation = useCreateCustomerMutation();
   const updateCustomerMutation = useUpdateCustomerMutation();
   const customers = customersQuery.data ?? [];
   const jobs = jobsQuery.data ?? [];
-  const routes = routesQuery.data ?? [];
-  const drivers = driversQuery.data ?? [];
-  const vehicles = vehiclesQuery.data ?? [];
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const loading =
     customersQuery.isLoading ||
     jobsQuery.isLoading ||
-    routesQuery.isLoading ||
-    driversQuery.isLoading ||
-    vehiclesQuery.isLoading;
+    false;
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [search, setSearch] = useState('');
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -274,7 +283,32 @@ export default function CustomersPage() {
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const saveInFlight = useRef(false);
+  const saveErrorRef = useRef<HTMLDivElement | null>(null);
+  const savingCustomer = createCustomerMutation.isPending || updateCustomerMutation.isPending;
+  const closeCustomerEditor = () => {
+    if (!saveInFlight.current) setDialogOpen(false);
+  };
+  useEffect(() => {
+    if (saveError) saveErrorRef.current?.focus();
+  }, [saveError]);
   const requestedCustomerId = searchParams.get('customerId') || '';
+  const requestedCustomerExists = customers.some((customer) => customer.id === requestedCustomerId);
+  const selectCustomer = (customerId: string) => {
+    setSelectedCustomerId(customerId);
+    setMobileDetailsOpen(true);
+    if (requestedCustomerId === customerId) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('customerId', customerId);
+    setSearchParams(next);
+  };
+
+  useEffect(() => {
+    if (requestedCustomerId && requestedCustomerExists) {
+      setMobileDetailsOpen(true);
+    }
+  }, [requestedCustomerExists, requestedCustomerId]);
 
   useEffect(() => {
     if (!customers.length) {
@@ -339,12 +373,14 @@ export default function CustomersPage() {
   ).length;
 
   const openCreate = () => {
+    setSaveError(null);
     setEditingCustomer(null);
     setFormData(emptyForm);
     setDialogOpen(true);
   };
 
   const openEdit = (customer: CustomerRecord) => {
+    setSaveError(null);
     setEditingCustomer(customer);
     setFormData({
       ...emptyForm,
@@ -382,6 +418,9 @@ export default function CustomersPage() {
   };
 
   const handleSubmit = async () => {
+    if (saveInFlight.current) return;
+    saveInFlight.current = true;
+    setSaveError(null);
     const payload: CustomerFormInput = {
       name: formData.name,
       phone: formData.phone,
@@ -401,12 +440,23 @@ export default function CustomersPage() {
       setDialogOpen(false);
       setNotice(editingCustomer ? 'Customer updated.' : 'Customer created.');
     } catch (error) {
-      console.error('Failed to save customer', getCustomerErrorMessage(error));
+      setSaveError(getCustomerErrorMessage(error));
+    } finally {
+      saveInFlight.current = false;
     }
   };
 
   if (loading) {
     return <LoadingState label="Loading customers..." minHeight="50vh" />;
+  }
+
+  if (customersQuery.isError || jobsQuery.isError) {
+    return (
+      <Stack spacing={1.25} sx={{ maxWidth: 640, py: 4 }}>
+        <Alert severity="error">Unable to load customers and related jobs. No customer counts are shown while this data is unavailable.</Alert>
+        <Button variant="outlined" onClick={() => { void Promise.all([customersQuery.refetch(), jobsQuery.refetch()]); }}>Retry</Button>
+      </Stack>
+    );
   }
 
   return (
@@ -419,15 +469,14 @@ export default function CustomersPage() {
       ) : null}
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', xl: 'minmax(0, 1fr) 480px' }, gap: 1.5 }}>
         <Box sx={{ minWidth: 0 }}>
-          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.75 }}>
+          <Stack className="workspace-toolbar" direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.75 }}>
             <Stack direction="row" spacing={1.1}>
               <Button variant="contained" startIcon={<AddOutlined />} onClick={openCreate}>Add Customer</Button>
               <Button variant="outlined" startIcon={<DownloadOutlined />} onClick={() => setImportDialogOpen(true)}>Import</Button>
-              <Button variant="outlined" onClick={() => setNotice('Segments are grouped from each customer industry field.')}>Segments ▾</Button>
             </Stack>
           </Stack>
 
-          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(4, 1fr)' }, gap: 1.3, mb: 1.55 }}>
+          <Box className="workspace-metrics">
             <MetricCard icon={<TrackChangesOutlined />} label="Completed Jobs" value={`${completedCustomerJobs}`} footer="Live job status" tone={trovanColors.semantic.success} />
             <MetricCard icon={<LocalShippingOutlined />} label="Customer Jobs" value={`${jobs.length}`} footer="Open and historical jobs" />
             <MetricCard icon={<AccessTimeOutlined />} label="Customers" value={`${customers.length}`} footer="Loaded customer records" tone={trovanColors.semantic.warning} />
@@ -435,7 +484,7 @@ export default function CustomersPage() {
           </Box>
 
           <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mb: 1.2 }}>
-            <Typography sx={{ fontSize: 13, fontWeight: 850, mr: 0.4 }}>Segments</Typography>
+            <Typography sx={{ fontSize: 13, fontWeight: 600, mr: 0.4 }}>Business name</Typography>
             {segmentLabels.map((label) => (
               <Button
                 key={label}
@@ -454,7 +503,6 @@ export default function CustomersPage() {
                 {label}
               </Button>
             ))}
-            <Button variant="text" size="small" onClick={openCreate}>+ Add Segment</Button>
             <Box sx={{ flex: 1 }} />
             <Button
               variant="text"
@@ -467,7 +515,6 @@ export default function CustomersPage() {
             >
               Clear
             </Button>
-            <Button variant="text" size="small" onClick={() => setNotice('Customer view saved for this session.')}>Save View</Button>
           </Stack>
 
           <PrototypePanel>
@@ -480,16 +527,15 @@ export default function CustomersPage() {
                 sx={{ flex: 1, '& .MuiOutlinedInput-root': { height: 36, borderRadius: '9px' } }}
                 InputProps={{ startAdornment: <SearchOutlined sx={{ mr: 1, color: 'text.secondary', fontSize: 18 }} /> }}
               />
-              <Button variant="outlined" size="small" onClick={() => setNotice('Industry filtering is controlled by the segment chips above.')}>Industry ▾</Button>
-              <Button variant="outlined" size="small" onClick={() => setNotice('All loaded customer records are active in this workspace.')}>Status ▾</Button>
-              <Button variant="outlined" size="small" startIcon={<FilterListOutlined />} onClick={() => setNotice('Use search plus segment chips for the current customer data fields.')}>More Filters</Button>
             </Stack>
             <TableContainer>
               <Table size="small">
                 <TableHead>
                   <TableRow>
-                    {['Customer Name', 'Locations', 'Industry', 'Open Jobs', 'SLA / Service Level', 'Last Delivery', 'Revenue', 'Status', 'Actions'].map((label) => (
-                      <TableCell key={label}>{label}</TableCell>
+                    {['Customer', 'Business name', 'Open jobs', 'Completion', 'Last job activity', 'Actions'].map((label) => (
+                      <TableCell key={label} sx={{ display: ['Business name', 'Open jobs', 'Completion', 'Last job activity'].includes(label) ? { xs: 'none', md: 'table-cell' } : 'table-cell' }}>
+                        {label}
+                      </TableCell>
                     ))}
                   </TableRow>
                 </TableHead>
@@ -497,7 +543,6 @@ export default function CustomersPage() {
                   {visibleCustomers.map((customer, index) => {
                     const selected = customer.id === selectedCustomer?.id;
                     const customerJobs = jobsByCustomer.get(customer.id) ?? [];
-                    const locations = customer.defaultAddress || customer.address ? 1 : 0;
                     const openJobs = customerJobs.filter((job) =>
                       !['completed', 'delivered', 'cancelled'].includes(String(job.status || '').toLowerCase()),
                     ).length;
@@ -519,11 +564,12 @@ export default function CustomersPage() {
                         selected={selected}
                         tabIndex={0}
                         aria-label={`Select customer ${customer.name}`}
-                        onClick={() => setSelectedCustomerId(customer.id)}
+                        onClick={() => selectCustomer(customer.id)}
                         onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) return;
                           if (event.key === 'Enter' || event.key === ' ') {
                             event.preventDefault();
-                            setSelectedCustomerId(customer.id);
+                            selectCustomer(customer.id);
                           }
                         }}
                         sx={{
@@ -539,25 +585,18 @@ export default function CustomersPage() {
                           <Stack direction="row" spacing={1} alignItems="center">
                             <CustomerBadge name={customer.name} index={index} />
                             <Box>
-                              <Typography sx={{ fontSize: 12, fontWeight: 900 }}>{customer.name}</Typography>
+                              <Typography sx={{ fontSize: 12, fontWeight: 600 }}>{customer.name}</Typography>
                               <Typography sx={{ fontSize: 11, color: 'text.secondary' }}>{customer.id}</Typography>
                             </Box>
                           </Stack>
                         </TableCell>
-                        <TableCell>{locations}</TableCell>
-                        <TableCell>{customer.businessName || '—'} </TableCell>
-                        <TableCell sx={{ color: openJobs > 8 ? trovanColors.semantic.danger : trovanColors.semantic.blue, fontWeight: 800 }}>{openJobs}</TableCell>
-                        <TableCell>
-                          <Typography sx={{ fontSize: 12, fontWeight: 800 }}>{customerJobs.length ? `${completionRate}% completed` : 'No jobs'}</Typography>
-                          <LinearProgress variant="determinate" value={completionRate} sx={{ mt: 0.45, height: 5, borderRadius: 99 }} />
+                        <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>{customer.businessName || '—'} </TableCell>
+                        <TableCell sx={{ display: { xs: 'none', md: 'table-cell' }, color: openJobs > 8 ? trovanColors.semantic.danger : trovanColors.semantic.blue, fontWeight: 600 }}>{openJobs}</TableCell>
+                        <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>
+                          <Typography sx={{ fontSize: 12, fontWeight: 600 }}>{customerJobs.length ? `${completionRate}% completed` : 'No jobs'}</Typography>
+                          {customerJobs.length ? <LinearProgress aria-label={`${customer.name} job completion`} variant="determinate" value={completionRate} sx={{ mt: 0.45, height: 5, borderRadius: 99 }} /> : null}
                         </TableCell>
-                        <TableCell>
-                          {lastJobDate
-                            ? new Date(lastJobDate).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
-                            : '—'}
-                        </TableCell>
-                        <TableCell>—</TableCell>
-                        <TableCell><Box component="span" sx={{ color: trovanColors.semantic.success, fontWeight: 800 }}>• Active</Box></TableCell>
+                        <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>{lastJobDate ? new Date(lastJobDate).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—'}</TableCell>
                         <TableCell>
                           <IconButton
                             size="small"
@@ -576,29 +615,16 @@ export default function CustomersPage() {
                 </TableBody>
               </Table>
             </TableContainer>
-            <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ px: 1.5, py: 1.15, borderTop: '1px solid', borderColor: 'divider' }}>
+            <Stack direction={{ xs: 'column', sm: 'row' }} alignItems={{ xs: 'flex-start', sm: 'center' }} justifyContent="space-between" spacing={0.35} sx={{ px: 1.5, py: 1.15, borderTop: '1px solid', borderColor: 'divider' }}>
               <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>
                 Showing 1 to {visibleCustomers.length} of {Math.max(customers.length, visibleCustomers.length)} customers
               </Typography>
-              <Stack direction="row" spacing={1} alignItems="center">
-                {[1, 2, 3].map((page) => (
-                  <Button
-                    key={page}
-                    variant={page === 1 ? 'outlined' : 'text'}
-                    size="small"
-                    sx={{ minWidth: 31 }}
-                    onClick={() => setNotice(page === 1 ? 'Already on the current customer page.' : 'Additional pages load when the customer dataset exceeds the current page size.')}
-                  >
-                    {page}
-                  </Button>
-                ))}
-                <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>10 / page</Typography>
-              </Stack>
+              <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>All matching customers are shown.</Typography>
             </Stack>
           </PrototypePanel>
         </Box>
 
-        <PrototypePanel sx={{ minHeight: 720 }}>
+        <CustomerDetailSurface compact={compactDetails} open={mobileDetailsOpen} onClose={() => setMobileDetailsOpen(false)}>
           {selectedCustomer ? (
             <>
               <Stack direction="row" spacing={1.5} alignItems="center" sx={{ p: 2, pb: 1.2 }}>
@@ -606,10 +632,9 @@ export default function CustomersPage() {
                   <ShoppingCartOutlined />
                 </Box>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <Typography sx={{ fontSize: 20, fontWeight: 900 }}>{selectedCustomer.name}</Typography>
+                  <Typography sx={{ fontSize: 20, fontWeight: 600 }}>{selectedCustomer.name}</Typography>
                   <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>{selectedCustomer.id} • {selectedCustomer.businessName || 'Customer'}</Typography>
                 </Box>
-                <Button size="small" sx={{ bgcolor: alpha(trovanColors.semantic.success, 0.12), color: trovanColors.semantic.success }} onClick={() => setNotice(`${selectedCustomer.name} is active.`)}>• Active</Button>
                 <IconButton size="small" aria-label="Edit customer" onClick={() => openEdit(selectedCustomer)}><EditOutlined fontSize="small" /></IconButton>
               </Stack>
 
@@ -622,92 +647,63 @@ export default function CustomersPage() {
                 ].map(([value, label]) => {
                   return (
                     <Box key={label} sx={{ border: '1px solid', borderColor: 'divider', borderRadius: '9px', p: 1, textAlign: 'center', bgcolor: softSurface }}>
-                      <Typography sx={{ fontSize: 15, fontWeight: 900 }}>{value}</Typography>
+                      <Typography sx={{ fontSize: 15, fontWeight: 600 }}>{value}</Typography>
                       <Typography sx={{ fontSize: 10, color: 'text.secondary' }}>{label}</Typography>
                     </Box>
                   );
                 })}
               </Box>
 
-              <Tabs value={detailTab} onChange={(_, value) => setDetailTab(value)} sx={{ px: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
+              <Tabs variant="scrollable" scrollButtons="auto" value={detailTab} onChange={(_, value) => setDetailTab(value)} sx={{ px: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
                 <Tab label="Overview" />
                 <Tab label={`Locations (${selectedCustomer.defaultAddress || selectedCustomer.address ? 1 : 0})`} />
                 <Tab label={`Contacts (${Number(Boolean(selectedCustomer.email)) + Number(Boolean(selectedCustomer.phone))})`} />
                 <Tab label="Jobs" />
-                <Tab label="History" />
               </Tabs>
 
-              <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.5, p: 2 }}>
-                <Box>
-                  <Typography sx={{ fontWeight: 900, mb: 1 }}>Company Summary</Typography>
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 1.5, p: 2 }}>
+                {detailTab === 0 ? <Box>
+                  <Typography sx={{ fontWeight: 600, mb: 1 }}>Company Summary</Typography>
                   <Typography sx={{ fontSize: 13, color: 'text.secondary', lineHeight: 1.55 }}>
-                    {selectedCustomer.notes || 'Regional grocery chain with service locations, daily delivery windows, and routing-specific access requirements.'}
+                    {selectedCustomer.notes || 'No company notes recorded.'}
                   </Typography>
-                  <Typography sx={{ fontWeight: 900, mt: 2, mb: 1 }}>Key Contacts</Typography>
+                  <Typography sx={{ fontWeight: 600, mt: 2, mb: 1 }}>Delivery rules</Typography>
+                  <Typography sx={{ fontSize: 13, color: 'text.secondary', lineHeight: 1.55 }}>{selectedCustomer.exceptions || 'No customer rules saved.'}</Typography>
+                </Box> : null}
+                {detailTab === 1 ? <Box>
+                  <Typography sx={{ fontWeight: 600, mb: 1 }}>Service address</Typography>
+                  <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>{selectedCustomer.defaultAddress || selectedCustomer.address || 'No address saved.'}</Typography>
+                  <Typography sx={{ mt: 1.2, fontSize: 12, color: 'text.secondary' }}>Customer records do not include service-area geometry, so this workspace does not show an unrelated fleet map here.</Typography>
+                </Box> : null}
+                {detailTab === 2 ? <Box>
+                  <Typography sx={{ fontWeight: 600, mb: 1 }}>Contact methods</Typography>
                   {[
-                    selectedCustomer.email ? [selectedCustomer.name, 'Email', selectedCustomer.email] : null,
-                    selectedCustomer.phone ? [selectedCustomer.name, 'Phone', selectedCustomer.phone] : null,
-                  ].filter((item): item is string[] => Boolean(item)).map(([name, title, detail]) => (
-                    <Stack key={`${title}-${detail}`} direction="row" spacing={1} alignItems="center" sx={{ mb: 1.4 }}>
-                      <Avatar sx={{ width: 34, height: 34, bgcolor: trovanColors.copper[500] }}>{name.slice(0, 1)}</Avatar>
-                      <Box sx={{ flex: 1 }}>
-                        <Typography sx={{ fontSize: 12, fontWeight: 850 }}>{name}</Typography>
-                        <Typography sx={{ fontSize: 11, color: 'text.secondary' }}>{title}</Typography>
-                        <Typography sx={{ fontSize: 11, color: trovanColors.copper[600] }}>{detail}</Typography>
-                      </Box>
-                      <EmailOutlined sx={{ fontSize: 16, color: trovanColors.copper[600] }} />
-                      <PhoneOutlined sx={{ fontSize: 16, color: trovanColors.copper[600] }} />
+                    selectedCustomer.email ? ['Email', selectedCustomer.email] : null,
+                    selectedCustomer.phone ? ['Phone', selectedCustomer.phone] : null,
+                  ].filter((item): item is string[] => Boolean(item)).map(([title, detail]) => (
+                    <Stack key={`${title}-${detail}`} direction="row" spacing={1} alignItems="center" sx={{ mb: 1.2 }}>
+                      {title === 'Email' ? <EmailOutlined sx={{ color: trovanColors.copper[600] }} /> : <PhoneOutlined sx={{ color: trovanColors.copper[600] }} />}
+                      <Box><Typography sx={{ fontSize: 12, fontWeight: 600 }}>{title}</Typography><Typography sx={{ fontSize: 12, color: 'text.secondary' }}>{detail}</Typography></Box>
                     </Stack>
                   ))}
-                  {!selectedCustomer.email && !selectedCustomer.phone ? (
-                    <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>No contact methods saved.</Typography>
-                  ) : null}
-                </Box>
-                <Box>
-                  <Typography sx={{ fontWeight: 900, mb: 1 }}>Service Area</Typography>
-                  <Box sx={{ borderRadius: '9px', border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-                    <LiveRouteMapPanel
-                      routes={routes}
-                      vehicles={vehicles}
-                      drivers={drivers}
-                      height={222}
-                      showLegend={false}
-                      emptyTitle="No service-area geometry"
-                      emptyBody="Customer records do not include geocoded service areas yet."
-                    />
-                  </Box>
-                </Box>
-              </Box>
-
-              <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.2, px: 2, pb: 2 }}>
-                {[
-                  [Inventory2Outlined, 'Service Address', selectedCustomer.defaultAddress || selectedCustomer.address || 'No address saved'],
-                  [AccessTimeOutlined, 'Delivery Rules', selectedCustomer.exceptions || 'No customer rules saved'],
-                  [LocalShippingOutlined, 'Related Jobs', `${selectedCustomerJobs.length} related jobs`],
-                  [LockOutlined, 'Notes', selectedCustomer.notes || 'No notes saved'],
-                ].map(([Icon, title, body]) => {
-                  const TileIcon = Icon as typeof Inventory2Outlined;
-                  return (
-                    <Box key={String(title)} sx={{ border: '1px solid', borderColor: 'divider', borderRadius: '10px', p: 1.35, bgcolor: softSurface }}>
-                      <Stack direction="row" spacing={0.8} alignItems="center" sx={{ mb: 0.65 }}>
-                        <TileIcon sx={{ fontSize: 17, color: trovanColors.copper[600] }} />
-                        <Typography sx={{ fontSize: 12, fontWeight: 900 }}>{String(title)}</Typography>
-                      </Stack>
-                      <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>{String(body)}</Typography>
-                    </Box>
-                  );
-                })}
+                  {!selectedCustomer.email && !selectedCustomer.phone ? <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>No contact methods saved.</Typography> : null}
+                </Box> : null}
+                {detailTab === 3 ? <Stack spacing={1}>
+                  <Typography sx={{ fontWeight: 600 }}>Related jobs</Typography>
+                  {selectedCustomerJobs.length ? selectedCustomerJobs.map((job) => <Box key={job.id} sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1.25, p: 1.2 }}><Typography sx={{ fontSize: 12, fontWeight: 700 }}>{job.id}</Typography><Typography sx={{ fontSize: 12, color: 'text.secondary' }}>{job.deliveryAddress || 'Address pending'} · {String(job.status || 'Unknown').replace(/_/g, ' ')}</Typography></Box>) : <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>No related jobs are loaded for this customer.</Typography>}
+                </Stack> : null}
               </Box>
             </>
           ) : (
             <Typography sx={{ p: 2, color: 'text.secondary' }}>No customer selected.</Typography>
           )}
-        </PrototypePanel>
+        </CustomerDetailSurface>
       </Box>
 
-      <Dialog open={dialogOpen} onClose={() => setDialogOpen(false)} fullWidth maxWidth="md">
-        <DialogTitle>{editingCustomer ? 'Edit Customer' : 'Add Customer'}</DialogTitle>
-        <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }}>
+      <Dialog open={dialogOpen} onClose={closeCustomerEditor} fullWidth maxWidth="md" aria-labelledby="customer-editor-title">
+        <DialogTitle id="customer-editor-title">{editingCustomer ? 'Edit Customer' : 'Add Customer'}</DialogTitle>
+        <DialogContent sx={{ display: 'grid', gap: 2, '&.MuiDialogContent-root': { pt: 2 } }}>
+          {saveError ? <Alert severity="error" tabIndex={-1} ref={saveErrorRef}>{saveError}</Alert> : null}
           <Grid container spacing={2}>
             <Grid item xs={12} md={6}><TextField label="Customer name" value={formData.name} onChange={(event) => setFormData((current) => ({ ...current, name: event.target.value }))} fullWidth /></Grid>
             <Grid item xs={12} md={6}><TextField label="Business name" value={formData.businessName} onChange={(event) => setFormData((current) => ({ ...current, businessName: event.target.value }))} fullWidth /></Grid>
@@ -721,8 +717,8 @@ export default function CustomersPage() {
           </Grid>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setDialogOpen(false)}>Cancel</Button>
-          <Button variant="contained" onClick={() => void handleSubmit()}>Save Customer</Button>
+          <Button disabled={savingCustomer} onClick={closeCustomerEditor}>Cancel</Button>
+          <Button variant="contained" disabled={savingCustomer} onClick={() => void handleSubmit()}>{savingCustomer ? 'Saving…' : 'Save Customer'}</Button>
         </DialogActions>
       </Dialog>
 

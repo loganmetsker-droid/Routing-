@@ -1,4 +1,4 @@
-import { Column, CreateDateColumn, Entity, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
+import { Column, CreateDateColumn, Entity, PrimaryGeneratedColumn, UpdateDateColumn, VersionColumn } from 'typeorm';
 
 export type DispatchExceptionStatus = 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED';
 
@@ -24,6 +24,9 @@ export class DispatchException {
 
   @Column({ type: 'varchar', length: 24, default: 'OPEN' })
   status: DispatchExceptionStatus;
+
+  @VersionColumn({ type: 'int', default: 1 })
+  revision: number;
 
   @Column({ type: 'jsonb', default: () => "'{}'::jsonb" })
   details: Record<string, unknown>;

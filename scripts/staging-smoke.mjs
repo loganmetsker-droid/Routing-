@@ -1,11 +1,25 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
+  requireApiList,
+  requireStaffOrganizationPage,
+  validateDriverIdentity,
+  optimizerOrganizationHeader,
+  validateMonitoringAcknowledgement,
+  sanitizeEvidenceUrl,
+  stagingFixtureOrganizationConfig,
   validateRoutingProvenance,
+  validateRoutingReadiness,
   validateTenantIdentities,
+  validateStagingFixtureIdentities,
 } from './staging-smoke-contracts.mjs';
-import { runR2RecoveryExercise } from './r2-recovery-smoke.mjs';
+import { runR2RoundtripExercise } from './r2-recovery-smoke.mjs';
 import { createStripeClientAndRun } from './stripe-assisted-pilot-smoke.mjs';
+import { makeReleaseFetch } from './protected-staging-fetch.mjs';
+import { runStagingSocketChecks } from './staging-socket-smoke.mjs';
+import { matchesStagingLeadDelivery, probeWebsiteLeadIntake } from './staging-website-lead-smoke.mjs';
+import { checkStrictStagingSmokeInputs, stagingProviderInputs } from './staging-smoke-preflight.mjs';
 
 const artifactDir =
   process.env.STAGING_SMOKE_DIR ||
@@ -15,6 +29,7 @@ const requireProviderChecks =
   process.env.STAGING_REQUIRE_PROVIDER_CHECKS !== 'false';
 
 const checks = [];
+let releaseFetch;
 
 function normalizeUrl(value) {
   return String(value || '').trim().replace(/\/+$/, '');
@@ -51,9 +66,9 @@ function sanitize(value) {
 
 function record(name, status, detail = {}) {
   checks.push({
+    ...detail,
     name,
     status,
-    ...detail,
   });
 }
 
@@ -71,7 +86,7 @@ function requireEnv(name) {
       reason: 'missing required staging smoke environment variable',
     });
   } else {
-    record(`env:${name}`, 'pass', { value: redact(value) });
+    record(`env:${name}`, 'pass');
   }
   return value;
 }
@@ -81,7 +96,6 @@ function requireEnvValue(name, expected) {
   if (value && value.toLowerCase() !== expected.toLowerCase()) {
     record(`env:${name}:expected-value`, 'fail', {
       reason: `expected ${expected} for the assisted-pilot staging profile`,
-      actual: value,
     });
   } else if (value) {
     record(`env:${name}:expected-value`, 'pass', { expected });
@@ -94,7 +108,10 @@ function authHeaders(token) {
 }
 
 async function fetchText(url, init = {}) {
-  const response = await fetch(url, init);
+  const response = await releaseFetch(url, {
+    ...init,
+    signal: init.signal || AbortSignal.timeout(10_000),
+  });
   const body = await response.text();
   return { response, body };
 }
@@ -116,17 +133,16 @@ async function expectStatus(name, url, expected, init = {}) {
     const expectedStatuses = Array.isArray(expected) ? expected : [expected];
     if (!expectedStatuses.includes(response.status)) {
       throw new Error(
-        `expected HTTP ${expectedStatuses.join('/')} but received ${response.status}: ${body.slice(0, 300)}`,
+        `expected HTTP ${expectedStatuses.join('/')} but received ${response.status}`,
       );
     }
     record(name, 'pass', {
-      url,
-      status: response.status,
-      body: json ? sanitize(json) : undefined,
+      url: sanitizeEvidenceUrl(url),
+      httpStatus: response.status,
     });
     return { response, body, json };
   } catch (error) {
-    fail(name, error, { url });
+    fail(name, error, { url: sanitizeEvidenceUrl(url) });
     return null;
   }
 }
@@ -153,100 +169,44 @@ async function probeFrontend(frontendUrl) {
 
 async function probeBackendHealth(backendUrl) {
   await expectStatus('backend:/health', `${backendUrl}/health`, 200);
-  await expectStatus('backend:/health/runtime', `${backendUrl}/health/runtime`, 200);
+  await expectStatus('backend:/api/health/runtime', `${backendUrl}/api/health/runtime`, 200);
   await expectStatus(
-    'backend:/health/readiness',
-    `${backendUrl}/health/readiness`,
+    'backend:/api/health/readiness',
+    `${backendUrl}/api/health/readiness`,
     200,
   );
 }
 
-async function probeLeadIntake(backendUrl, authToken) {
-  const workEmail = `staging-smoke-${Date.now()}@example.com`;
-  const created = await expectStatus(
-    'lead-intake:create-and-persist',
-    `${backendUrl}/api/marketing-leads`,
-    201,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Staging Smoke',
-        workEmail,
-        company: 'Trovan Staging Verification',
-        fleetSize: '5–15',
-        requestType: 'Book demo',
-        notes: 'Automated staging lead-intake verification. Safe to close.',
-        source: 'staging-smoke',
-        pagePath: '/pricing',
-      }),
-    },
-  );
-  if (!created || !authToken) return;
-
-  const leadId = created.json?.data?.id || created.json?.id;
-  if (!leadId) {
-    record('lead-intake:receipt-id', 'fail', {
-      reason: 'lead creation response did not include a durable lead id',
+async function probeLeadThrottling(backendUrl) {
+  if (env('STAGING_LEAD_THROTTLE_EXERCISE') !== 'true') {
+    record('lead-intake:legacy-api-throttle', partialMode ? 'skip' : 'fail', {
+      reason: 'set STAGING_LEAD_THROTTLE_EXERCISE=true to run the bounded honeypot-only rate-limit check',
     });
     return;
   }
-  record('lead-intake:receipt-id', 'pass', { leadId });
-
-  const listed = await expectStatus(
-    'lead-intake:operator-queue',
-    `${backendUrl}/api/marketing-leads?status=new`,
-    200,
-    { headers: authHeaders(authToken) },
-  );
-  const leads = listed?.json?.data?.leads || listed?.json?.leads || [];
-  const persistedLead = Array.isArray(leads)
-    ? leads.find((lead) => lead.id === leadId && lead.workEmail === workEmail)
-    : null;
-  if (!persistedLead) {
-    record('lead-intake:durable-readback', 'fail', {
-      reason: 'created lead was not visible in the authenticated operator queue',
-      leadId,
-    });
-    return;
+  let throttled = false;
+  for (let attempt = 0; attempt < 7; attempt += 1) {
+    try {
+      const response = await releaseFetch(`${backendUrl}/api/marketing-leads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Staging throttle probe', workEmail: `throttle-${randomUUID()}@example.com`,
+          company: 'Trovan Staging Verification', fleetSize: '5–15', requestType: 'Book demo',
+          website: 'https://honeypot.invalid',
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      await response.arrayBuffer();
+      if (response.status === 429) { throttled = true; break; }
+      if (response.status !== 201) throw new Error(`expected HTTP 201 or 429 but received ${response.status}`);
+    } catch (error) {
+      fail('lead-intake:legacy-api-throttle', error);
+      return;
+    }
   }
-  record('lead-intake:durable-readback', 'pass', { leadId });
-  if (persistedLead.notificationStatus !== 'sent') {
-    record('lead-intake:postmark-api-accepted', 'fail', {
-      reason: 'persisted lead does not prove Postmark accepted the operator email',
-      leadId,
-      notificationStatus: persistedLead.notificationStatus,
-    });
-  } else {
-    record('lead-intake:postmark-api-accepted', 'pass', { leadId });
-  }
-  const postmarkMessageId = persistedLead.notificationMessageId;
-  if (!postmarkMessageId) {
-    record('lead-intake:postmark-message-id', 'fail', {
-      reason: 'lead notification did not persist the Postmark message id',
-      leadId,
-    });
-  } else {
-    record('lead-intake:postmark-message-id', 'pass', {
-      leadId,
-      messageId: postmarkMessageId,
-    });
-    await probePostmarkDelivery(postmarkMessageId);
-  }
-
-  await expectStatus(
-    'lead-intake:close-smoke-record',
-    `${backendUrl}/api/marketing-leads/${leadId}`,
-    200,
-    {
-      method: 'PATCH',
-      headers: {
-        ...authHeaders(authToken),
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ status: 'closed' }),
-    },
-  );
+  if (throttled) record('lead-intake:legacy-api-throttle', 'pass', { evidence: 'Nest honeypot submissions were rate limited; this does not exercise the public Worker' });
+  else record('lead-intake:legacy-api-throttle', 'fail', { reason: 'seven Nest honeypot submissions did not trigger HTTP 429' });
 }
 
 function postmarkHeaders() {
@@ -257,7 +217,7 @@ function postmarkHeaders() {
   };
 }
 
-async function probePostmarkDelivery(messageId) {
+async function probePostmarkDelivery(messageId, expected) {
   let delivered = false;
   let lastStatus = 'unknown';
   for (let attempt = 0; attempt < 20 && !delivered; attempt += 1) {
@@ -267,8 +227,7 @@ async function probePostmarkDelivery(messageId) {
         { headers: postmarkHeaders() },
       );
       lastStatus = result.json?.Status || lastStatus;
-      delivered = Array.isArray(result.json?.MessageEvents) &&
-        result.json.MessageEvents.some((event) => event?.Type === 'Delivered');
+      delivered = result.response.ok && matchesStagingLeadDelivery(result.json, messageId, expected);
     } catch {
       // Delivery activity is eventually consistent.
     }
@@ -278,7 +237,7 @@ async function probePostmarkDelivery(messageId) {
     record('lead-intake:postmark-delivered', 'pass', { messageId });
   } else {
     record('lead-intake:postmark-delivered', 'fail', {
-      reason: 'Postmark did not report a Delivered event within the bounded window',
+      reason: 'Postmark did not report delivery matching the exact receipt and verified inbox within the bounded window',
       messageId,
       lastStatus,
     });
@@ -294,11 +253,17 @@ function webhookIdentity(value) {
   }
 }
 
-async function probePostmarkBounce(backendUrl, authToken) {
+async function probePostmarkBounce(backendUrl, operatorAuthToken) {
   const token = env('POSTMARK_SERVER_TOKEN');
   const from = env('POSTMARK_FROM_EMAIL') || env('LEAD_INTAKE_FROM_EMAIL');
   const bounceHookUrl = env('POSTMARK_BOUNCE_WEBHOOK_URL');
-  if (!token || !from || !bounceHookUrl || !authToken) return;
+  if (!token || !from || !bounceHookUrl) return;
+  if (!operatorAuthToken) {
+    record('postmark:bounce-operator-readback', partialMode ? 'skip' : 'fail', {
+      reason: 'STAGING_OPERATOR_AUTH_TOKEN is required for Trovan-only bounce readback',
+    });
+    return;
+  }
   if (token === 'POSTMARK_API_TEST') {
     record('postmark:bounce-live-test-server', 'fail', {
       reason: 'POSTMARK_API_TEST cannot prove delivery or bounce webhooks',
@@ -380,7 +345,7 @@ async function probePostmarkBounce(backendUrl, authToken) {
     try {
       const readback = await fetchJson(
         `${backendUrl}/api/marketing-leads/postmark/bounces?messageId=${encodeURIComponent(messageId)}`,
-        { headers: authHeaders(authToken) },
+        { headers: authHeaders(operatorAuthToken) },
       );
       const bounces =
         readback.json?.data?.items ||
@@ -430,7 +395,7 @@ async function probeSecurityBasics(backendUrl, metricsToken) {
       throw new Error('strict CORS echoed an untrusted origin');
     }
     record('security:cors-rejects-untrusted-origin', 'pass', {
-      status: response.status,
+      httpStatus: response.status,
       accessControlAllowOrigin: allowedOrigin,
     });
   } catch (error) {
@@ -537,8 +502,10 @@ async function probeErrorMonitoring(backendUrl, authToken) {
   const resolvedAckUrl = acknowledgementUrl.includes('{eventId}')
     ? acknowledgementUrl.replace('{eventId}', encodeURIComponent(eventId))
     : acknowledgementUrl;
+  // This checks the disposable receiver transport only. The named launch owner
+  // acknowledges a separate alert during the private operations exercise.
   const acknowledgement = await expectStatus(
-    'monitoring:owner-acknowledgement',
+    'monitoring:automated-receiver-acknowledgement',
     resolvedAckUrl,
     [200, 201],
     {
@@ -550,27 +517,26 @@ async function probeErrorMonitoring(backendUrl, authToken) {
       body: JSON.stringify({
         eventId,
         acknowledgedBy: 'trovan-launch-smoke',
-        note: 'Automated staging launch alert acknowledgement.',
+        note: 'Automated staging receiver check only; not an owner acknowledgement.',
       }),
     },
   );
   const acknowledgementBody = acknowledgement?.json?.data || acknowledgement?.json;
-  if (
-    acknowledgement &&
-    acknowledgementBody?.eventId !== eventId &&
-    acknowledgementBody?.acknowledged !== true
-  ) {
-    record('monitoring:acknowledgement-correlation', 'fail', {
-      reason: 'receiver acknowledgement was not correlated to the test event',
-      eventId,
-      body: sanitize(acknowledgementBody),
-    });
-  } else if (acknowledgement) {
-    record('monitoring:acknowledgement-correlation', 'pass', { eventId });
+  if (acknowledgement) {
+    try {
+      validateMonitoringAcknowledgement(acknowledgementBody, eventId);
+      record('monitoring:automated-receiver-acknowledgement-correlation', 'pass', { eventId });
+    } catch (error) {
+      record('monitoring:automated-receiver-acknowledgement-correlation', 'fail', {
+        reason: error instanceof Error ? error.message : 'receiver acknowledgement was not correlated to the test event',
+        eventId,
+        body: sanitize(acknowledgementBody),
+      });
+    }
   }
 }
 
-async function probeR2Recovery() {
+async function probeR2Roundtrip() {
   const endpoint = env('R2_ENDPOINT');
   const bucket = env('R2_BUCKET');
   const accessKeyId = env('R2_ACCESS_KEY_ID');
@@ -578,15 +544,15 @@ async function probeR2Recovery() {
   if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) return;
 
   try {
-    const result = await runR2RecoveryExercise({
+    const result = await runR2RoundtripExercise({
       endpoint,
       bucket,
       accessKeyId,
       secretAccessKey,
     });
-    record('storage:r2-byte-verified-recovery', 'pass', result);
+    record('storage:r2-byte-roundtrip', 'pass', result);
   } catch (error) {
-    fail('storage:r2-byte-verified-recovery', error);
+    fail('storage:r2-byte-roundtrip', error);
   }
 }
 
@@ -608,6 +574,39 @@ async function probeStripeAssistedPilot() {
   } catch (error) {
     fail('billing:stripe-assisted-pilot-lifecycle', error);
   }
+}
+
+// Validate current server-backed sessions before any exercise can submit
+// leads, provision test billing, create API keys or modify proof objects.
+async function probeStagingFixtureBoundary(backendUrl, tokens) {
+  const { organizations } = stagingFixtureOrganizationConfig();
+  const users = Object.fromEntries(await Promise.all(
+    ['primary', 'second', 'driver', 'staff'].map(async (actor) => {
+      const result = await expectStatus(`auth:fixture-${actor}`, `${backendUrl}/api/auth/me`, 200, {
+        headers: authHeaders(tokens[actor]),
+      });
+      return [actor, result?.json?.data?.user || result?.json?.user];
+    }),
+  ));
+  const issues = validateStagingFixtureIdentities(users, organizations);
+  if (!issues.length) {
+    // /auth/me identifies the internal organization but does not prove the
+    // staff audience. Only the existing guard can confirm that authority.
+    const staff = await expectStatus('auth:fixture-staff-audience', `${backendUrl}/api/staff/organizations`, 200, {
+      headers: authHeaders(tokens.staff),
+    });
+    try {
+      requireStaffOrganizationPage(staff?.json, staff?.response.headers.get('cache-control'));
+    } catch {
+      issues.push('staff fixture did not pass the guarded organization list');
+    }
+    const expired = await expectStatus('auth:fixture-expired-denied', `${backendUrl}/api/auth/me`, 401, {
+      headers: authHeaders(tokens.expired),
+    });
+    if (!expired) issues.push('the expired staging fixture was not denied');
+  }
+  record('auth:staging-fixture-boundary', issues.length ? 'fail' : 'pass', issues.length ? { issues } : {});
+  return issues.length === 0;
 }
 
 async function probeAuthenticatedApi(backendUrl, authToken, secondOrgAuthToken) {
@@ -647,8 +646,53 @@ async function probeAuthenticatedApi(backendUrl, authToken, secondOrgAuthToken) 
 
   await probeWebhookSsrfRejection(backendUrl, authToken);
   await probeApiKeyLifecycle(backendUrl, authToken, secondOrgAuthToken);
-  await probeSocketNamespaces(backendUrl, authToken);
   return me;
+}
+
+async function probeDriverIsolation(backendUrl, driverAuthToken, primaryUser) {
+  if (!driverAuthToken) {
+    record('driver:identity', partialMode ? 'skip' : 'fail', {
+      reason: 'STAGING_DRIVER_AUTH_TOKEN is required for driver-isolation proof',
+    });
+    return;
+  }
+  const me = await expectStatus('driver:me', `${backendUrl}/api/auth/me`, 200, {
+    headers: authHeaders(driverAuthToken),
+  });
+  const driverUser = me?.json?.data?.user || me?.json?.user;
+  const issues = validateDriverIdentity(driverUser, primaryUser);
+  if (issues.length) {
+    record('driver:identity', 'fail', { issues });
+    return;
+  }
+  record('driver:identity', 'pass', {
+    organizationId: driverUser.organizationId,
+  });
+  for (const [name, route] of [
+    ['fleet-overview', '/api/tracking/overview'],
+    ['dispatch-board', '/api/dispatch/board'],
+    ['staff-organizations', '/api/staff/organizations'],
+    ['trovan-leads', '/api/marketing-leads'],
+  ]) {
+    await expectStatus(`driver:${name}-denied`, `${backendUrl}${route}`, 403, {
+      headers: authHeaders(driverAuthToken),
+    });
+  }
+}
+
+async function probeExpiredSession(backendUrl, expiredAuthToken) {
+  if (!expiredAuthToken) {
+    record('auth:expired-session-denied', partialMode || !requireProviderChecks ? 'skip' : 'fail', {
+      reason: 'STAGING_EXPIRED_AUTH_TOKEN is required for session-expiry proof',
+    });
+    return;
+  }
+  await expectStatus('auth:expired-session-denied', `${backendUrl}/api/auth/me`, 401, {
+    headers: authHeaders(expiredAuthToken),
+  });
+  await expectStatus('staff:expired-session-denied', `${backendUrl}/api/staff/organizations`, 401, {
+    headers: authHeaders(expiredAuthToken),
+  });
 }
 
 async function probeWebhookSsrfRejection(backendUrl, authToken) {
@@ -709,14 +753,19 @@ async function probeApiKeyLifecycle(backendUrl, authToken, secondOrgAuthToken) {
       200,
       { headers: authHeaders(secondOrgAuthToken) },
     );
-    const secondaryKeys =
-      secondaryList?.json?.data?.apiKeys || secondaryList?.json?.apiKeys || [];
-    if (Array.isArray(secondaryKeys) && secondaryKeys.some((key) => key?.id === apiKeyId)) {
+    try {
+      const secondaryKeys = requireApiList(secondaryList?.json, 'apiKeys');
+      if (secondaryKeys.some((key) => key?.id === apiKeyId)) {
       record('tenancy:cross-organization-list-denied', 'fail', {
         reason: 'secondary organization could list the primary organization API key',
       });
-    } else {
-      record('tenancy:cross-organization-list-denied', 'pass');
+      } else {
+        record('tenancy:cross-organization-list-denied', 'pass');
+      }
+    } catch {
+      record('tenancy:cross-organization-list-denied', 'fail', {
+        reason: 'secondary organization API key list could not be verified',
+      });
     }
     await expectStatus(
       'tenancy:cross-organization-revoke-denied',
@@ -747,68 +796,7 @@ async function probeApiKeyLifecycle(backendUrl, authToken, secondOrgAuthToken) {
   );
 }
 
-async function probeSocketNamespace(url, namespace, token, subscribeEvent) {
-  let io;
-  try {
-    ({ io } = await import('socket.io-client'));
-  } catch (error) {
-    record(`socket:${namespace}:dependency`, partialMode ? 'skip' : 'fail', {
-      reason: 'socket.io-client dependency could not be imported',
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return;
-  }
-
-  await new Promise((resolve) => {
-    const socket = io(`${url}/${namespace}`, {
-      auth: { token },
-      transports: ['websocket'],
-      timeout: 7000,
-      reconnection: false,
-    });
-    const done = (status, detail = {}) => {
-      socket.disconnect();
-      record(`socket:${namespace}`, status, detail);
-      resolve(undefined);
-    };
-    const timer = setTimeout(
-      () => done('fail', { reason: 'socket connection timed out' }),
-      9000,
-    );
-    socket.on('connect', () => {
-      socket.timeout(5000).emit(subscribeEvent, (error, response) => {
-        clearTimeout(timer);
-        if (error) {
-          done('fail', {
-            reason: `subscribe ack failed: ${error.message || String(error)}`,
-          });
-          return;
-        }
-        done('pass', { response });
-      });
-    });
-    socket.on('connect_error', (error) => {
-      clearTimeout(timer);
-      done('fail', { reason: error.message });
-    });
-    socket.on('error', (error) => {
-      clearTimeout(timer);
-      done('fail', {
-        reason:
-          typeof error === 'object' && error && 'message' in error
-            ? String(error.message)
-            : String(error),
-      });
-    });
-  });
-}
-
-async function probeSocketNamespaces(backendUrl, authToken) {
-  await probeSocketNamespace(backendUrl, 'dispatch', authToken, 'subscribe:routes');
-  await probeSocketNamespace(backendUrl, 'tracking', authToken, 'subscribe:locations');
-}
-
-async function probeRoutingService(routingServiceUrl) {
+async function probeRoutingService(routingServiceUrl, organizationId) {
   if (!routingServiceUrl) {
     record('routing-service:configured', partialMode ? 'skip' : 'fail', {
       reason: 'STAGING_ROUTING_SERVICE_URL or ROUTING_SERVICE_URL is required',
@@ -833,6 +821,11 @@ async function probeRoutingService(routingServiceUrl) {
 
   await expectStatus('routing-service:/health', `${routingUrl}/health`, 200);
   await expectStatus(
+    'routing-service:/health/readiness-rejects-anonymous',
+    `${routingUrl}/health/readiness`,
+    [401, 403],
+  );
+  await expectStatus(
     'routing-service:/optimize-rejects-anonymous',
     `${routingUrl}/optimize`,
     [401, 403],
@@ -848,6 +841,28 @@ async function probeRoutingService(routingServiceUrl) {
   );
   if (!routingToken) return;
 
+  const readiness = await expectStatus(
+    'routing-service:/health/readiness-authenticated',
+    `${routingUrl}/health/readiness`,
+    200,
+    { headers: { 'x-routing-service-token': routingToken } },
+  );
+  if (readiness) {
+    const issues = validateRoutingReadiness(readiness.json);
+    record('routing-service:road-matrix-readiness', issues.length ? 'fail' : 'pass', {
+      ...(issues.length ? { issues } : { matrixMode: readiness.json.matrixMode }),
+    });
+  }
+
+  let organizationHeader;
+  try {
+    organizationHeader = optimizerOrganizationHeader(organizationId);
+  } catch {
+    record('routing-service:verified-optimizer-organization', partialMode ? 'skip' : 'fail', {
+      reason: 'An authenticated synthetic staging tenant is required to run the optimizer',
+    });
+    return;
+  }
   const optimize = await expectStatus(
     'routing-service:/optimize-authenticated',
     `${routingUrl}/optimize`,
@@ -857,6 +872,7 @@ async function probeRoutingService(routingServiceUrl) {
       headers: {
         'Content-Type': 'application/json',
         'x-routing-service-token': routingToken,
+        ...organizationHeader,
       },
       body: JSON.stringify({
         plan_date: new Date().toISOString(),
@@ -935,45 +951,16 @@ function probeProviderEnv() {
     return;
   }
 
-  [
-    'WORKOS_TEST_EMAIL',
-    'WORKOS_TEST_PASSWORD',
-    'STAGING_EXPIRED_AUTH_TOKEN',
-    'WORKOS_CLIENT_ID',
-    'WORKOS_API_KEY',
-    'WORKOS_REDIRECT_URI',
-    'WORKOS_LOGOUT_REDIRECT_URI',
-    'METRICS_TOKEN',
-    'ROUTING_SERVICE_INTERNAL_TOKEN',
-    'ROUTING_MATRIX_BASE_URL',
-    'ROUTING_MATRIX_PROVIDER_LABEL',
-    'ROUTING_MATRIX_TOKEN',
-    'TROVAN_SOLVER_VERSION',
-    'GEOCODING_API_KEY',
-    'ERROR_MONITORING_WEBHOOK_URL',
-    'ERROR_MONITORING_WEBHOOK_TOKEN',
-    'ERROR_MONITORING_TEST_READBACK_URL',
-    'ERROR_MONITORING_TEST_ACK_URL',
-    'ACCESS_CODE_ENCRYPTION_KEY',
-    'ACCESS_CODE_KEY_VERSION',
-    'STRIPE_SECRET_KEY',
-    'STRIPE_WEBHOOK_SECRET',
-    'STRIPE_ALLOW_TEST_EXERCISE',
-    'STAGING_WEBHOOK_RECEIVER_URL',
-    'STAGING_SECOND_ORG_AUTH_TOKEN',
-    'POSTMARK_SERVER_TOKEN',
-    'POSTMARK_FROM_EMAIL',
-    'POSTMARK_BOUNCE_WEBHOOK_URL',
-    'POSTMARK_WEBHOOK_USERNAME',
-    'POSTMARK_WEBHOOK_PASSWORD',
-    'POSTMARK_BOUNCE_HASH_KEY',
-    'LEAD_INTAKE_EMAIL',
-    'LEAD_INTAKE_FROM_EMAIL',
-    'R2_BUCKET',
-  ].forEach(requireEnv);
+  stagingProviderInputs.forEach(requireEnv);
+  requireEnvValue('STRIPE_ALLOW_TEST_EXERCISE', 'true');
   requireEnvValue('ROUTING_MATRIX_PROVIDER', 'osrm');
   requireEnvValue('ROUTING_MATRIX_ALLOW_FALLBACK', 'false');
   requireEnvValue('GEOCODING_PROVIDER', 'mapbox');
+  requireEnvValue('GEOCODING_PERMANENT_ENABLED', 'true');
+  const geocodingLimit = requireEnv('GEOCODING_MONTHLY_REQUEST_LIMIT');
+  if (geocodingLimit && (!/^[1-9][0-9]*$/.test(geocodingLimit) || !Number.isSafeInteger(Number(geocodingLimit)))) {
+    record('provider-env:geocoding-limit', 'fail', { reason: 'Geocoding request limit must be a positive integer.' });
+  }
 }
 
 function writeArtifacts(payload) {
@@ -993,30 +980,63 @@ function writeArtifacts(payload) {
 async function main() {
   const frontendUrl = normalizeUrl(requireEnv('STAGING_FRONTEND_URL'));
   const backendUrl = normalizeUrl(requireEnv('STAGING_BACKEND_URL'));
-  const routingServiceUrl =
-    env('STAGING_ROUTING_SERVICE_URL') || env('ROUTING_SERVICE_URL');
+  const routingServiceUrl = normalizeUrl(
+    env('STAGING_ROUTING_SERVICE_URL') || env('ROUTING_SERVICE_URL'),
+  );
+  releaseFetch = makeReleaseFetch([frontendUrl, backendUrl, routingServiceUrl]);
   const authToken = env('STAGING_AUTH_TOKEN') || env('LAUNCH_AUDIT_AUTH_TOKEN');
   const secondOrgAuthToken = env('STAGING_SECOND_ORG_AUTH_TOKEN');
-  requireEnv('STAGING_DRIVER_AUTH_TOKEN');
+  const operatorAuthToken = env('STAGING_OPERATOR_AUTH_TOKEN');
+  const driverAuthToken = requireEnv('STAGING_DRIVER_AUTH_TOKEN');
+  const expiredAuthToken = env('STAGING_EXPIRED_AUTH_TOKEN');
   const metricsToken = env('METRICS_TOKEN');
+  let primaryUser;
 
+  if (!partialMode && !await probeStagingFixtureBoundary(backendUrl, {
+    primary: authToken, second: secondOrgAuthToken, driver: driverAuthToken,
+    staff: operatorAuthToken, expired: expiredAuthToken,
+  })) {
+    console.log(JSON.stringify({ ok: false, checks }, null, 2));
+    process.exitCode = 1;
+    return;
+  }
   probeProviderEnv();
 
   if (frontendUrl) await probeFrontend(frontendUrl);
   if (backendUrl) {
     await probeBackendHealth(backendUrl);
     await probeSecurityBasics(backendUrl, metricsToken);
-    await probeLeadIntake(backendUrl, authToken);
-    await probeAuthenticatedApi(backendUrl, authToken, secondOrgAuthToken);
+    await probeWebsiteLeadIntake({
+      frontendUrl, backendUrl, target: env('TROVAN_RELEASE_TARGET'),
+      allowWebsiteWrite: env('STAGING_WEBSITE_LEAD_EXERCISE') === 'true', partialMode,
+      verifiedInbox: env('STAGING_LEAD_VERIFIED_INBOX'),
+      operatorAuthToken, tenantAuthToken: authToken, secondOrgAuthToken,
+      expectStatus, record, probePostmarkDelivery,
+    });
+    await probeLeadThrottling(backendUrl);
+    const primarySession = await probeAuthenticatedApi(backendUrl, authToken, secondOrgAuthToken);
+    primaryUser = primarySession?.json?.data?.user || primarySession?.json?.user;
+    await probeDriverIsolation(
+      backendUrl, driverAuthToken,
+      primaryUser,
+    );
+    if (partialMode && (!authToken || !driverAuthToken)) {
+      record('socket:authorization', 'skip', { reason: 'Synthetic fleet and driver sessions are required' });
+    } else {
+      for (const { name, status, ...detail } of await runStagingSocketChecks({ backendUrl, authToken, driverAuthToken })) {
+        record(name, status, detail);
+      }
+    }
+    await probeExpiredSession(backendUrl, expiredAuthToken);
     await probeErrorMonitoring(backendUrl, authToken);
-    await probePostmarkBounce(backendUrl, authToken);
+    await probePostmarkBounce(backendUrl, operatorAuthToken);
   }
-  await probeRoutingService(routingServiceUrl);
-  await probeR2Recovery();
+  await probeRoutingService(routingServiceUrl, primaryUser?.organizationId);
+  await probeR2Roundtrip();
   await probeStripeAssistedPilot();
 
   const payload = {
-    ok: checks.every((check) => check.status !== 'fail'),
+    ok: checks.every(check => check.status === 'pass' || (partialMode && check.status === 'skip')),
     generatedAt: new Date().toISOString(),
     artifactDir,
     partialMode,
@@ -1031,4 +1051,10 @@ async function main() {
   }
 }
 
-await main();
+const preflight = partialMode ? null : checkStrictStagingSmokeInputs();
+if (preflight && !preflight.ok) {
+  console.log(JSON.stringify(preflight, null, 2));
+  process.exitCode = 1;
+} else {
+  await main();
+}

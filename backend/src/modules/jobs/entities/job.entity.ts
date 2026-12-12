@@ -4,6 +4,7 @@ import {
   Column,
   CreateDateColumn,
   UpdateDateColumn,
+  VersionColumn,
   DeleteDateColumn,
   Index,
   JoinColumn,
@@ -11,6 +12,7 @@ import {
 } from 'typeorm';
 import { ObjectType, Field, ID, Float, Int } from '@nestjs/graphql';
 import GraphQLJSON from 'graphql-type-json';
+import type { CargoConfirmation } from '../cargo-confirmation';
 import type {
   JobRoutingReadiness,
   JobRoutingRequirements,
@@ -209,12 +211,23 @@ export class Job {
   @Field(() => GraphQLJSON, { nullable: true })
   routingRequirements?: JobRoutingRequirements;
 
+  @Column({name:'cargo_confirmation',type:'jsonb',nullable:true})
+  cargoConfirmation?: CargoConfirmation | null;
+
+  @Field(() => Boolean, { nullable: true })
+  cargoVerified?: boolean;
+
   @Field(() => GraphQLJSON, { nullable: true })
   routingReadiness?: JobRoutingReadiness;
 
   @Column({ name: 'assigned_route_id', type: 'uuid', nullable: true })
   @Field({ nullable: true })
   assignedRouteId?: string;
+
+  // A service-state transition permanently removes existing work from the
+  // minute-based auto-dispatch queue. An explicit dispatch may still use it.
+  @Column({ name: 'auto_dispatch_held_at', type: 'timestamptz', nullable: true })
+  autoDispatchHeldAt?: Date | null;
 
   // Multi-day job support
   @Column({
@@ -291,6 +304,10 @@ export class Job {
   @UpdateDateColumn({ name: 'updated_at' })
   @Field()
   updatedAt: Date;
+
+  @VersionColumn({ type: 'int', default: 1 })
+  @Field(() => Int)
+  revision: number;
 
   @DeleteDateColumn({ name: 'deleted_at' })
   deletedAt?: Date;

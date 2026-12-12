@@ -34,6 +34,7 @@ import { SurfacePanel } from '../components/SurfacePanel';
 import {
   useAuthConfigQuery,
   useAuthSessionsQuery,
+  isAuthBypassed,
   useRevokeAuthSessionMutation,
 } from '../services/api.session';
 import { useAuditOverviewQuery } from '../services/auditApi';
@@ -45,6 +46,7 @@ import {
   useOrganizationInvitationsQuery,
   useOrganizationMembersQuery,
   useOrganizationsQuery,
+  invitationDeliveryFeedback,
   useRevokeOrganizationInvitationMutation,
   useUpdateCurrentOrganizationSettingsMutation,
 } from '../services/organizationsApi';
@@ -59,6 +61,7 @@ import {
   useWebhookDeliveriesQuery,
   useWebhooksQuery,
   useUpdateWebhookMutation,
+  webhookReplayFeedback,
 } from '../services/platformApi';
 import { useBillingOverviewQuery } from '../services/subscriptionsApi';
 import { useTrackingReadinessQuery } from '../services/trackingApi';
@@ -78,6 +81,7 @@ const webhookEventOptions = [
   'stop.failed',
   'proof.captured',
   'exception.opened',
+  'exception.acknowledged',
   'exception.resolved',
 ];
 const dividerItemSx = { borderBottom: '1px solid', borderColor: 'divider' } as const;
@@ -241,8 +245,8 @@ function SettingsSectionButton({
         },
       }}
     >
-      <Box sx={{ textAlign: 'left' }}>
-        <Typography variant="body2" component="div" sx={{ fontWeight: 700, color: 'inherit' }}>
+      <Box sx={{ textAlign: 'left', minWidth: 0 }}>
+        <Typography variant="body2" component="div" sx={{ fontWeight: 600, color: 'inherit' }}>
           {section.label}
         </Typography>
         <Typography
@@ -253,6 +257,7 @@ function SettingsSectionButton({
             color: active ? alpha(trovanColors.copper[700], 0.86) : 'text.secondary',
             whiteSpace: 'normal',
             lineHeight: 1.35,
+            display: { xs: 'none', lg: 'block' },
           }}
         >
           {section.description}
@@ -289,13 +294,6 @@ export default function SettingsPage() {
   const [completionVarianceThresholdMeters, setCompletionVarianceThresholdMeters] = useState('250');
   const [auditRetentionDays, setAuditRetentionDays] = useState('365');
   const [operationalRetentionDays, setOperationalRetentionDays] = useState('365');
-  const [workosOrganizationId, setWorkosOrganizationId] = useState('');
-  const [workosConnectionId, setWorkosConnectionId] = useState('');
-  const [domainVerificationStatus, setDomainVerificationStatus] = useState<
-    'unverified' | 'pending' | 'verified'
-  >('unverified');
-  const [ssoEnforced, setSsoEnforced] = useState(false);
-  const [mfaEnforced, setMfaEnforced] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState('VIEWER');
   const [apiKeyName, setApiKeyName] = useState('');
@@ -309,6 +307,7 @@ export default function SettingsPage() {
   );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [inviteFeedback, setInviteFeedback] = useState<ReturnType<typeof invitationDeliveryFeedback> | null>(null);
   const [lastApiKeySecret, setLastApiKeySecret] = useState<string | null>(null);
   const [lastWebhookSecret, setLastWebhookSecret] = useState<string | null>(null);
 
@@ -346,6 +345,10 @@ export default function SettingsPage() {
   const members = organizationMembersQuery.data ?? [];
   const invitations = organizationInvitationsQuery.data ?? [];
   const sessions = authSessionsQuery.data ?? [];
+  const sessionsPreview = isAuthBypassed();
+  const sessionsUnavailable = sessionsPreview || authSessionsQuery.isError || authSessionsQuery.isPending;
+  const sessionSummary = sessionsPreview ? 'Live backend required' : authSessionsQuery.isError ? 'Sessions unavailable'
+    : authSessionsQuery.isPending ? 'Loading sessions…' : `${sessions.length} recorded sessions`;
   const driverCount = (driversQuery.data ?? []).length;
   const vehicleCount = (vehiclesQuery.data ?? []).length;
   const trackingReadiness: TrackingReadiness | null = trackingReadinessQuery.data ?? null;
@@ -365,7 +368,6 @@ export default function SettingsPage() {
     const branding = settings?.branding;
     const notifications = settings?.notifications;
     const retention = settings?.retention;
-    const identity = settings?.identity;
     if (!currentOrganization) {
       return;
     }
@@ -396,11 +398,6 @@ export default function SettingsPage() {
     );
     setAuditRetentionDays(String(retention?.auditDays ?? 365));
     setOperationalRetentionDays(String(retention?.operationalDays ?? 365));
-    setWorkosOrganizationId(identity?.workosOrganizationId || '');
-    setWorkosConnectionId(identity?.workosConnectionId || '');
-    setDomainVerificationStatus(identity?.domainVerificationStatus || 'unverified');
-    setSsoEnforced(Boolean(identity?.ssoEnforced));
-    setMfaEnforced(Boolean(identity?.mfaEnforced));
   }, [currentOrganization]);
 
   const sortedFailedDeliveries = useMemo(
@@ -421,7 +418,7 @@ export default function SettingsPage() {
       {
         label: 'Identity',
         value: authConfig?.configured ? 'WorkOS ready' : 'Local dev mode',
-        note: `${sessions.length} active sessions • ${authConfig?.localLoginAllowed ? 'local login allowed' : 'local login disabled'}`,
+        note: `${sessionSummary} • ${authConfig?.localLoginAllowed ? 'local login allowed' : 'local login disabled'}`,
         tone: authConfig?.configured ? 'success' : 'warning',
       },
       {
@@ -455,7 +452,7 @@ export default function SettingsPage() {
       currentOrganization,
       driverCount,
       platformOverview,
-      sessions.length,
+      sessionSummary,
       trackingReadiness,
       vehicleCount,
     ],
@@ -521,11 +518,6 @@ export default function SettingsPage() {
         completionVarianceThresholdMeters: varianceThresholdMeters,
         auditRetentionDays: Number(auditRetentionDays),
         operationalRetentionDays: Number(operationalRetentionDays),
-        workosOrganizationId,
-        workosConnectionId,
-        domainVerificationStatus,
-        ssoEnforced,
-        mfaEnforced,
       });
       setNotice('Organization settings saved.');
     } catch (err: unknown) {
@@ -536,16 +528,17 @@ export default function SettingsPage() {
   const handleInvite = async () => {
     setError(null);
     setNotice(null);
+    setInviteFeedback(null);
     try {
-      await createInvitationMutation.mutateAsync({
+      const record = await createInvitationMutation.mutateAsync({
         email: inviteEmail,
         role: inviteRole,
       });
       setInviteEmail('');
       setInviteRole('VIEWER');
-      setNotice('Invitation created.');
-    } catch (err: unknown) {
-      setError(getErrorMessage(err, 'Failed to create invitation.'));
+      setInviteFeedback(invitationDeliveryFeedback(record));
+    } catch {
+      setInviteFeedback(invitationDeliveryFeedback(null));
     }
   };
 
@@ -765,82 +758,26 @@ export default function SettingsPage() {
                       />
                     </ListItem>
                     <ListItem disableGutters>
-                      <ListItemText primary="Active sessions" secondary={`${sessions.length}`} />
+                      <ListItemText primary="Session inventory" secondary={sessionSummary} />
                     </ListItem>
                   </List>
                 </Grid>
                 <Grid item xs={12} md={8}>
-                  <Grid container spacing={1.5}>
-                    <Grid item xs={12} md={6}>
-                      <TextField
-                        fullWidth
-                        label="WorkOS organization ID"
-                        value={workosOrganizationId}
-                        onChange={(event) => setWorkosOrganizationId(event.target.value)}
-                      />
-                    </Grid>
-                    <Grid item xs={12} md={6}>
-                      <TextField
-                        fullWidth
-                        label="WorkOS connection ID"
-                        value={workosConnectionId}
-                        onChange={(event) => setWorkosConnectionId(event.target.value)}
-                      />
-                    </Grid>
-                    <Grid item xs={12} md={4}>
-                      <TextField
-                        select
-                        fullWidth
-                        label="Domain verification"
-                        value={domainVerificationStatus}
-                        onChange={(event) =>
-                          setDomainVerificationStatus(
-                            event.target.value as 'unverified' | 'pending' | 'verified',
-                          )
-                        }
-                      >
-                        <MenuItem value="unverified">Unverified</MenuItem>
-                        <MenuItem value="pending">Pending</MenuItem>
-                        <MenuItem value="verified">Verified</MenuItem>
-                      </TextField>
-                    </Grid>
-                    <Grid item xs={12} md={4}>
-                      <FormControlLabel
-                        control={
-                          <Switch
-                            checked={ssoEnforced}
-                            onChange={(event) => setSsoEnforced(event.target.checked)}
-                          />
-                        }
-                        label="Enforce SSO"
-                      />
-                    </Grid>
-                    <Grid item xs={12} md={4}>
-                      <FormControlLabel
-                        control={
-                          <Switch
-                            checked={mfaEnforced}
-                            onChange={(event) => setMfaEnforced(event.target.checked)}
-                          />
-                        }
-                        label="Enforce MFA"
-                      />
-                    </Grid>
-                  </Grid>
+                  <Typography variant="body1" component="div">
+                    {currentOrganization?.settings?.identity?.workosOrganizationId
+                      ? 'WorkOS organization linked'
+                      : 'WorkOS organization onboarding pending'}
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+                    SSO and MFA policies are managed by Trovan in WorkOS. This page does not enable
+                    or verify either policy. Contact Trovan support to request a policy change and
+                    confirm it with a sign-in test before relying on it.
+                  </Typography>
                 </Grid>
               </Grid>
-              <Stack direction="row" spacing={1} sx={{ mt: 2 }}>
-                <Button
-                  variant="contained"
-                  onClick={handleSettingsSave}
-                  disabled={updateSettingsMutation.isPending}
-                >
-                  Save identity settings
-                </Button>
-              </Stack>
             </SurfacePanel>
 
-            <SurfacePanel variant="panel">
+            <SurfacePanel variant="panel" aria-label="Sessions and devices">
               <Stack
                 direction={{ xs: 'column', md: 'row' }}
                 alignItems={{ xs: 'flex-start', md: 'center' }}
@@ -851,21 +788,35 @@ export default function SettingsPage() {
                   Sessions and devices
                 </Typography>
                 <StatusPill
-                  label={sessions.length ? `${sessions.length} active` : 'No sessions'}
-                  tone={sessions.length ? 'success' : 'warning'}
+                  label={sessionsUnavailable ? sessionSummary : sessions.length ? `${sessions.length} recorded` : 'No sessions'}
+                  tone={sessionsUnavailable ? 'warning' : 'default'}
                 />
               </Stack>
+              {sessionsPreview ? (
+                <Typography sx={{ mt: 1.5 }}>Session management requires a live backend. Preview does not contain real sessions.</Typography>
+              ) : authSessionsQuery.isError ? (
+                <Alert severity="error" sx={{ mt: 1.5 }} action={
+                  <Button color="inherit" disabled={authSessionsQuery.isFetching} onClick={() => void authSessionsQuery.refetch()}>
+                    Retry sessions
+                  </Button>
+                }>
+                  Session list unavailable. Retry to review and revoke devices.
+                </Alert>
+              ) : authSessionsQuery.isPending ? (
+                <Typography role="status" sx={{ mt: 1.5 }}>Loading sessions…</Typography>
+              ) : null}
               <List disablePadding sx={{ mt: 1.5 }}>
-                {sessions.map((session) => (
+                {!sessionsUnavailable && sessions.map((session) => (
                   <ListItem
                     key={session.id}
                     disableGutters
                     sx={dividerItemSx}
                     secondaryAction={
-                      !session.current ? (
+                      !session.current && !session.revokedAt ? (
                         <Button
                           size="small"
                           color="inherit"
+                          disabled={revokeSessionMutation.isPending}
                           onClick={async () => {
                             setError(null);
                             try {
@@ -882,15 +833,15 @@ export default function SettingsPage() {
                     }
                   >
                     <ListItemText
-                      primary={`${session.authProvider}${session.current ? ' • current' : ''}`}
+                      primary={`${session.authProvider}${session.current ? ' • current' : ''}${session.revokedAt ? ' • revoked' : ''}`}
                       secondary={`${session.userAgent || 'Unknown device'} • ${session.ipAddress || 'Unknown IP'} • ${session.lastSeenAt ? new Date(session.lastSeenAt).toLocaleString() : 'Never seen'}`}
                     />
                   </ListItem>
                 ))}
-                {sessions.length === 0 ? (
+                {!sessionsUnavailable && sessions.length === 0 ? (
                   <ListItem disableGutters>
                     <ListItemText
-                      primary="No active sessions found"
+                      primary="No session records found"
                       secondary="Sign in through WorkOS or local admin to create session records."
                     />
                   </ListItem>
@@ -1183,12 +1134,17 @@ export default function SettingsPage() {
                     Team members
                   </Typography>
                   <StatusPill
-                    label={`${members.length} members`}
-                    tone={members.length ? 'success' : 'warning'}
+                    label={organizationMembersQuery.isError ? 'Unavailable' : organizationMembersQuery.isLoading ? 'Loading…' : `${members.length} ${members.length === 1 ? 'member' : 'members'}`}
+                    tone={organizationMembersQuery.isSuccess && members.length ? 'success' : 'warning'}
                   />
                 </Stack>
+                {organizationMembersQuery.isError && (
+                  <Alert severity="warning" action={<Button color="inherit" onClick={() => void organizationMembersQuery.refetch()}>Retry members</Button>}>
+                    Could not verify the team roster.
+                  </Alert>
+                )}
                 <List disablePadding sx={{ mt: 1.5 }}>
-                  {members.map((member) => (
+                  {organizationMembersQuery.isSuccess && members.map((member) => (
                     <ListItem key={member.id} disableGutters sx={dividerItemSx}>
                       <ListItemText
                         primary={`${member.user?.displayName || member.user?.email || member.userId} • ${member.role}`}
@@ -1196,7 +1152,7 @@ export default function SettingsPage() {
                       />
                     </ListItem>
                   ))}
-                  {members.length === 0 ? (
+                  {organizationMembersQuery.isSuccess && members.length === 0 ? (
                     <ListItem disableGutters>
                       <ListItemText
                         primary="No organization members yet"
@@ -1215,6 +1171,9 @@ export default function SettingsPage() {
                     Invite teammate
                   </Typography>
                   <Stack spacing={1.25} sx={{ mt: 1.5 }}>
+                    {authConfig?.configured === false && <Typography variant="body2" color="text.secondary">
+                      WorkOS is not configured. You can record a request here, but no invitation email will be sent.
+                    </Typography>}
                     <TextField
                       label="Email"
                       value={inviteEmail}
@@ -1237,17 +1196,23 @@ export default function SettingsPage() {
                       onClick={handleInvite}
                       disabled={!inviteEmail.trim() || createInvitationMutation.isPending}
                     >
-                      Send invitation
+                      {authConfig?.configured === false ? 'Record invitation' : 'Send invitation'}
                     </Button>
+                    {inviteFeedback && <Alert severity={inviteFeedback.severity}>{inviteFeedback.message}</Alert>}
                   </Stack>
                 </SurfacePanel>
 
                 <SurfacePanel variant="panel">
                   <Typography variant="h5" component="div">
-                    Pending invitations
+                    Invitation records
                   </Typography>
+                  {organizationInvitationsQuery.isError && (
+                    <Alert severity="warning" action={<Button color="inherit" onClick={() => void organizationInvitationsQuery.refetch()}>Retry invitations</Button>}>
+                      Could not verify pending invitations.
+                    </Alert>
+                  )}
                   <List disablePadding sx={{ mt: 1.5 }}>
-                    {invitations.map((invitation) => (
+                    {organizationInvitationsQuery.isSuccess && invitations.map((invitation) => (
                       <ListItem
                         key={invitation.id}
                         disableGutters
@@ -1260,7 +1225,8 @@ export default function SettingsPage() {
                                 setError(null);
                                 try {
                                   await revokeInvitationMutation.mutateAsync(invitation.id);
-                                  setNotice('Invitation revoked.');
+                                  setInviteFeedback(null);
+                                  setNotice('Invitation record revoked in Trovan.');
                                 } catch (err: unknown) {
                                   setError(getErrorMessage(err, 'Failed to revoke invitation.'));
                                 }
@@ -1273,15 +1239,15 @@ export default function SettingsPage() {
                       >
                         <ListItemText
                           primary={`${invitation.email} • ${invitation.role}`}
-                          secondary={`${invitation.provider} • ${invitation.status}${invitation.lastError ? ` • ${invitation.lastError}` : ''}`}
+                          secondary={invitationDeliveryFeedback(invitation).message}
                         />
                       </ListItem>
                     ))}
-                    {invitations.length === 0 ? (
+                    {organizationInvitationsQuery.isSuccess && invitations.length === 0 ? (
                       <ListItem disableGutters>
                         <ListItemText
                           primary="No invitations yet"
-                          secondary="WorkOS invitations created here will appear with provider status and acceptance metadata."
+                          secondary="Invitation records are separate from delivery and team membership."
                         />
                       </ListItem>
                     ) : null}
@@ -1440,7 +1406,7 @@ export default function SettingsPage() {
                             variant="caption"
                             component="div"
                             color="text.secondary"
-                            sx={{ mt: 0.5, fontWeight: 800 }}
+                            sx={{ mt: 0.5, fontWeight: 600 }}
                           >
                             {plan.salesAssisted
                               ? 'Reviewed onboarding • no public checkout'
@@ -1507,6 +1473,12 @@ export default function SettingsPage() {
                       <ListItemText
                         primary="Failed last 24h"
                         secondary={`${notificationsOverview?.failedLast24Hours ?? 0} deliveries`}
+                      />
+                    </ListItem>
+                    <ListItem disableGutters>
+                      <ListItemText
+                        primary="Unconfirmed last 24h"
+                        secondary={`${notificationsOverview?.unconfirmedLast24Hours ?? 0} deliveries · review with provider; no automatic retry`}
                       />
                     </ListItem>
                   </List>
@@ -1753,8 +1725,10 @@ export default function SettingsPage() {
                             onClick={async () => {
                               setError(null);
                               try {
-                                await replayWebhookDeliveryMutation.mutateAsync(delivery.id);
-                                setNotice('Webhook delivery replayed.');
+                                const result = await replayWebhookDeliveryMutation.mutateAsync(delivery.id);
+                                const feedback = webhookReplayFeedback(result);
+                                setNotice(feedback.notice);
+                                setError(feedback.error);
                               } catch (err: unknown) {
                                 setError(
                                   getErrorMessage(err, 'Failed to replay webhook delivery.'),
@@ -1846,9 +1820,8 @@ export default function SettingsPage() {
   return (
     <Stack spacing={2.25}>
       <PageHeader
-        eyebrow="Admin"
         title="Settings"
-        subtitle="Identity, notifications, platform access, retention, and operational readiness are managed through a sectioned control console."
+        subtitle="Manage your workspace, team access, notifications, and integrations."
         actions={
           <>
             <Button component={RouterLink} to="/tracking" variant="outlined">
@@ -1861,7 +1834,7 @@ export default function SettingsPage() {
         }
       />
 
-      <AssistedPilotChecklist />
+      <details className="workspace-setup"><summary>Pilot setup checklist</summary><AssistedPilotChecklist /></details>
 
       {error ? <Alert severity="error">{error}</Alert> : null}
       {notice ? <Alert severity="success">{notice}</Alert> : null}
@@ -1899,7 +1872,7 @@ export default function SettingsPage() {
             }}
           >
             <Stack spacing={1.5}>
-              <Box>
+              <Box sx={{ display: { xs: 'none', lg: 'block' } }}>
                 <Typography variant="subtitle2" component="div" sx={{ color: trovanColors.copper[600] }}>
                   Control console
                 </Typography>
@@ -1911,7 +1884,15 @@ export default function SettingsPage() {
                 </Typography>
               </Box>
 
-              <Stack spacing={0.85}>
+              <Box
+                component="nav"
+                aria-label="Settings sections"
+                sx={{
+                  display: 'grid',
+                  gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(3, minmax(0, 1fr))', lg: '1fr' },
+                  gap: 0.85,
+                }}
+              >
                 {settingsSections.map((section) => (
                   <SettingsSectionButton
                     key={section.id}
@@ -1920,7 +1901,7 @@ export default function SettingsPage() {
                     onSelect={setActiveSection}
                   />
                 ))}
-              </Stack>
+              </Box>
             </Stack>
           </SurfacePanel>
         </Grid>
@@ -1935,20 +1916,13 @@ export default function SettingsPage() {
                 spacing={1}
               >
                 <Box>
-                  <Typography variant="subtitle2" component="div" sx={{ color: trovanColors.copper[600] }}>
-                    {currentSection.label}
-                  </Typography>
-                  <Typography variant="h4" component="div" sx={{ mt: 0.35 }}>
+                  <Typography variant="h4" component="h2">
                     {currentSection.label}
                   </Typography>
                   <Typography variant="body2" component="div" color="text.secondary" sx={{ mt: 0.75 }}>
                     {currentSection.description}
                   </Typography>
                 </Box>
-                <StatusPill
-                  label={currentSection.label}
-                  tone={activeSection === 'security' ? 'info' : activeSection === 'billing' ? 'accent' : 'default'}
-                />
               </Stack>
             </SurfacePanel>
 

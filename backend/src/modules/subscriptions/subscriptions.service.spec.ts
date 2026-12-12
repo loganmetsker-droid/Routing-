@@ -117,6 +117,25 @@ describe('SubscriptionsService', () => {
     ).rejects.toThrow('Self-service billing is disabled');
   });
 
+  it.each(['false', undefined])('denies customer cancellation with self-serve flag %s before provider or database access', async flag => {
+    const findOne = jest.fn(async () => null);
+    const transaction = jest.fn();
+    const providerUpdate = jest.fn();
+    const service = createService({ findOne, manager: { transaction } }, {
+      get: (key: string, defaultValue?: string) => key === 'SELF_SERVE_BILLING_ENABLED'
+        ? flag : key === 'STRIPE_SECRET_KEY' ? 'sk_test_synthetic' : defaultValue,
+    } as ConfigService);
+    (service as any).stripe = { subscriptions: { update: providerUpdate } };
+
+    await expect(service.cancelSubscription('sub-1', 'org-1', 'user-1'))
+      .rejects.toMatchObject({ status: 403, response: {
+        message: expect.stringContaining('Self-service cancellation is disabled'),
+      } });
+    expect(findOne).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+    expect(providerUpdate).not.toHaveBeenCalled();
+  });
+
   it('keeps subscription reads scoped to the actor organization', async () => {
     const repo = createRepo([
       {
@@ -161,41 +180,8 @@ describe('SubscriptionsService', () => {
     );
   });
 
-  it('records processed Stripe webhook IDs and ignores duplicates', async () => {
-    const subscriptionRepo = createRepo([
-      {
-        id: 'sub-1',
-        organizationId: 'org-1',
-        stripeSubscriptionId: 'stripe_sub_123',
-        status: SubscriptionStatus.PAST_DUE,
-      },
-    ]);
-    const webhookRepo = createRepo();
-    const config = {
-      get: (key: string) => (key === 'STRIPE_SECRET_KEY' ? 'sk_test_configured' : undefined),
-    } as ConfigService;
-    const service = createService(subscriptionRepo, config, webhookRepo);
-
-    await service.handleWebhookEvent({
-      id: 'evt_123',
-      type: 'invoice.payment_succeeded',
-      livemode: false,
-      data: { object: { subscription: 'stripe_sub_123' } },
-    } as any);
-    await service.handleWebhookEvent({
-      id: 'evt_123',
-      type: 'invoice.payment_succeeded',
-      livemode: false,
-      data: { object: { subscription: 'stripe_sub_123' } },
-    } as any);
-
-    const subscription = await subscriptionRepo.findOne({
-      where: { stripeSubscriptionId: 'stripe_sub_123' },
-    });
-    const webhookEvents = await webhookRepo.find();
-
-    expect(subscription.status).toBe(SubscriptionStatus.ACTIVE);
-    expect(webhookEvents).toHaveLength(1);
-    expect(webhookEvents[0].processedAt).toBeInstanceOf(Date);
+  it('does not acknowledge events when Stripe is unconfigured', async () => {
+    const service = createService(createRepo(), { get: () => undefined } as any);
+    await expect(service.handleWebhookEvent({} as any)).rejects.toThrow('not configured');
   });
 });

@@ -3,10 +3,26 @@ from __future__ import annotations
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 OptimizationObjective = Literal["speed", "distance", "balanced"]
+MAX_OPTIMIZER_VEHICLES = 20
+MAX_OPTIMIZER_STOPS = 100
+MAX_OPTIMIZER_MATRIX_CELLS = 10_000
+
+
+def validate_problem_size(vehicle_count: int, stop_count: int) -> None:
+    """Bound the quadratic matrix before provider or OR-Tools work begins."""
+    if vehicle_count > MAX_OPTIMIZER_VEHICLES:
+        raise ValueError(f"optimizer accepts at most {MAX_OPTIMIZER_VEHICLES} vehicles")
+    if stop_count > MAX_OPTIMIZER_STOPS:
+        raise ValueError(f"optimizer accepts at most {MAX_OPTIMIZER_STOPS} stops")
+    location_count = stop_count + 2 * vehicle_count
+    if location_count * location_count > MAX_OPTIMIZER_MATRIX_CELLS:
+        raise ValueError(
+            f"optimizer accepts at most {MAX_OPTIMIZER_MATRIX_CELLS} matrix cells"
+        )
 
 
 def normalize_objective(value: str | None) -> OptimizationObjective:
@@ -30,7 +46,9 @@ class VehicleInput(BaseModel):
     capacity_volume: float = 0
     capacity_pallet_positions: int = 0
     driver_id: Optional[str] = None
-    max_route_minutes: int = 480
+    # Seconds from plan_date, so simultaneous departures retain the old contract.
+    start_offset_seconds: int = Field(default=0, ge=0, le=2**31 - 1)
+    max_route_minutes: int = Field(default=480, ge=0, le=2**31 - 1)
 
 
 class StopInput(BaseModel):
@@ -44,7 +62,9 @@ class StopInput(BaseModel):
     weight: float = 0
     volume: float = 0
     locked_vehicle_id: Optional[str] = None
-    allowed_vehicle_ids: Optional[List[str]] = None
+    allowed_vehicle_ids: Optional[List[str]] = Field(
+        default=None, max_length=MAX_OPTIMIZER_VEHICLES
+    )
     pallet_positions: int = 0
     sequence_constraint: Literal["any", "first", "last"] = "any"
 
@@ -53,13 +73,18 @@ class OptimizeRequest(BaseModel):
     plan_date: datetime
     depot_id: Optional[str] = None
     objective: OptimizationObjective = "distance"
-    vehicles: List[VehicleInput]
-    stops: List[StopInput]
+    vehicles: List[VehicleInput] = Field(max_length=MAX_OPTIMIZER_VEHICLES)
+    stops: List[StopInput] = Field(max_length=MAX_OPTIMIZER_STOPS)
 
     @field_validator("objective", mode="before")
     @classmethod
     def validate_objective(cls, value: str | None) -> OptimizationObjective:
         return normalize_objective(value)
+
+    @model_validator(mode="after")
+    def validate_matrix_budget(self) -> OptimizeRequest:
+        validate_problem_size(len(self.vehicles), len(self.stops))
+        return self
 
 
 class RouteStopOutput(BaseModel):
@@ -70,6 +95,7 @@ class RouteStopOutput(BaseModel):
 
 class RouteOutput(BaseModel):
     vehicle_id: str
+    start_offset_seconds: int = 0
     ordered_stops: List[RouteStopOutput]
     total_distance_m: float
     total_duration_s: float
