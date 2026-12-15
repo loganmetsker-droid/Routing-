@@ -58,10 +58,22 @@ export const navSections: NavSection[] = [
   },
 ];
 
+const navAliases: Record<string, string> = {
+  '/loads': '/jobs',
+  '/assets': '/vehicles',
+  '/billing': '/settings',
+  '/integrations': '/settings',
+  '/planning': '/routing',
+  '/routes': '/routing',
+  '/messages': '/dispatch',
+  '/route-runs': '/dispatch',
+};
+
 export function getActiveNavItem(pathname: string) {
+  const path = navAliases['/' + pathname.split('/')[1]] ?? pathname;
   for (const section of navSections) {
     for (const item of section.items) {
-      if (pathname === item.to || pathname.startsWith(item.to + '/')) {
+      if (path === item.to || path.startsWith(item.to + '/')) {
         return item;
       }
     }

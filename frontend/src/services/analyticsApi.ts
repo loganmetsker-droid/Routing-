@@ -28,9 +28,11 @@ const normalizeBreakdown = (value: unknown) =>
 const defaultOverview = (): AnalyticsOverviewRecord => ({
   generatedAt: new Date().toISOString(),
   serviceLevel: {
-    onTimeRate: 0,
-    proofCaptureRate: 0,
-    exceptionRate: 0,
+    timedStops: null,
+    proofScopeStops: null,
+    onTimeRate: null,
+    proofCaptureRate: null,
+    exceptionRate: null,
     completedRouteRunsLast7Days: 0,
   },
   operations: {
@@ -102,9 +104,12 @@ const getPreviewAnalyticsOverview = (): AnalyticsOverviewRecord => {
   return {
     generatedAt: new Date().toISOString(),
     serviceLevel: {
-      onTimeRate: totalStops ? Number(((servicedStops / totalStops) * 100).toFixed(1)) : 0,
-      proofCaptureRate: 0,
-      exceptionRate: totalRoutes ? Number(((openExceptionRoutes / totalRoutes) * 100).toFixed(1)) : 0,
+      // Route completion alone is not evidence of arrival time or proof.
+      timedStops: null,
+      proofScopeStops: null,
+      onTimeRate: null,
+      proofCaptureRate: null,
+      exceptionRate: totalRoutes ? Number(((openExceptionRoutes / totalRoutes) * 100).toFixed(1)) : null,
       completedRouteRunsLast7Days: previewState.routes.filter(
         (route) => String(route.status).toLowerCase() === 'completed',
       ).length,
@@ -152,13 +157,23 @@ const getPreviewAnalyticsOverview = (): AnalyticsOverviewRecord => {
   };
 };
 
-const normalizeOverview = (value: unknown): AnalyticsOverviewRecord => {
+function sampleSize(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function measuredRate(rate: unknown, count: number | null) {
+  return count && typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 ? rate : null;
+}
+
+export const normalizeOverview = (value: unknown): AnalyticsOverviewRecord => {
   const record = isRecord(value) ? value : {};
   const serviceLevel = isRecord(record.serviceLevel) ? record.serviceLevel : {};
   const operations = isRecord(record.operations) ? record.operations : {};
   const fleet = isRecord(record.fleet) ? record.fleet : {};
   const workload = isRecord(record.workload) ? record.workload : {};
   const fallback = defaultOverview();
+  const timedStops = sampleSize(serviceLevel.timedStops);
+  const proofScopeStops = sampleSize(serviceLevel.proofScopeStops);
 
   return {
     generatedAt:
@@ -166,18 +181,11 @@ const normalizeOverview = (value: unknown): AnalyticsOverviewRecord => {
         ? record.generatedAt
         : fallback.generatedAt,
     serviceLevel: {
-      onTimeRate:
-        typeof serviceLevel.onTimeRate === 'number'
-          ? serviceLevel.onTimeRate
-          : Number(serviceLevel.onTimeRate || 0),
-      proofCaptureRate:
-        typeof serviceLevel.proofCaptureRate === 'number'
-          ? serviceLevel.proofCaptureRate
-          : Number(serviceLevel.proofCaptureRate || 0),
-      exceptionRate:
-        typeof serviceLevel.exceptionRate === 'number'
-          ? serviceLevel.exceptionRate
-          : Number(serviceLevel.exceptionRate || 0),
+      timedStops,
+      proofScopeStops,
+      onTimeRate: measuredRate(serviceLevel.onTimeRate, timedStops),
+      proofCaptureRate: measuredRate(serviceLevel.proofCaptureRate, proofScopeStops),
+      exceptionRate: measuredRate(serviceLevel.exceptionRate, sampleSize(operations.totalRouteRuns)),
       completedRouteRunsLast7Days:
         typeof serviceLevel.completedRouteRunsLast7Days === 'number'
           ? serviceLevel.completedRouteRunsLast7Days

@@ -231,16 +231,16 @@ function MetricCard({
   );
 }
 
-function CustomerBadge({ name, index }: { name: string; index: number }) {
-  const colors = [trovanColors.semantic.success, '#111827', trovanColors.semantic.blue, trovanColors.semantic.teal, trovanColors.semantic.purple];
+function CustomerBadge({ name }: { name: string }) {
   return (
     <Box
+      aria-hidden="true"
       sx={{
         width: 30,
         height: 30,
         borderRadius: '50%',
-        bgcolor: colors[index % colors.length],
-        color: '#fff',
+        bgcolor: (theme) => theme.palette.mode === 'dark' ? '#204d4a' : '#ddf1ed',
+        color: (theme) => theme.palette.mode === 'dark' ? '#e3fbf7' : '#0b504c',
         display: 'grid',
         placeItems: 'center',
         fontSize: 11,
@@ -470,6 +470,12 @@ export default function CustomersPage() {
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', xl: 'minmax(0, 1fr) 480px' }, gap: 1.5 }}>
         <Box sx={{ minWidth: 0 }}>
           <Stack className="workspace-toolbar" direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.75 }}>
+            <TextField
+              size="small" placeholder="Search customers..." inputProps={{ 'aria-label': 'Search customers' }}
+              value={search} onChange={(event) => setSearch(event.target.value)}
+              sx={{ width: { xs: '100%', sm: 300 } }}
+              InputProps={{ startAdornment: <SearchOutlined sx={{ mr: 1, color: 'text.secondary', fontSize: 18 }} /> }}
+            />
             <Stack direction="row" spacing={1.1}>
               <Button variant="contained" startIcon={<AddOutlined />} onClick={openCreate}>Add Customer</Button>
               <Button variant="outlined" startIcon={<DownloadOutlined />} onClick={() => setImportDialogOpen(true)}>Import</Button>
@@ -518,16 +524,6 @@ export default function CustomersPage() {
           </Stack>
 
           <PrototypePanel>
-            <Stack direction="row" spacing={1} sx={{ p: 1.25, borderBottom: '1px solid', borderColor: 'divider' }}>
-              <TextField
-                size="small"
-                placeholder="Search customers..."
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                sx={{ flex: 1, '& .MuiOutlinedInput-root': { height: 36, borderRadius: '9px' } }}
-                InputProps={{ startAdornment: <SearchOutlined sx={{ mr: 1, color: 'text.secondary', fontSize: 18 }} /> }}
-              />
-            </Stack>
             <TableContainer>
               <Table size="small">
                 <TableHead>
@@ -540,7 +536,7 @@ export default function CustomersPage() {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {visibleCustomers.map((customer, index) => {
+                  {visibleCustomers.map((customer) => {
                     const selected = customer.id === selectedCustomer?.id;
                     const customerJobs = jobsByCustomer.get(customer.id) ?? [];
                     const openJobs = customerJobs.filter((job) =>
@@ -583,7 +579,7 @@ export default function CustomersPage() {
                       >
                         <TableCell>
                           <Stack direction="row" spacing={1} alignItems="center">
-                            <CustomerBadge name={customer.name} index={index} />
+                            <CustomerBadge name={customer.name} />
                             <Box>
                               <Typography sx={{ fontSize: 12, fontWeight: 600 }}>{customer.name}</Typography>
                               <Typography sx={{ fontSize: 11, color: 'text.secondary' }}>{customer.id}</Typography>
@@ -617,9 +613,11 @@ export default function CustomersPage() {
             </TableContainer>
             <Stack direction={{ xs: 'column', sm: 'row' }} alignItems={{ xs: 'flex-start', sm: 'center' }} justifyContent="space-between" spacing={0.35} sx={{ px: 1.5, py: 1.15, borderTop: '1px solid', borderColor: 'divider' }}>
               <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>
-                Showing 1 to {visibleCustomers.length} of {Math.max(customers.length, visibleCustomers.length)} customers
+                {visibleCustomers.length
+                  ? `Showing 1 to ${visibleCustomers.length} of ${customers.length} customers`
+                  : customers.length ? 'No customers match your filters.' : 'No customers yet.'}
               </Typography>
-              <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>All matching customers are shown.</Typography>
+              {visibleCustomers.length > 0 && <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>All matching customers are shown.</Typography>}
             </Stack>
           </PrototypePanel>
         </Box>

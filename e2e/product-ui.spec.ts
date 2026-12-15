@@ -60,7 +60,7 @@ async function gotoRoutingWorkspace(
   if (!waitForWorkspace) return;
 
   await expect(page.getByTestId('routing-workspace-page')).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText('Route Planning & Optimization').first()).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: 'Plan routes' })).toBeVisible();
   await expect(page.getByTestId('routing-map-panel')).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId('routing-map-mode-state')).toBeVisible({ timeout: 20_000 });
 }
@@ -250,10 +250,11 @@ test.describe('routing workspace product UI', () => {
     await gotoRoutingWorkspace(page, testInfo, 'dense-route-day');
 
     await expect(page.getByTestId('routing-service-date-control')).toBeVisible();
-    await expect(page.getByTestId('routing-planning-unassigned-panel')).toContainText(/Unassigned Jobs/i);
-    await expect(page.getByTestId('routing-planning-unassigned-panel').getByRole('button', { name: /^Filters$/ })).toBeVisible();
     await expect(page.getByTestId('routing-route-summaries-panel')).toContainText(/Route Summaries/i);
     await expect(page.getByTestId('routing-route-summary-filter')).toContainText(/Attention/i);
+    await page.getByRole('button', { name: /^Unassigned \d+$/ }).click();
+    await expect(page.getByTestId('routing-planning-unassigned-panel')).toContainText(/Unassigned Jobs/i);
+    await expect(page.getByTestId('routing-planning-unassigned-panel').getByRole('button', { name: /^Filters$/ })).toBeVisible();
     await expect(page.getByTestId('routing-planning-alerts-panel')).toContainText(/Alerts/i);
     await expect(page.getByTestId('routing-scenario-cards')).toContainText(/Scenarios/i);
     await expect(page.getByTestId('routing-best-fit-0')).toContainText(/Best fit/i);
@@ -389,7 +390,7 @@ test.describe('routing workspace product UI', () => {
   });
 
   test('compact routing view keeps jobs and best-fit recommendations accessible', async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: 1024, height: 900 });
+    await page.setViewportSize({ width: 720, height: 900 });
     await gotoRoutingWorkspace(page, testInfo, 'dense-route-day');
 
     await page.getByRole('button', { name: 'Jobs', exact: true }).click();
@@ -407,7 +408,7 @@ test.describe('routing workspace product UI', () => {
   });
 
   test('compact route summaries keep saved views and column controls accessible without overflow', async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: 1024, height: 900 });
+    await page.setViewportSize({ width: 720, height: 900 });
     await gotoRoutingWorkspace(page, testInfo, 'dense-route-day');
 
     await page.getByRole('button', { name: 'Routes', exact: true }).click();
@@ -478,7 +479,7 @@ test.describe('routing workspace product UI', () => {
   });
 
   test('compact route lanes expose the same batch-move workflow without overflow', async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: 1024, height: 900 });
+    await page.setViewportSize({ width: 720, height: 900 });
     await gotoRoutingWorkspace(page, testInfo, 'clean-route-day');
     await page.getByRole('button', { name: 'Routes', exact: true }).click();
     const { sourceLane, targetLane } = await findMovableLanePair(page);
@@ -605,7 +606,7 @@ test.describe('routing workspace product UI', () => {
       expect(familiarityBounds.x + familiarityBounds.width).toBeLessThanOrEqual(viewport.width + 1);
     }
 
-    await page.setViewportSize({ width: 1024, height: 900 });
+    await page.setViewportSize({ width: 720, height: 900 });
     await page
       .getByTestId('routing-compact-panel-toggle')
       .getByRole('button', { name: 'Routes', exact: true })
@@ -643,9 +644,10 @@ test.describe('routing workspace product UI', () => {
   test('job, route, driver, and vehicle filters narrow current routing content', async ({ page }, testInfo) => {
     await gotoRoutingWorkspace(page, testInfo, 'dense-route-day');
 
+    await expect(page.getByTestId('routing-route-summaries-panel')).toContainText(/RT-|Route Summaries/i);
+    await page.getByRole('button', { name: /^Unassigned \d+$/ }).click();
     await expect(page.getByTestId('routing-planning-unassigned-panel')).toBeVisible();
     await expect(page.getByTestId('routing-planning-unassigned-panel').getByRole('button', { name: /^Filters$/ })).toBeVisible();
-    await expect(page.getByTestId('routing-route-summaries-panel')).toContainText(/RT-|Route Summaries/i);
     await setMapMode(page, 'All routes');
     await expect(page.getByTestId('routing-route-timeline-strip')).toContainText('All routes');
   });
@@ -858,11 +860,12 @@ test.describe('routing workspace product UI', () => {
     await gotoRoutingWorkspace(page, testInfo, 'dense-route-day');
 
     await expect(page.getByTestId('routing-planning-kpis')).toContainText(/Total Miles/i);
-    await expect(page.getByTestId('routing-planning-unassigned-panel')).toContainText(/Unassigned Jobs/i);
     await expect(page.getByTestId('routing-route-summaries-panel')).toContainText(/Route Summaries/i);
+    await page.getByRole('button', { name: /^Unassigned \d+$/ }).click();
+    await expect(page.getByTestId('routing-planning-unassigned-panel')).toContainText(/Unassigned Jobs/i);
     await expect(page.getByText(/\bmi\b/i).first()).toBeVisible();
     await expect(page.getByText(/\bkm\b/i)).toHaveCount(0);
-    await expect(page.getByText('Route Planning & Optimization').first()).toBeVisible();
+    await expect(page.getByRole('heading', { level: 1, name: 'Plan routes' })).toBeVisible();
   });
 
   test('routing workspace restores user-scoped planning preferences without route selections', async ({ page }, testInfo) => {

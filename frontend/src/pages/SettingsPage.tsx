@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link as RouterLink } from '../router';
+import { Link as RouterLink, useLocation, useNavigate } from '../router';
 import { AssistedPilotChecklist } from '../components/AssistedPilotChecklist';
 import type { SvgIconComponent } from '@mui/icons-material';
 import {
@@ -137,13 +137,13 @@ const settingsSections: SettingsSectionMeta[] = [
   {
     id: 'billing',
     label: 'Billing',
-    description: 'Plan readiness, Stripe posture, and commercial status.',
+    description: 'Plan, payment setup and billing contacts.',
     icon: CreditCardOutlinedIcon,
   },
   {
     id: 'platform',
-    label: 'Platform',
-    description: 'API keys, webhook endpoints, delivery replay, and comms.',
+    label: 'Integrations',
+    description: 'API keys, webhook endpoints and delivery history.',
     icon: HubOutlinedIcon,
   },
   {
@@ -158,11 +158,13 @@ function SettingsSummaryCard({
   label,
   value,
   note,
+  status,
   tone = 'default',
 }: {
   label: string;
   value: string;
   note: string;
+  status: string;
   tone?: StatusPillTone;
 }) {
   return (
@@ -172,7 +174,7 @@ function SettingsSummaryCard({
           <Typography variant="body2" component="div" color="text.secondary">
             {label}
           </Typography>
-          <StatusPill label={tone === 'default' ? 'stable' : tone} tone={tone} />
+          <StatusPill label={status} tone={tone} />
         </Stack>
         <Typography variant="h5" component="div">
           {value}
@@ -268,7 +270,20 @@ function SettingsSectionButton({
 }
 
 export default function SettingsPage() {
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>('overview');
+  const location = useLocation();
+  const navigate = useNavigate();
+  const requestedSection = new URLSearchParams(location.search).get('section');
+  const activeSection = location.pathname === '/billing' ? 'billing'
+    : location.pathname === '/integrations' ? 'platform'
+    : settingsSections.find(section => section.id === requestedSection)?.id ?? 'overview';
+  const setActiveSection = (id: SettingsSectionId) => {
+    if (id === activeSection) return;
+    const search = new URLSearchParams(location.search);
+    const pathname = id === 'billing' ? '/billing' : id === 'platform' ? '/integrations' : '/settings';
+    if (id === 'overview' || pathname !== '/settings') search.delete('section');
+    else search.set('section', id);
+    navigate({ pathname, search: search.toString(), hash: '' });
+  };
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
   const [timezone, setTimezone] = useState('UTC');
@@ -409,6 +424,7 @@ export default function SettingsPage() {
     () => [
       {
         label: 'Workspace',
+        status: currentOrganization ? 'Selected' : 'Not selected',
         value: currentOrganization?.name || 'No organization',
         note: currentOrganization?.membership
           ? `${currentOrganization.membership.role} access • ${currentOrganization.serviceTimezone || 'UTC'}`
@@ -417,12 +433,14 @@ export default function SettingsPage() {
       },
       {
         label: 'Identity',
-        value: authConfig?.configured ? 'WorkOS ready' : 'Local dev mode',
-        note: `${sessionSummary} • ${authConfig?.localLoginAllowed ? 'local login allowed' : 'local login disabled'}`,
+        status: !authConfig ? 'Unavailable' : authConfig.configured ? 'Configured' : 'Not configured',
+        value: 'WorkOS',
+        note: authConfig ? `${sessionSummary} • ${authConfig.localLoginAllowed ? 'local login allowed' : 'local login disabled'}` : sessionSummary,
         tone: authConfig?.configured ? 'success' : 'warning',
       },
       {
         label: 'Operations',
+        status: !trackingReadiness ? 'Unavailable' : trackingReadiness.summary.activeVehicles ? 'Reporting' : 'No reports',
         value: `${driverCount} drivers / ${vehicleCount} vehicles`,
         note: trackingReadiness
           ? `${trackingReadiness.summary.activeVehicles} active telemetry sources`
@@ -430,11 +448,12 @@ export default function SettingsPage() {
         tone: trackingReadiness?.summary.activeVehicles ? 'success' : 'info',
       },
       {
-        label: 'Platform',
-        value: `${platformOverview?.apiKeysActive ?? 0} keys • ${platformOverview?.webhooksActive ?? 0} hooks`,
-        note: billingOverview?.stripeConfigured
-          ? 'Billing provider configured'
-          : 'Stripe still needs live configuration',
+        label: 'Integrations',
+        status: !platformOverview || !billingOverview ? 'Unavailable'
+          : platformOverview.controls.signedWebhooksEnabled && billingOverview.stripeConfigured ? 'Configured' : 'Review setup',
+        value: platformOverview ? `${platformOverview.apiKeysActive} keys • ${platformOverview.webhooksActive} webhooks` : 'No data',
+        note: !billingOverview ? 'Billing setup unavailable'
+          : billingOverview.stripeConfigured ? 'Billing provider configured' : 'Billing provider not configured',
         tone:
           platformOverview?.controls.signedWebhooksEnabled && billingOverview?.stripeConfigured
             ? 'success'
@@ -444,11 +463,12 @@ export default function SettingsPage() {
       label: string;
       value: string;
       note: string;
+      status: string;
       tone: StatusPillTone;
     }>,
     [
       authConfig,
-      billingOverview?.stripeConfigured,
+      billingOverview,
       currentOrganization,
       driverCount,
       platformOverview,
@@ -1856,6 +1876,7 @@ export default function SettingsPage() {
               label={card.label}
               value={card.value}
               note={card.note}
+              status={card.status}
               tone={card.tone}
             />
           </Grid>
@@ -1873,14 +1894,8 @@ export default function SettingsPage() {
           >
             <Stack spacing={1.5}>
               <Box sx={{ display: { xs: 'none', lg: 'block' } }}>
-                <Typography variant="subtitle2" component="div" sx={{ color: trovanColors.copper[600] }}>
-                  Control console
-                </Typography>
                 <Typography variant="h5" component="div" sx={{ mt: 0.5 }}>
                   Workspace settings
-                </Typography>
-                <Typography variant="body2" component="div" color="text.secondary" sx={{ mt: 0.75 }}>
-                  Use the left rail to switch between focused admin workspaces instead of scrolling one long document.
                 </Typography>
               </Box>
 

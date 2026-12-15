@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { preparePreviewSession } from './helpers/preview-session';
+import { loadStartedPreviewRoute } from './helpers/started-preview-route';
 
 const authToken =
   process.env.STAGING_DRIVER_AUTH_TOKEN ||
@@ -12,6 +13,7 @@ async function gotoReady(page: Page, routePath: string) {
   await preparePreviewSession(page, {
     role: 'driver',
     authToken,
+    resetPreviewState: false,
   });
   await page.goto(routePath, { waitUntil: 'domcontentloaded', timeout: 20_000 });
   await page.locator('#root').waitFor({ state: 'visible', timeout: 10_000 });
@@ -56,7 +58,7 @@ test.describe('driver mobile execution flow', () => {
     await expectNoHorizontalOverflow(page);
   });
 
-  test('driver can complete the guided arrive, proof, message, and depart flow', async ({ page }) => {
+  test('driver waits for dispatch, then completes proof, message, and departure', async ({ page }) => {
     const failedResponses: string[] = [];
     page.on('response', (response) => {
       if (response.status() >= 500) {
@@ -74,8 +76,14 @@ test.describe('driver mobile execution flow', () => {
     await expectNoHorizontalOverflow(page);
     await expect(page.getByRole('button', { name: /^Depart$/i })).toHaveCount(0);
 
-    await page.getByRole('button', { name: /^Arrive$/i }).click();
-    await expect(page.getByText(/Arrival recorded/i)).toBeVisible();
+    if (!authToken) {
+      await expect(page.getByText('Waiting for dispatch', { exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: /^Arrive$/i })).toHaveCount(0);
+      expect(await loadStartedPreviewRoute(page, 'route-beta-002')).toBe(true);
+    } else {
+      await page.getByRole('button', { name: /^Arrive$/i }).click();
+      await expect(page.getByText(/Arrival recorded/i)).toBeVisible();
+    }
     await expect(page.getByRole('button', { name: /capture signature/i })).toBeVisible();
 
     await page.getByRole('button', { name: 'Stop details', exact: true }).click();

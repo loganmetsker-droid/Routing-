@@ -333,6 +333,15 @@ export default function DriversPage() {
       ) : null}
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', xl: 'minmax(0, 1fr) 430px' }, gap: 1.5 }}>
         <Box sx={{ minWidth: 0 }}>
+          <Stack className="workspace-toolbar" direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 1.75 }}>
+            <TextField
+              size="small" placeholder="Search drivers..." inputProps={{ 'aria-label': 'Search drivers' }}
+              value={search} onChange={(event) => setSearch(event.target.value)}
+              sx={{ width: { xs: '100%', sm: 300 } }}
+              InputProps={{ startAdornment: <SearchOutlined sx={{ mr: 1, color: 'text.secondary', fontSize: 18 }} /> }}
+            />
+            <Button variant="contained" onClick={openCreate}>Add Driver</Button>
+          </Stack>
           <Box className="workspace-metrics">
             <DriverMetric icon={<PersonOutlineOutlined />} label="Active roster" value={String(activeDrivers.length)} footer="Saved active driver records" />
             <DriverMetric icon={<LocalShippingOutlined />} label="Vehicle assignments" value={String(assignedVehicleDrivers.length)} footer="Active drivers with a vehicle" tone={trovanColors.semantic.teal} />
@@ -343,17 +352,6 @@ export default function DriversPage() {
           <Panel>
             <Stack className="workspace-toolbar" direction={{ xs: 'column', sm: 'row' }} alignItems={{ xs: 'stretch', sm: 'center' }} justifyContent="space-between" spacing={1} sx={{ px: 1.7, py: 1.35, borderBottom: '1px solid', borderColor: 'divider' }}>
               <Typography sx={{ fontSize: 16, fontWeight: 600 }}>Driver Roster</Typography>
-              <Stack direction="row" spacing={1}>
-                <TextField
-                  size="small"
-                  placeholder="Search drivers..."
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  sx={{ width: { xs: '100%', sm: 260 }, '& .MuiOutlinedInput-root': { height: 36, borderRadius: '9px' } }}
-                  InputProps={{ startAdornment: <SearchOutlined sx={{ mr: 1, color: 'text.secondary', fontSize: 18 }} /> }}
-                />
-                <Button variant="outlined" size="small" onClick={openCreate}>Add Driver</Button>
-              </Stack>
             </Stack>
 
             <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ px: 1.7, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>

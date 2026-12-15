@@ -25,6 +25,7 @@ import {
   ListItem,
   ListItemIcon,
   ListItemText,
+  ListSubheader,
   Menu,
   MenuItem,
   Stack,
@@ -44,6 +45,7 @@ import {
   RocketLaunchRounded as RocketLaunchRoundedIcon,
   SupportAgentRounded as SupportAgentRoundedIcon,
   MenuRounded as MenuRoundedIcon,
+  PlayCircleOutlineRounded as PlayCircleOutlineRoundedIcon,
   WarehouseRounded as WarehouseRoundedIcon,
 } from '@mui/icons-material';
 import { trovanBrandAssets, trovanColors, trovanTypography } from '../../theme/designTokens';
@@ -68,6 +70,7 @@ import {
   securityControls,
   supportTopics,
   supportFaqs,
+  sampleFleetAlt,
   workflowPages,
 } from './publicSiteData';
 import publicSeo from './publicSeo.json';
@@ -94,7 +97,6 @@ const sectionWidth = 'min(1180px, calc(100% - 32px))';
 const BOOK_DEMO_CTA = 'Book demo';
 const ROUTE_AUDIT_CTA = 'Get a free route audit';
 const PRODUCT_WALKTHROUGH_CTA = 'Watch a Demo';
-const { source: PRODUCT_TOUR_VIDEO_SRC, poster: PRODUCT_TOUR_POSTER_SRC, captions: PRODUCT_TOUR_CAPTIONS_SRC } = productTour;
 const PUBLIC_SITE_ORIGIN = 'https://trytrovan.com';
 const SOCIAL_PREVIEW_URL = `${PUBLIC_SITE_ORIGIN}/marketing/product-routing.webp`;
 const LEAD_SUBMISSION_TIMEOUT_MS = 10_000;
@@ -580,31 +582,10 @@ function CookiePreferencesModal({
   );
 }
 
-function BrandLockup({ width = 194 }: { width?: number }) {
-  const height = Math.round((width * 261) / 1000);
-  // Preserve the approved live treatment of the original artwork.
-  const backgroundMask = 'url("/brand/assets/trovan-logo-background-mask.svg")';
+function BrandLockup({ width = 148 }: { width?: number }) {
   return (
-    <Box
-      component="img"
-      src={trovanBrandAssets.primaryLockupCrop}
-      alt="Trovan — Intelligent routes. Delivered."
-      width={width}
-      height={height}
-      sx={{
-        width,
-        height,
-        display: 'block',
-        objectFit: 'contain',
-        objectPosition: 'left center',
-        filter: 'none',
-        WebkitMaskImage: backgroundMask,
-        maskImage: backgroundMask,
-        maskSize: '100% 100%',
-        maskRepeat: 'no-repeat',
-        maskMode: 'alpha',
-      }}
-    />
+    <img src={trovanBrandAssets.halfScript} alt="Trovan" width={width}
+      height={Math.round(width * 37 / 144)} style={{ display: 'block', objectFit: 'contain' }} />
   );
 }
 
@@ -662,81 +643,11 @@ const resourceMegaMenuItems = [
   },
 ];
 
-function MegaMenuCard({
-  href,
-  title,
-  body,
-  icon: Icon,
-  onClick,
-}: {
-  href: string;
-  title: string;
-  body: string;
-  icon: ElementType;
-  onClick: () => void;
-}) {
-  return (
-    <Box
-      component={RouterLink}
-      to={href}
-      role="menuitem"
-      onClick={onClick}
-      sx={{
-        display: 'grid',
-        gridTemplateColumns: '34px 1fr',
-        gap: 1.2,
-        p: 1.5,
-        borderRadius: 1.2,
-        color: trovanColors.black[950],
-        textDecoration: 'none',
-        border: `1px solid ${alpha(trovanColors.black[900], 0.08)}`,
-        bgcolor: '#FFFFFF',
-        transition: 'transform 180ms ease, border-color 180ms ease, box-shadow 180ms ease',
-        '&:hover': {
-          transform: 'translateY(-2px)',
-          borderColor: alpha(trovanColors.copper[500], 0.45),
-          boxShadow: '0 14px 34px rgba(31,26,23,0.09)',
-        },
-        '&:focus-visible': {
-          outline: `3px solid ${alpha(trovanColors.copper[500], 0.32)}`,
-          outlineOffset: 2,
-        },
-      }}
-    >
-      <Box
-        sx={{
-          width: 34,
-          height: 34,
-          borderRadius: 1,
-          display: 'grid',
-          placeItems: 'center',
-          bgcolor: alpha(trovanColors.copper[50], 0.9),
-          color: trovanColors.copper[700],
-        }}
-      >
-        <Icon fontSize="small" />
-      </Box>
-      <Box>
-        <Typography sx={{ fontWeight: 900, lineHeight: 1.2 }}>{title}</Typography>
-        <Typography sx={{ mt: 0.5, color: alpha(trovanColors.black[900], 0.66), fontSize: 13.5, lineHeight: 1.38 }}>
-          {body}
-        </Typography>
-      </Box>
-    </Box>
-  );
-}
-
 function PublicHeader({ onOpenRequest }: { onOpenRequest: (requestType: RequestType) => void }) {
-  const [productAnchor, setProductAnchor] = useState<HTMLElement | null>(null);
-  const [solutionsAnchor, setSolutionsAnchor] = useState<HTMLElement | null>(null);
-  const [resourcesAnchor, setResourcesAnchor] = useState<HTMLElement | null>(null);
-  const [companyAnchor, setCompanyAnchor] = useState<HTMLElement | null>(null);
+  const [menu, setMenu] = useState<{ anchor: HTMLElement; label: 'Product' | 'Resources' } | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMenus = () => {
-    setProductAnchor(null);
-    setSolutionsAnchor(null);
-    setResourcesAnchor(null);
-    setCompanyAnchor(null);
+    setMenu(null);
     setMobileOpen(false);
   };
 
@@ -768,139 +679,51 @@ function PublicHeader({ onOpenRequest }: { onOpenRequest: (requestType: RequestT
       links: companyLinks,
     },
   ];
+  const menuButton = (label: 'Product' | 'Resources') => (
+    <Button color="inherit" endIcon={<KeyboardArrowDownRoundedIcon />} aria-haspopup="menu"
+      aria-expanded={menu?.label === label} aria-controls={menu?.label === label ? 'buyer-nav-menu' : undefined}
+      onClick={event => setMenu({ anchor: event.currentTarget, label })}>
+      {label}
+    </Button>
+  );
+  const groups = menu?.label === 'Product' ? mobileSections.slice(0, 2) : mobileSections.slice(2);
 
   return (
-    <Box
-      component="header"
-      sx={{
-        position: 'sticky',
-        top: 0,
-        zIndex: 30,
-        borderBottom: `1px solid ${alpha('#FFF8ED', 0.1)}`,
-        bgcolor: alpha(trovanColors.black[950], 0.88),
-        backdropFilter: 'blur(18px)',
-      }}
-    >
-      <Box sx={{ width: sectionWidth, mx: 'auto', minHeight: 68, display: 'flex', alignItems: 'center', gap: 1.2 }}>
-        <Box component={RouterLink} to="/" aria-label="Trovan home" sx={{ display: 'flex', alignItems: 'center', mr: 'auto', textDecoration: 'none' }}>
-          <BrandLockup />
-        </Box>
-
-        <Stack component="nav" direction="row" spacing={0.5} sx={{ display: { xs: 'none', lg: 'flex' } }} aria-label="Main navigation">
-          <Button color="inherit" endIcon={<KeyboardArrowDownRoundedIcon />} aria-haspopup="menu" aria-expanded={Boolean(productAnchor)} onClick={(event) => setProductAnchor(event.currentTarget)} sx={{ color: alpha('#FFF8ED', 0.82) }}>
-            Product
-          </Button>
-          <Button color="inherit" endIcon={<KeyboardArrowDownRoundedIcon />} aria-haspopup="menu" aria-expanded={Boolean(solutionsAnchor)} onClick={(event) => setSolutionsAnchor(event.currentTarget)} sx={{ color: alpha('#FFF8ED', 0.82) }}>
-            Solutions
-          </Button>
-          {primaryLinks.map((item) => (
-            <Button key={item.href} component={RouterLink} to={item.href} color="inherit" sx={{ color: alpha('#FFF8ED', 0.82) }}>
+    <header className="buyer-header">
+      <div className="buyer-bar">
+        <RouterLink to="/" aria-label="Trovan home"><BrandLockup /></RouterLink>
+        <nav aria-label="Main navigation">
+          {menuButton('Product')}
+          <Button component={RouterLink} to="/pricing" color="inherit">Pricing</Button>
+          <Button component={RouterLink} to="/security" color="inherit">Security</Button>
+          {menuButton('Resources')}
+        </nav>
+        <div className="buyer-header-actions">
+          <a className="buyer-signin" href="/login">Sign in</a>
+          <button type="button" className="buyer-sales" onClick={() => onOpenRequest('Implementation planning')}>Talk to us</button>
+          <IconButton aria-label="Open navigation" aria-expanded={mobileOpen} onClick={() => setMobileOpen(true)} sx={{ color: 'inherit' }}>
+            <MenuRoundedIcon />
+          </IconButton>
+        </div>
+      </div>
+      <Menu anchorEl={menu?.anchor} open={Boolean(menu)} onClose={closeMenus}
+        MenuListProps={{ id: 'buyer-nav-menu', 'aria-label': menu?.label }}
+        PaperProps={{ sx: { mt: 1, width: 280, maxHeight: 'calc(100dvh - 108px)', bgcolor: '#fff', color: '#162b33' } }}>
+        {groups.flatMap(group => [
+          <ListSubheader key={group.title} disableSticky sx={{ bgcolor: '#fff', color: '#52616a', fontSize: 13, lineHeight: '36px' }}>
+            {group.title}
+          </ListSubheader>,
+          ...group.links.map(item => (
+            <MenuItem key={item.href} component={RouterLink} to={item.href} onClick={closeMenus}
+              sx={{ minHeight: 42, '&:hover, &.Mui-focusVisible': { bgcolor: '#e1f4ef', color: '#054c48' } }}>
               {item.label}
-            </Button>
-          ))}
-          <Button color="inherit" endIcon={<KeyboardArrowDownRoundedIcon />} aria-haspopup="menu" aria-expanded={Boolean(resourcesAnchor)} onClick={(event) => setResourcesAnchor(event.currentTarget)} sx={{ color: alpha('#FFF8ED', 0.82) }}>
-            Resources
-          </Button>
-          <Button color="inherit" endIcon={<KeyboardArrowDownRoundedIcon />} aria-haspopup="menu" aria-expanded={Boolean(companyAnchor)} onClick={(event) => setCompanyAnchor(event.currentTarget)} sx={{ color: alpha('#FFF8ED', 0.82) }}>
-            Company
-          </Button>
-        </Stack>
-
-        <Button
-          variant="contained"
-          onClick={() => onOpenRequest('Book demo')}
-          sx={{ display: { xs: 'none', sm: 'inline-flex' } }}
-        >
-          {BOOK_DEMO_CTA}
-        </Button>
-        <Button component="a" href="/login" variant="outlined">
-          Sign in
-        </Button>
-        <IconButton aria-label="Open navigation" aria-expanded={mobileOpen} onClick={() => setMobileOpen(true)} sx={{ display: { xs: 'inline-flex', lg: 'none' }, color: '#FFF8ED' }}>
-          <MenuRoundedIcon />
-        </IconButton>
-      </Box>
-
-      <Menu
-        anchorEl={productAnchor}
-        open={Boolean(productAnchor)}
-        onClose={closeMenus}
-        MenuListProps={{ sx: { p: 0 } }}
-        PaperProps={{ sx: { mt: 1, width: 760, maxWidth: 'calc(100vw - 32px)', borderRadius: 2, overflow: 'hidden' } }}
-      >
-        <Box sx={{ p: 2.4, bgcolor: trovanColors.stone[0], color: trovanColors.black[950] }}>
-          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} justifyContent="space-between" sx={{ mb: 2 }}>
-            <Box>
-              <Typography component="h2" sx={{ color: trovanColors.black[950], fontFamily: trovanTypography.brandFontFamily, fontSize: 28, lineHeight: 1 }}>
-                Route day workflows
-              </Typography>
-              <Typography sx={{ mt: 0.8, color: alpha(trovanColors.black[900], 0.66), maxWidth: 510 }}>
-                Plan, dispatch, driver execution, tracking, and proof stay connected across the whole route day.
-              </Typography>
-            </Box>
-            <Button component={RouterLink} to="/platform" onClick={closeMenus} variant="outlined" endIcon={<ArrowForwardRoundedIcon />} sx={{ alignSelf: { xs: 'flex-start', sm: 'center' }, color: trovanColors.copper[700], borderColor: alpha(trovanColors.copper[600], 0.44) }}>
-              Platform overview
-            </Button>
-          </Stack>
-          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1.2 }}>
-            {workflowPages.map((item) => (
-              <MegaMenuCard key={item.path} href={item.path} title={item.navLabel} body={item.outcome} icon={item.icon} onClick={closeMenus} />
-            ))}
-          </Box>
-        </Box>
-      </Menu>
-      <Menu
-        anchorEl={solutionsAnchor}
-        open={Boolean(solutionsAnchor)}
-        onClose={closeMenus}
-        MenuListProps={{ sx: { p: 0 } }}
-        PaperProps={{ sx: { mt: 1, width: 720, maxWidth: 'calc(100vw - 32px)', borderRadius: 2, overflow: 'hidden' } }}
-      >
-        <Box sx={{ p: 2.4, bgcolor: trovanColors.stone[0], color: trovanColors.black[950] }}>
-          <Typography component="h2" sx={{ color: trovanColors.black[950], fontFamily: trovanTypography.brandFontFamily, fontSize: 28, lineHeight: 1 }}>
-            Built for route-heavy operators
-          </Typography>
-          <Typography sx={{ mt: 0.8, color: alpha(trovanColors.black[900], 0.66), maxWidth: 540 }}>
-            Find the workflow that fits your delivery, distribution or fleet team.
-          </Typography>
-          <Box sx={{ mt: 2, display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1.2 }}>
-            {solutionMenuItems.map((item) => (
-              <MegaMenuCard key={item.href} href={item.href} title={item.label} body={item.body} icon={item.icon} onClick={closeMenus} />
-            ))}
-          </Box>
-        </Box>
-      </Menu>
-      <Menu
-        anchorEl={resourcesAnchor}
-        open={Boolean(resourcesAnchor)}
-        onClose={closeMenus}
-        MenuListProps={{ sx: { p: 0 } }}
-        PaperProps={{ sx: { mt: 1, width: 720, maxWidth: 'calc(100vw - 32px)', borderRadius: 2, overflow: 'hidden' } }}
-      >
-        <Box sx={{ p: 2.4, bgcolor: trovanColors.stone[0], color: trovanColors.black[950] }}>
-          <Typography component="h2" sx={{ color: trovanColors.black[950], fontFamily: trovanTypography.brandFontFamily, fontSize: 28, lineHeight: 1 }}>
-            Launch resources
-          </Typography>
-          <Typography sx={{ mt: 0.8, color: alpha(trovanColors.black[900], 0.66), maxWidth: 540 }}>
-            Prepare for a pilot, review security practices or get help with your workspace.
-          </Typography>
-          <Box sx={{ mt: 2, display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1.2 }}>
-            {resourceMegaMenuItems.map((item) => (
-              <MegaMenuCard key={item.href} href={item.href} title={item.label} body={item.body} icon={item.icon} onClick={closeMenus} />
-            ))}
-          </Box>
-        </Box>
-      </Menu>
-      <Menu anchorEl={companyAnchor} open={Boolean(companyAnchor)} onClose={closeMenus}>
-        {companyLinks.map((item) => (
-          <MenuItem key={item.href} component={RouterLink} to={item.href} onClick={closeMenus}>
-            {item.label}
-          </MenuItem>
-        ))}
+            </MenuItem>
+          )),
+        ])}
       </Menu>
 
       <Drawer anchor="right" open={mobileOpen} onClose={() => setMobileOpen(false)}>
-        <Box sx={{ width: 310, p: 2.5, bgcolor: trovanColors.black[950], color: '#FFF8ED', minHeight: '100%' }}>
+        <Box sx={{ width: 'min(310px, 100vw)', p: 2.5, bgcolor: '#1c333a', color: '#FFF8ED', minHeight: '100%', overflowY: 'auto' }}>
           <Stack direction="row" alignItems="center" justifyContent="space-between">
             <BrandLockup width={154} />
             <IconButton aria-label="Close navigation" onClick={() => setMobileOpen(false)} sx={{ color: '#FFF8ED' }}>
@@ -910,7 +733,7 @@ function PublicHeader({ onOpenRequest }: { onOpenRequest: (requestType: RequestT
           <Stack spacing={1.5} sx={{ mt: 3 }}>
             {mobileSections.map((section) => (
               <Box key={section.title} sx={{ p: 1.2, borderRadius: 1.5, border: `1px solid ${alpha('#FFF8ED', 0.1)}`, bgcolor: alpha('#FFF8ED', 0.04) }}>
-                <Typography sx={{ px: 1, color: trovanColors.copper[200], fontWeight: 900, fontSize: 12, textTransform: 'uppercase' }}>
+                <Typography sx={{ px: 1, color: '#95e3d5', fontWeight: 600, fontSize: 14 }}>
                   {section.title}
                 </Typography>
                 <Stack spacing={0.2} sx={{ mt: 0.8 }}>
@@ -927,16 +750,16 @@ function PublicHeader({ onOpenRequest }: { onOpenRequest: (requestType: RequestT
               variant="contained"
               onClick={() => {
                 closeMenus();
-                onOpenRequest('Book demo');
+                onOpenRequest('Implementation planning');
               }}
             >
-              {BOOK_DEMO_CTA}
+              Talk to us
             </Button>
             <Button component="a" href="/login" onClick={closeMenus} variant="outlined">Sign in</Button>
           </Stack>
         </Box>
       </Drawer>
-    </Box>
+    </header>
   );
 }
 
@@ -1006,7 +829,7 @@ function MarketingShell({
       <Box component="main" id="public-content" tabIndex={-1}>{children}</Box>
       <PublicFooter
         onCookiePreferences={onCookiePreferences}
-        onContact={() => onOpenRequest('Book demo')}
+        onContact={() => onOpenRequest('Implementation planning')}
       />
     </Box>
   );
@@ -1339,172 +1162,16 @@ function MobileAppProofFrame({ src, alt }: { src: string; alt: string }) {
 
 function DispatchWorkflowFrame() {
   return (
-    <Box
-      aria-label="Dispatch workflow preview"
-      data-testid="product-app-frame"
-      sx={{
-        borderRadius: 2,
-        bgcolor: '#151210',
-        border: `1px solid ${alpha(trovanColors.copper[300], 0.16)}`,
-        boxShadow: '0 30px 90px rgba(0,0,0,0.32)',
-        overflow: 'hidden',
-      }}
-    >
-      <ProductFrameHeader detail="Dispatch workflow" />
-      <Box sx={{ p: { xs: 1.2, md: 1.6 }, bgcolor: trovanColors.black[900] }}>
-        <Box sx={{ display: 'grid', gap: 1.2 }}>
-          <Box sx={{ p: 1.2, borderRadius: 1.5, bgcolor: alpha('#FFF8ED', 0.04), border: `1px solid ${alpha('#FFF8ED', 0.08)}` }}>
-            <Typography sx={{ color: trovanColors.copper[200], fontWeight: 900, fontSize: 12, textTransform: 'uppercase' }}>
-              Live board
-            </Typography>
-            <Typography sx={{ mt: 0.45, color: '#FFF8ED', fontWeight: 900 }}>
-              Dispatch sees multiple route lanes, active assignments, and the current route detail together.
-            </Typography>
-            <Box
-              component="img"
-              src="/marketing/product-dispatch.png"
-              alt="Current Trovan dispatch board with unassigned jobs, active routes, live map, and exception communications"
-              loading="lazy"
-              decoding="async"
-              sx={{ display: 'block', width: '100%', mt: 1, borderRadius: 1.2, border: `1px solid ${alpha('#FFF8ED', 0.08)}`, objectFit: 'contain', objectPosition: 'top center' }}
-            />
-          </Box>
-          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 1.2 }}>
-            <Box sx={{ p: 1.2, borderRadius: 1.5, bgcolor: alpha('#FFF8ED', 0.04), border: `1px solid ${alpha('#FFF8ED', 0.08)}` }}>
-              <Typography sx={{ color: trovanColors.copper[200], fontWeight: 900, fontSize: 12, textTransform: 'uppercase' }}>
-                Jobs waiting
-              </Typography>
-              <Typography sx={{ mt: 0.45, color: '#FFF8ED', fontWeight: 900 }}>
-                The queue shows the work already staged for routing and dispatch.
-              </Typography>
-              <Box
-                component="img"
-                src="/marketing/jobs-queue.png"
-                alt="Trovan jobs queue showing staged work already in the routing system"
-                loading="lazy"
-                decoding="async"
-                sx={{ display: 'block', width: '100%', mt: 1, borderRadius: 1.2, border: `1px solid ${alpha('#FFF8ED', 0.08)}`, objectFit: 'contain', objectPosition: 'top center' }}
-              />
-            </Box>
-            <Box sx={{ p: 1.2, borderRadius: 1.5, bgcolor: alpha('#FFF8ED', 0.04), border: `1px solid ${alpha('#FFF8ED', 0.08)}` }}>
-              <Typography sx={{ color: trovanColors.copper[200], fontWeight: 900, fontSize: 12, textTransform: 'uppercase' }}>
-                Exception context
-              </Typography>
-              <Typography sx={{ mt: 0.45, color: '#FFF8ED', fontWeight: 900 }}>
-                Route issues stay attached to the lane, not in a separate text thread.
-              </Typography>
-              <Box
-                component="img"
-                src="/marketing/dispatch-exceptions.png"
-                alt="Trovan exception queue showing route risk, operator actions, and route context"
-                loading="lazy"
-                decoding="async"
-                sx={{ display: 'block', width: '100%', mt: 1, borderRadius: 1.2, border: `1px solid ${alpha('#FFF8ED', 0.08)}`, objectFit: 'contain', objectPosition: 'top center' }}
-              />
-            </Box>
-          </Box>
-          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
-            {[
-              '6 jobs visible in queue',
-              '4 route lanes on screen',
-              'exceptions tied to the route record',
-            ].map((badge) => (
-              <Box key={badge} sx={{ px: 1.1, py: 0.7, borderRadius: 999, bgcolor: alpha(trovanColors.copper[300], 0.14), color: trovanColors.copper[100], fontSize: 11, fontWeight: 900 }}>
-                {badge}
-              </Box>
-            ))}
-          </Stack>
-        </Box>
-      </Box>
-    </Box>
+    <ScreenshotFrame src="/marketing/fleet-dispatch.png"
+      alt={sampleFleetAlt.dispatch} caption="Dispatch" />
   );
 }
 
 function PlatformOverviewFrame() {
   return (
-    <Box
-      aria-label="Platform overview preview"
-      data-testid="product-app-frame"
-      sx={{
-        borderRadius: 2,
-        bgcolor: '#151210',
-        border: `1px solid ${alpha(trovanColors.copper[300], 0.16)}`,
-        boxShadow: '0 30px 90px rgba(0,0,0,0.32)',
-        overflow: 'hidden',
-      }}
-    >
-      <ProductFrameHeader detail="Platform overview" />
-      <Box sx={{ p: { xs: 1.2, md: 1.6 }, bgcolor: trovanColors.black[900], display: 'grid', gap: 1.2 }}>
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 1.2 }}>
-          <Box sx={{ p: 1.2, borderRadius: 1.5, bgcolor: alpha('#FFF8ED', 0.04), border: `1px solid ${alpha('#FFF8ED', 0.08)}` }}>
-            <Typography sx={{ color: trovanColors.copper[200], fontWeight: 900, fontSize: 12, textTransform: 'uppercase' }}>
-              Planning
-            </Typography>
-            <Typography sx={{ mt: 0.45, color: '#FFF8ED', fontWeight: 900 }}>
-              Build, balance, and review routes before dispatch takes over.
-            </Typography>
-            <Box
-              component="img"
-              src="/marketing/product-routing-exceptions.png"
-              alt="Current Trovan route planning workspace showing route exceptions, stops, and publish-ready totals"
-              loading="lazy"
-              decoding="async"
-              sx={{ display: 'block', width: '100%', mt: 1, borderRadius: 1.2, border: `1px solid ${alpha('#FFF8ED', 0.08)}`, objectFit: 'contain', objectPosition: 'top center' }}
-            />
-          </Box>
-          <Box sx={{ p: 1.2, borderRadius: 1.5, bgcolor: alpha('#FFF8ED', 0.04), border: `1px solid ${alpha('#FFF8ED', 0.08)}` }}>
-            <Typography sx={{ color: trovanColors.copper[200], fontWeight: 900, fontSize: 12, textTransform: 'uppercase' }}>
-              Dispatch
-            </Typography>
-            <Typography sx={{ mt: 0.45, color: '#FFF8ED', fontWeight: 900 }}>
-              Run active routes, watch the queue, and resolve issues in one view.
-            </Typography>
-            <Box
-              component="img"
-              src="/marketing/product-dispatch.png"
-              alt="Current Trovan dispatch board with unassigned jobs, active routes, live map, and exception communications"
-              loading="lazy"
-              decoding="async"
-              sx={{ display: 'block', width: '100%', mt: 1, borderRadius: 1.2, border: `1px solid ${alpha('#FFF8ED', 0.08)}`, objectFit: 'contain', objectPosition: 'top center' }}
-            />
-          </Box>
-        </Box>
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 1.2 }}>
-          <Box sx={{ p: 1.2, borderRadius: 1.5, bgcolor: alpha('#FFF8ED', 0.04), border: `1px solid ${alpha('#FFF8ED', 0.08)}` }}>
-            <Typography sx={{ color: trovanColors.copper[200], fontWeight: 900, fontSize: 12, textTransform: 'uppercase' }}>
-              Tracking
-            </Typography>
-            <Typography sx={{ mt: 0.45, color: '#FFF8ED', fontWeight: 900 }}>
-              Keep support and customers aligned with live route progress.
-            </Typography>
-            <Box
-              component="img"
-              src="/marketing/product-tracking.png"
-              alt="Current Trovan tracking workspace showing live telemetry and route visibility"
-              loading="lazy"
-              decoding="async"
-              sx={{ display: 'block', width: '100%', mt: 1, borderRadius: 1.2, border: `1px solid ${alpha('#FFF8ED', 0.08)}`, objectFit: 'contain', objectPosition: 'top center' }}
-            />
-          </Box>
-          <Box sx={{ p: 1.2, borderRadius: 1.5, bgcolor: alpha('#FFF8ED', 0.04), border: `1px solid ${alpha('#FFF8ED', 0.08)}` }}>
-            <Typography sx={{ color: trovanColors.copper[200], fontWeight: 900, fontSize: 12, textTransform: 'uppercase' }}>
-              Proof
-            </Typography>
-            <Typography sx={{ mt: 0.45, color: '#FFF8ED', fontWeight: 900 }}>
-              Review notes, timestamps, and delivery evidence after every stop.
-            </Typography>
-            <Box
-              component="img"
-              src="/marketing/product-proof.png"
-              alt="Current Trovan proof-of-delivery workspace with delivery status, route links, filters, and evidence details"
-              loading="lazy"
-              decoding="async"
-              sx={{ display: 'block', width: '100%', mt: 1, borderRadius: 1.2, border: `1px solid ${alpha('#FFF8ED', 0.08)}`, objectFit: 'contain', objectPosition: 'top center' }}
-            />
-          </Box>
-        </Box>
-      </Box>
-    </Box>
+    <div data-testid="product-app-frame">
+      <RouteStory />
+    </div>
   );
 }
 
@@ -1556,38 +1223,10 @@ function RouteMotionVideo() {
             Watch a route day in 35 seconds.
           </Typography>
           <Typography sx={{ mt: 1.5, color: alpha(trovanColors.black[900], 0.68), fontSize: 18, lineHeight: 1.55 }}>
-            Follow a sample delivery from the dispatcher’s plan to the driver’s proof of delivery. No account needed.
+            See how dispatchers check a plan, investigate a late arrival and review missing proof. No account needed.
           </Typography>
         </Box>
-        <Box sx={{ borderRadius: 2, bgcolor: '#151210', border: `1px solid ${alpha(trovanColors.copper[300], 0.16)}`, boxShadow: '0 30px 90px rgba(0,0,0,0.32)', overflow: 'hidden' }}>
-          <ProductFrameHeader detail="Recorded in the current Trovan preview" />
-          <Box
-            component="video"
-            controls
-            muted
-            playsInline
-            preload={shouldLoadVideo ? 'metadata' : 'none'}
-            poster={PRODUCT_TOUR_POSTER_SRC}
-            aria-label="Trovan product tour recording from dashboard through customer tracking"
-            sx={{ display: 'block', width: '100%', aspectRatio: '16 / 10', bgcolor: '#0C0907' }}
-          >
-            {shouldLoadVideo ? <source src={PRODUCT_TOUR_VIDEO_SRC} type="video/mp4" /> : null}
-            <track kind="captions" src={PRODUCT_TOUR_CAPTIONS_SRC} srcLang="en" label="English" />
-            Your browser does not support the Trovan product-tour video.
-          </Box>
-          <Stack
-            direction="row"
-            spacing={0.8}
-            flexWrap="wrap"
-            sx={{ p: 1.4, borderTop: `1px solid ${alpha('#FFF8ED', 0.12)}` }}
-          >
-            {['Dashboard', 'Planning', 'Dispatch', 'Execution', 'Tracking', 'Proof', 'Customer view'].map((chapter) => (
-              <Box key={chapter} sx={{ px: 1, py: 0.45, borderRadius: 999, color: alpha('#FFF8ED', 0.78), border: `1px solid ${alpha('#FFF8ED', 0.16)}`, fontSize: 11, fontWeight: 900 }}>
-                {chapter}
-              </Box>
-            ))}
-          </Stack>
-        </Box>
+        <TourPlayer home preloadMetadata={shouldLoadVideo} />
       </Box>
     </Box>
   );
@@ -1609,8 +1248,8 @@ function ConnectedRouteProofSection() {
       </Box>
       <Box sx={{ mt: 2.2 }}>
         <ScreenshotFrame
-          src="/marketing/product-routing-all-routes.png"
-          alt="Current Trovan all-routes planning map with unassigned jobs, route summaries, and connected map context"
+          src="/marketing/fleet-plan-workspace.png"
+          alt={sampleFleetAlt.plan}
           caption="Route planning workspace"
         />
       </Box>
@@ -1668,19 +1307,16 @@ function ProductProofTabs() {
 
 function PlannerPreview() {
   const [expanded, setExpanded] = useState(false);
-  const description = 'Trovan route planner showing draft checks, planned mileage and route summaries for a sample fleet';
+  const description = sampleFleetAlt.plan;
   return (
     <figure className="buyer-product">
       <button type="button" className="buyer-expand" aria-label="Enlarge route planning preview" onClick={() => setExpanded(true)}>
-        <picture>
-          <source type="image/webp" srcSet="/marketing/pilot-planner-preview-640.webp 640w, /marketing/pilot-planner-preview-768.webp 768w, /marketing/pilot-planner-preview.webp 1650w" sizes="(min-width: 800px) min(56vw, 680px), 94vw" />
-          <img src="/marketing/pilot-planner-preview.png" alt={description} width="1650" height="1350" loading="lazy" />
-        </picture>
+        <img src="/marketing/fleet-plan-workspace.png" alt={description} width="1050" height="610" loading="lazy" />
       </button>
       <figcaption><strong>Route planning workspace</strong><span>Sample fleet · Select to enlarge</span></figcaption>
       <Dialog open={expanded} onClose={() => setExpanded(false)} fullWidth maxWidth="lg" aria-labelledby="planner-preview-title">
         <DialogTitle id="planner-preview-title">Route planning preview</DialogTitle>
-        <DialogContent dividers tabIndex={0} role="region" aria-label="Scrollable route planning screenshot"><img className="buyer-expanded-image" src="/marketing/pilot-planner-preview.webp" width="1650" height="1350" alt={description} /></DialogContent>
+        <DialogContent dividers tabIndex={0} role="region" aria-label="Scrollable route planning screenshot"><img className="buyer-expanded-image" src="/marketing/fleet-plan-workspace.png" alt={description} /></DialogContent>
         <Typography sx={{ mx: 3, mt: 1, fontSize: 14 }}>Scroll within the preview to inspect the full workspace.</Typography>
         <Button onClick={() => setExpanded(false)} sx={{ alignSelf: 'flex-end', m: 1 }}>Close preview</Button>
       </Dialog>
@@ -1951,20 +1587,20 @@ function HomePage({ onOpenRequest }: { onOpenRequest: (requestType: RequestType,
         <div className="buyer-hero-inner">
           <div className="buyer-intro">
             <h1 id="buyer-headline">From depot <span>to doorstep.</span></h1>
-            <p>Route planning, dispatch and proof of delivery for local fleets. Know what left the depot, what’s running late and what reached the door.</p>
+            <p>Plan routes, see delays and verify deliveries in one workspace.</p>
             <div className="buyer-actions">
-              <Button variant="contained" onClick={() => onOpenRequest('Implementation planning')}>Discuss a pilot</Button>
-              <Button component={RouterLink} to="/demo" variant="text">Watch a demo</Button>
+              <button type="button" className="buyer-sales" onClick={() => onOpenRequest('Implementation planning')}>Talk to us</button>
+              <RouterLink to="/demo"><PlayCircleOutlineRoundedIcon /> Watch the tour</RouterLink>
             </div>
-            <p className="buyer-note">Explore the sample without an account or fleet data.</p>
+            <p className="buyer-note">Explore with sample stops. No account needed.</p>
           </div>
           <RouteStory />
         </div>
       </section>
       <section aria-labelledby="buyer-workflow" className="buyer-workflow">
         <div className="buyer-section-title">
-          <h2 id="buyer-workflow">Inside the workspace</h2>
-          <p>Choose a workflow to see what the team sees at each handoff.</p>
+          <h2 id="buyer-workflow">A day on the road</h2>
+          <p>Follow one delivery from assignment to proof.</p>
         </div>
         <ProductProofTabs />
       </section>
@@ -2021,9 +1657,9 @@ function PlatformPage({ onOpenRequest }: { onOpenRequest: (requestType: RequestT
       <HeroLayout
         kicker="Platform"
         title="Trovan platform for delivery and distribution route days"
-        body="Plan work, dispatch routes, guide drivers, track customers, and preserve proof from one last-mile operating picture."
-        image="/marketing/product-dashboard.png"
-        imageAlt="Current Trovan operations dashboard with live map, route performance, exceptions, and savings metrics"
+        body="Plan routes, spot delays and check proof of delivery. Follow a sample stop from the planning desk to the driver."
+        image="/marketing/fleet-dispatch.png"
+        imageAlt={sampleFleetAlt.dispatch}
         primaryCta={BOOK_DEMO_CTA}
         secondaryCta={PRODUCT_WALKTHROUGH_CTA}
         onPrimary={() => onOpenRequest('Book demo')}
@@ -2036,7 +1672,7 @@ function PlatformPage({ onOpenRequest }: { onOpenRequest: (requestType: RequestT
           <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(5, 1fr)' }, gap: 1.5 }}>
             {workflowPages.map((item) => (
               <Box key={item.path} component={RouterLink} to={item.path} sx={{ p: 2, borderRadius: 1.5, bgcolor: '#FFFFFF', border: `1px solid ${alpha(trovanColors.black[900], 0.1)}`, color: trovanColors.black[950], textDecoration: 'none', display: 'grid', alignContent: 'start', minHeight: 190 }}>
-                <item.icon sx={{ color: trovanColors.copper[600] }} />
+                <item.icon sx={{ color: 'var(--buyer-accent)' }} />
                 <Typography sx={{ mt: 1.5, fontWeight: 900 }}>{item.navLabel}</Typography>
                 <Typography sx={{ mt: 0.8, color: alpha(trovanColors.black[900], 0.68), fontSize: 14 }}>{item.outcome}</Typography>
               </Box>
@@ -2135,24 +1771,39 @@ function WorkflowPageView({ onOpenRequest }: { onOpenRequest: (requestType: Requ
   );
 }
 
-function DemoVideoSection() {
+function TourPlayer({ home = false, preloadMetadata = false }: { home?: boolean; preloadMetadata?: boolean }) {
   const player = useRef<HTMLVideoElement | null>(null);
+  const captions = useRef<HTMLTrackElement | null>(null);
   const pending = useRef<number | null>(null);
   const loadingMetadata = useRef(false);
   const [position, setPosition] = useState(0);
   const [unavailable, setUnavailable] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [playBlocked, setPlayBlocked] = useState(false);
+  const [captionsUnavailable, setCaptionsUnavailable] = useState(false);
   const active = [...productTour.chapters].reverse().find(chapter => chapter.start <= position);
+
+  useEffect(() => {
+    // A failed <track> does not bubble an error to the media element.
+    const track = captions.current;
+    if (!track) return;
+    const failed = () => setCaptionsUnavailable(true);
+    track.addEventListener('error', failed);
+    if (track.readyState === HTMLTrackElement.ERROR) failed();
+    return () => track.removeEventListener('error', failed);
+  }, []);
 
   const seek = (start: number) => {
     const video = player.current;
     if (!video || unavailable) return;
+    // Seek inside the first frame: at the exact boundary a paused player can
+    // still display the previous WebVTT cue until playback resumes.
+    const target = start === 0 ? 0 : start + productTour.frameDuration / 2;
     setPosition(start);
     if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
-      video.currentTime = start;
+      video.currentTime = target;
     } else {
-      pending.current = start;
+      pending.current = target;
       if (!loadingMetadata.current) {
         loadingMetadata.current = true;
         video.load();
@@ -2172,17 +1823,21 @@ function DemoVideoSection() {
   };
 
   return (
-    <Box sx={{ minWidth: 0 }}>
-      <Box sx={{ borderRadius: 1.6, bgcolor: '#151210', overflow: 'hidden' }}>
-        <ProductFrameHeader detail="Product walkthrough video" />
+    <div className="buyer-tour">
+      <div className="tour-frame">
+        <div className="tour-header">
+          <span>Product walkthrough video</span>
+          <span>{Math.round(productTour.duration)}s · CC</span>
+        </div>
         <Box
           component="video"
           ref={player}
           controls
+          muted
           playsInline
-          preload="none"
+          preload={preloadMetadata ? 'metadata' : 'none'}
           poster={productTour.poster}
-          aria-label="Trovan full route day product walkthrough video"
+          aria-label={home ? 'Trovan product tour recording from dashboard through customer tracking' : 'Trovan full route day product walkthrough video'}
           onLoadedMetadata={() => {
             loadingMetadata.current = false;
             if (player.current && pending.current !== null) {
@@ -2193,45 +1848,49 @@ function DemoVideoSection() {
           onTimeUpdate={() => {
             if (player.current && pending.current === null) setPosition(player.current.currentTime);
           }}
-          onError={() => { pending.current = null; setUnavailable(true); }}
+          onError={event => {
+            if (event.target !== player.current) return;
+            pending.current = null;
+            setUnavailable(true);
+          }}
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => setPlaying(false)}
-          sx={{ display: 'block', width: '100%', aspectRatio: '16 / 10', objectFit: 'contain', bgcolor: '#0C0907' }}
         >
           <source src={productTour.source} type="video/mp4" onError={() => setUnavailable(true)} />
-          <track kind="captions" src={productTour.captions} srcLang="en" label="English descriptions" />
+          <track ref={captions} default kind="captions" src={productTour.captions} srcLang="en" label="English descriptions" />
           Your browser does not support video playback. Read the transcript below.
         </Box>
-      </Box>
-      <Stack direction="row" flexWrap="wrap" gap={1} sx={{ mt: 1.6 }}>
-        <Button variant="contained" onClick={() => void play()} disabled={unavailable} sx={{ minHeight: 44 }}>
+      </div>
+      <div className="tour-actions">
+        <button type="button" className="buyer-sales" onClick={() => void play()} disabled={unavailable}>
           {playing ? 'Pause walkthrough' : 'Play walkthrough'}
-        </Button>
-        <Button component="a" href="#walkthrough-transcript" sx={{ minHeight: 44 }}>Read the transcript</Button>
-      </Stack>
+        </button>
+        <a href={home ? '/demo#walkthrough-transcript' : '#walkthrough-transcript'}>Read the transcript</a>
+      </div>
       {unavailable ? (
-        <Typography role="status" sx={{ mt: 1 }}>Video unavailable. Read the transcript or explore the workspace screenshots below.</Typography>
+        <Typography role="status" sx={{ mt: 1 }}>Video unavailable. Read the transcript or explore the workspace screenshots.</Typography>
       ) : playBlocked ? (
         <Typography role="status" sx={{ mt: 1 }}>Playback did not start. Use the video controls or read the transcript.</Typography>
+      ) : captionsUnavailable ? (
+        <Typography role="status" sx={{ mt: 1 }}>Captions unavailable. Read the transcript for the full walkthrough.</Typography>
       ) : null}
       <Typography variant="h2" sx={{ mt: 2, mb: 0.7, fontSize: 19, fontWeight: 700 }}>Walkthrough chapters</Typography>
-      <Box component="ul" aria-label="Walkthrough chapters" sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.65, m: 0, p: 0, listStyle: 'none' }}>
+      <ul aria-label="Walkthrough chapters">
         {productTour.chapters.map(chapter => (
           <li key={chapter.start}>
-            <Button
+            <button
+              type="button"
               disabled={unavailable}
-              variant={active === chapter ? 'contained' : 'outlined'}
               aria-current={active === chapter ? 'true' : undefined}
               onClick={() => seek(chapter.start)}
-              sx={{ minHeight: 44 }}
             >
-              {Math.floor(chapter.start)}s · {chapter.title}
-            </Button>
+              <span>{Math.floor(chapter.start)}s ·</span> {chapter.title}
+            </button>
           </li>
         ))}
-      </Box>
-    </Box>
+      </ul>
+    </div>
   );
 }
 
@@ -2248,10 +1907,10 @@ function DemoPage({ onOpenRequest }: { onOpenRequest: (requestType: RequestType)
         secondaryCta="See pricing"
         secondaryHref="/pricing"
         onPrimary={() => onOpenRequest('Book demo')}
-        media={<DemoVideoSection />}
+        media={<TourPlayer />}
       />
       <section className="buyer-workflow" aria-labelledby="walkthrough-transcript">
-        <Typography id="walkthrough-transcript" variant="h2" sx={{ fontSize: { xs: 28, md: 34 }, fontWeight: 700 }}>Walkthrough transcript</Typography>
+        <Typography id="walkthrough-transcript" tabIndex={-1} variant="h2" sx={{ fontSize: { xs: 28, md: 34 }, fontWeight: 700 }}>Walkthrough transcript</Typography>
         <Box component="ol" sx={{ pl: 3, '& li': { mb: 1.1 } }}>
           {productTour.chapters.map(chapter => (
             <li key={chapter.start}><strong>{chapter.title} · {Math.floor(chapter.start)}s:</strong> {chapter.description}</li>
@@ -2639,6 +2298,12 @@ export default function PublicSite() {
     const seo = getPageSeo(pathname);
     document.title = seo.title;
     updatePublicSeoMetadata(pathname, seo.title, seo.description);
+    if (pathname === '/demo' && window.location.hash === '#walkthrough-transcript') {
+      const title = document.getElementById('walkthrough-transcript');
+      title?.focus({ preventScroll: true });
+      title?.scrollIntoView({ block: 'start' });
+      return;
+    }
     window.scrollTo(0, 0);
   }, [pathname]);
 

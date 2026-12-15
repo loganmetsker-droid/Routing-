@@ -90,7 +90,7 @@ const BOARD_LANES: ReadonlyArray<{
 }> = [
   { id: 'needs', title: 'Needs details', description: 'Jobs with missing information or readiness checks.' },
   { id: 'ready', title: 'Ready to plan', description: 'Ready for route planning review.' },
-  { id: 'assigned', title: 'Assigned', description: 'Jobs assigned to routes or in progress.' },
+  { id: 'assigned', title: 'Assigned', description: 'On a route or in progress. Check the driver below.' },
 ];
 
 type SavedViewRecord = {
@@ -1337,7 +1337,9 @@ export default function JobsPageEnhancedV2() {
                   {laneJobs.map((job) => {
                     const route = getJobRoute(job, routeGroups, routeStops);
                     const driver = getJobDriver(route, drivers);
-                    const driverName = driver ? formatPersonName(driver) : 'Driver not assigned';
+                    const driverName = driver ? formatPersonName(driver)
+                      : route?.driverId ? 'Driver name unavailable'
+                      : route ? 'On route · Driver not assigned' : 'Driver details unavailable';
                     return <article key={job.id} className="jobs-board-card" data-selected={selectedJobIds.includes(job.id)}>
                       <button className="jobs-card-open" aria-label={`View job ${job.id}`} onClick={() => setInspectedJobId(job.id)}>
                         <h3>{job.customerName || 'Customer not specified'}</h3>

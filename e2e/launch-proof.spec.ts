@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { loadStartedPreviewRoute } from './helpers/started-preview-route';
 import {
   preparePreviewSession,
   type PreviewSessionRole,
@@ -68,6 +69,7 @@ async function gotoReady(page: Page, path: string) {
   await preparePreviewSession(page, {
     role,
     authToken,
+    resetPreviewState: !path.startsWith('/route-runs/') && !path.startsWith('/driver/route-runs/'),
   });
   await page.goto(path, { waitUntil: 'domcontentloaded' });
   await page.locator('#root').waitFor({ state: 'visible' });
@@ -321,9 +323,6 @@ test.describe('launch calculation and control proof', () => {
     const seed = await readPreviewState(page);
 
     const totalRoutes = seed.routes.length;
-    const totalStops = seed.routes.reduce((sum, route) => sum + (route.optimizedStops?.length || 0), 0);
-    const completedRoutes = seed.routes.filter((route) => String(route.status).toLowerCase() === 'completed');
-    const servicedStops = completedRoutes.reduce((sum, route) => sum + (route.optimizedStops?.length || 0), 0);
     const exceptionRoutes = seed.routes.filter((route) => (route.planningWarnings?.length || 0) > 0).length;
     const activeRoutes = seed.routes.filter((route) => ['assigned', 'in_progress'].includes(String(route.status).toLowerCase())).length;
     const plannedRoutes = seed.routes.filter((route) => String(route.status).toLowerCase() === 'planned').length;
@@ -332,9 +331,8 @@ test.describe('launch calculation and control proof', () => {
     const averageDistanceKm = Number((seed.routes.reduce((sum, route) => sum + Number(route.totalDistanceKm || 0), 0) / totalRoutes).toFixed(1));
     const averageDuration = Number((seed.routes.reduce((sum, route) => sum + Number(route.totalDurationMinutes || 0), 0) / totalRoutes).toFixed(1));
     const exceptionRate = Number(((exceptionRoutes / totalRoutes) * 100).toFixed(1));
-    const onTimeRate = totalStops ? Number(((servicedStops / totalStops) * 100).toFixed(1)) : 0;
-
-    await expect(page.getByText('On-time rate', { exact: true }).locator('..')).toContainText(`${onTimeRate}%`);
+    await expect(page.getByText('On-time rate', { exact: true }).locator('..')).toContainText('—');
+    await expect(page.getByText('Arrival timing unavailable').first()).toBeVisible();
     await expect(page.getByText('Active routes', { exact: true }).locator('..')).toContainText(String(activeRoutes));
     await expect(page.getByText('Open exceptions', { exact: true }).locator('..')).toContainText(String(exceptionRoutes));
     await expect(page.getByText('Average distance', { exact: true }).locator('..')).toContainText(`${(averageDistanceKm * 0.621371).toFixed(1)} mi`);
@@ -483,18 +481,20 @@ test.describe('launch calculation and control proof', () => {
     const liveRoutes = seed.routes.filter((route) => route.vehicleId && hasCoordinate(route));
     await expect(page.getByText('Vehicles reporting', { exact: true }).locator('..')).toContainText(String(liveRoutes.length));
     await expect(page.getByText('Newest recorded ping', { exact: true }).locator('..')).toContainText(/Just now|[1-5]\d?s ago|1m ago/);
-    await expect(page.getByText('Fleet signal coverage', { exact: true }).locator('..')).toContainText(`${liveRoutes.length}/${liveRoutes.length}`);
+    await expect(page.getByText('Fleet signal coverage · 60 min', { exact: true }).locator('..')).toContainText(`${liveRoutes.length}/${liveRoutes.length}`);
+    await expect(page.getByText(/All vehicles reported within the hour. Some positions may be stale/)).toBeVisible();
     await expect(page.getByTestId('tracking-history-controls')).toContainText(/recorded history/i);
     await expect(page.getByRole('slider', { name: 'Replay position' })).toBeVisible();
 
     await gotoReady(page, '/pod');
     const podCount = seed.routes.reduce((sum, route) => sum + route.jobIds.length, 0);
-    const missingPodCount = seed.routes.filter((route) => route.jobIds.length > 0).length;
-    const proofNotRequiredCount = podCount - missingPodCount;
+    const pendingPodCount = seed.routes.filter((route) => route.jobIds.length > 0).length;
+    const proofNotRequiredCount = podCount - pendingPodCount;
     const podTable = page.getByRole('table', { name: 'Proof of delivery queue' });
     await expect(page.getByText(`1 - ${podCount} of ${podCount} proof records`, { exact: true })).toBeVisible();
     await expect(podTable.locator('tbody tr').filter({ hasText: 'Not required' })).toHaveCount(proofNotRequiredCount);
-    await expect(podTable.locator('tbody tr').filter({ hasText: 'Evidence missing' })).toHaveCount(missingPodCount);
+    await expect(podTable.locator('tbody tr').filter({ hasText: 'Evidence pending' })).toHaveCount(pendingPodCount);
+    await expect(podTable.locator('tbody tr').filter({ hasText: 'Evidence missing' })).toHaveCount(0);
     calculationProof.push({ area: 'tracking-and-pod', status: 'passed', records: podCount });
   });
 
@@ -619,29 +619,27 @@ test.describe('launch calculation and control proof', () => {
 
   test('route-run lifecycle, stop actions, messaging, proof, and exception controls persist their outcomes', async ({ context, page }) => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-    const openRoute = async () => {
-      await gotoReady(page, '/route-runs/route-alpha-001');
-      await expect(page.getByTestId('route-run-detail-page')).toBeVisible();
-    };
     const runModalAction = async (buttonTestId: string, dialogName: string, value: string) => {
       await page.getByTestId(buttonTestId).click();
       const dialog = page.getByRole('dialog', { name: dialogName });
-      const input = dialog.getByLabel(dialogName === 'Attach Proof' ? 'Proof URI' : 'Details');
-      await input.fill(value);
+      if (dialogName === 'Attach Proof') {
+        await dialog.getByLabel('Proof file').setInputFiles({
+          name: value, mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\n% Trovan stop proof\n'),
+        });
+      } else {
+        await dialog.getByLabel('Details').fill(value);
+      }
       await dialog.getByRole('button', { name: 'Save', exact: true }).click();
       await expect(dialog).toBeHidden();
     };
 
-    await openRoute();
-    await page.getByTestId('route-run-start-button').click();
-    await expect(page.getByTestId('route-run-status-chip')).toContainText('in_progress');
-
-    await page.getByTestId('route-run-complete-button').click();
-    await expect(page.getByRole('alert').filter({ hasText: 'Route cannot be completed until every stop' }))
-      .toBeVisible();
-    await expect(page.getByTestId('route-run-status-chip')).toContainText('in_progress');
-
-    await page.getByTestId('route-run-stop-arrived-button-0').click();
+    await gotoReady(page, '/route-runs/route-alpha-001');
+    await expect(page.getByTestId('route-run-detail-page')).toBeVisible();
+    await expect(page.getByTestId('route-run-start-button')).toHaveCount(0);
+    await loadStartedPreviewRoute(page, 'route-alpha-001');
+    await expect(page.getByTestId('route-run-status-chip')).toHaveText('In progress');
+    await expect(page.getByTestId('route-run-complete-button')).toHaveCount(0);
+    await expect(page.getByTestId('route-run-stop-arrived-button-0')).toHaveCount(0);
     await expect(page.getByTestId('route-run-stop-card-0')).toContainText('ARRIVED');
 
     await page.getByTestId('route-run-stop-serviced-button-0').click();
@@ -653,20 +651,16 @@ test.describe('launch calculation and control proof', () => {
       '82 m from the planned stop',
     );
 
-    await runModalAction('route-run-stop-reschedule-button-0', 'Reschedule Stop', 'Customer requested a later window');
-    await expect(page.getByTestId('route-run-stop-card-0')).toContainText('RESCHEDULED');
-
-    await runModalAction('route-run-stop-fail-button-0', 'Fail Stop', 'Receiver was unavailable');
-    await expect(page.getByTestId('route-run-stop-card-0')).toContainText('FAILED');
+    await expect(page.getByTestId('route-run-stop-card-0').getByRole('button', { name: 'Stop actions' })).toHaveCount(0);
 
     await runModalAction('route-run-stop-note-button-0', 'Add Stop Note', 'Gate code confirmed');
     await expect(page.getByTestId('route-run-stop-card-0')).toContainText('Latest note: Gate code confirmed');
 
-    await runModalAction('route-run-stop-proof-button-0', 'Attach Proof', 'https://example.com/proof/launch-audit');
-    await expect(page.getByTestId('route-run-stop-card-0')).toContainText('https://example.com/proof/launch-audit');
+    await runModalAction('route-run-stop-proof-button-0', 'Attach Proof', 'launch-audit.pdf');
+    await expect(page.getByTestId('route-run-stop-card-0')).toContainText('launch-audit.pdf');
     const proofDownload = page.waitForEvent('download');
     await page.getByTestId('route-run-stop-card-0').getByRole('button', { name: 'Download proof' }).click();
-    expect((await proofDownload).suggestedFilename()).toBeTruthy();
+    expect((await proofDownload).suggestedFilename()).toBe('launch-audit.pdf');
 
     await page.getByRole('button', { name: 'Copy tracking link', exact: true }).click();
     await expect(page.getByRole('alert').filter({ hasText: 'Tracking link copied:' })).toBeVisible();
@@ -683,13 +677,22 @@ test.describe('launch calculation and control proof', () => {
     await expect(exceptionDialog).toBeHidden();
     await expect(page.getByText('Route detail exception persisted', { exact: true })).toBeVisible();
 
+    await page.getByTestId('route-run-stop-arrived-button-1').click();
+    await expect(page.getByTestId('route-run-stop-card-1')).toContainText('ARRIVED');
+    await page.getByTestId('route-run-stop-card-1').getByRole('button', { name: 'Stop actions' }).click();
     await runModalAction('route-run-stop-fail-button-1', 'Fail Stop', 'Receiver was unavailable');
     await expect(page.getByTestId('route-run-stop-card-1')).toContainText('FAILED');
-    await expect(page.getByTestId('route-run-status-chip')).toContainText('completed');
+    await expect(page.getByTestId('route-run-status-chip')).toHaveText('Completed');
+
+    await gotoReady(page, '/route-runs/route-gamma-003');
+    await page.getByTestId('route-run-stop-card-0').getByRole('button', { name: 'Stop actions' }).click();
+    await runModalAction('route-run-stop-reschedule-button-0', 'Reschedule Stop', 'Customer requested a later window');
+    await expect(page.getByTestId('route-run-stop-card-0')).toContainText('RESCHEDULED');
+    await expect(page.getByTestId('route-run-status-chip')).toHaveText('Completed');
 
     conditionalControlProof.push({
       area: 'route-run-detail',
-      controls: ['Start Route', 'Complete Route blocked until terminal outcomes', 'Mark arrived', 'Mark serviced', 'Reschedule', 'Fail', 'Add note', 'Add proof', 'Download proof', 'Copy tracking link', 'Send message', 'Create exception'],
+      controls: ['Start blocked on unassigned route', 'Complete route blocked until terminal outcomes', 'Mark arrived', 'Mark serviced', 'Reschedule', 'Fail', 'Add note', 'Add proof', 'Download proof', 'Copy tracking link', 'Send message', 'Create exception'],
       status: 'passed',
     });
   });
@@ -698,6 +701,7 @@ test.describe('launch calculation and control proof', () => {
     await context.grantPermissions(['geolocation']);
     await context.setGeolocation({ latitude: 39.7392, longitude: -104.9903 });
     await gotoReady(page, '/driver/route-runs/route-alpha-001');
+    const alreadyArrived = await loadStartedPreviewRoute(page, 'route-alpha-001');
     await expect(page.getByRole('heading', { name: 'Stop 1 of 2' })).toBeVisible();
 
     await page.getByRole('button', { name: 'Location', exact: true }).click();
@@ -717,8 +721,12 @@ test.describe('launch calculation and control proof', () => {
     await expect(page.getByText('Driver launch proof message', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Close messages' }).click();
 
-    await page.getByRole('button', { name: 'Arrive', exact: true }).click();
-    await expect(page.getByRole('alert').filter({ hasText: 'Arrival recorded.' })).toBeVisible();
+    if (!alreadyArrived) {
+      await page.getByRole('button', { name: 'Arrive', exact: true }).click();
+      await expect(page.getByRole('alert').filter({ hasText: 'Arrival recorded.' })).toBeVisible();
+    } else {
+      await expect(page.getByRole('button', { name: 'Arrive', exact: true })).toHaveCount(0);
+    }
     const bolChooserPromise = page.waitForEvent('filechooser');
     await page.getByRole('button', { name: 'Upload BOL', exact: true }).click();
     const bolChooser = await bolChooserPromise;
@@ -796,7 +804,7 @@ test.describe('launch calculation and control proof', () => {
       status: 'passed',
     });
 
-    await page.getByRole('button', { name: /^Platform API keys/i }).click();
+    await page.getByRole('button', { name: /^Integrations API keys/i }).click();
     await expect(page.getByText('API keys', { exact: true })).toBeVisible();
     const createApiKey = page.getByRole('button', { name: 'Create API key' });
     await expect(createApiKey).toBeDisabled();

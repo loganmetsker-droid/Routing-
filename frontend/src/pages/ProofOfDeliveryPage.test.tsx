@@ -30,6 +30,15 @@ describe('proof-of-delivery truth and timezone presentation', () => {
     expect(rowStatus(stop({ proofRequired: false }))).toMatchObject({ label: 'Not required' });
   });
 
+  it.each(['PENDING', 'ARRIVED'])('shows %s proof as pending, not missing', status => {
+    expect(rowStatus(stop({ status, proofRequired: true })).label).toBe('Evidence pending');
+  });
+
+  it('retains a missing-proof warning after service or departure', () => {
+    expect(rowStatus(stop({ status: 'SERVICED', proofRequired: true })).label).toBe('Evidence missing');
+    expect(rowStatus(stop({ status: 'ARRIVED', actualDeparture: '2026-12-15T12:00:00Z', proofRequired: true })).label).toBe('Evidence missing');
+  });
+
   it('does not invent a customer, recipient, or Denver location', () => {
     const [row] = buildPodRows([], [stop()], [], [], 'UTC');
     expect(row).toMatchObject({

@@ -100,8 +100,8 @@ test.describe('Step 3 migrated UI controls', () => {
     await expect(page.getByText('POD auto refresh paused.')).toBeVisible();
 
     await page.getByRole('combobox', { name: 'Status' }).click();
-    await page.getByRole('option', { name: 'Evidence missing' }).click();
-    await expect(page.getByRole('table', { name: 'Proof of delivery queue' }).locator('tbody')).toContainText('Evidence missing');
+    await page.getByRole('option', { name: 'Evidence pending' }).click();
+    await expect(page.getByRole('table', { name: 'Proof of delivery queue' }).locator('tbody')).toContainText('Evidence pending');
     await expect(page.getByRole('columnheader', { name: 'Stop time' })).toBeVisible();
     await expect(page.getByText('All matching proof records are shown.')).toBeVisible();
   });

@@ -12,7 +12,7 @@ for (const mode of ['light', 'dark']) {
       } } }));
       const report = {
         generatedAt: '2026-09-15T12:00:00.000Z',
-        serviceLevel: { onTimeRate: 87, proofCaptureRate: 76, exceptionRate: 4, completedRouteRunsLast7Days: 3 },
+        serviceLevel: { timedStops: 54, proofScopeStops: 50, onTimeRate: 87, proofCaptureRate: 76, exceptionRate: 4, completedRouteRunsLast7Days: 3 },
         operations: { totalRouteRuns: 17, activeRouteRuns: 7, plannedRouteRuns: 7, averageRouteDistanceKm: 42, averageRouteDurationMinutes: 55 },
         fleet: { totalVehicles: 12, activeVehicles: 9, vehiclesReportingRecently: 8, totalDrivers: 11, activeDrivers: 8 },
         workload: { totalStops: 85, servicedStops: 60, openExceptions: 2 },

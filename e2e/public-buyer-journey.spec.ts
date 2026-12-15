@@ -13,7 +13,7 @@ for (const width of [320, 390, 898, 1340]) {
     await page.keyboard.press('Enter');
     const preview = page.getByRole('dialog', { name: 'Route planning preview' });
     await expect(preview).toBeVisible();
-    await expect.poll(() => preview.locator('img').evaluate(el => (el as HTMLImageElement).naturalWidth)).toBe(1650);
+    await expect.poll(() => preview.locator('img').evaluate(el => (el as HTMLImageElement).naturalWidth)).toBe(1050);
     const region = preview.getByRole('region', { name: 'Scrollable route planning screenshot' });
     await region.focus();
     if (width <= 390) {
@@ -23,7 +23,7 @@ for (const width of [320, 390, 898, 1340]) {
     }
     await page.keyboard.press('Escape');
     await expect(open).toBeFocused();
-    await main.getByRole('button', { name: 'Discuss a pilot' }).click();
+    await main.getByRole('button', { name: 'Talk to us' }).click();
     await expect(page.getByRole('dialog').getByRole('combobox', { name: /Request type/i })).toContainText('Implementation planning');
     await page.keyboard.press('Escape');
     await main.getByRole('link', { name: 'Compare plans and estimate costs' }).click();

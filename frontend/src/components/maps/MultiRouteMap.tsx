@@ -462,9 +462,13 @@ export default function MultiRouteMap({
   })));
   const selectedStop = stopOptions.find(option => option.key === selectedStopKey && option.routeId === selectedRoute);
   useEffect(() => {
-    if (showStopSelector && selectedStopKey) {
+    if (!showStopSelector || !selectedStopKey) return;
+    // Splitting a group mounts new markers. React-Leaflet unbinds their
+    // popups during Strict Mode's effect replay, so open after that commit.
+    const frame = requestAnimationFrame(() => {
       stopMarkers.current.get(selectedStopKey)?.openPopup();
-    }
+    });
+    return () => cancelAnimationFrame(frame);
   }, [showStopSelector, selectedStopKey, renderLevel]);
 
   return (

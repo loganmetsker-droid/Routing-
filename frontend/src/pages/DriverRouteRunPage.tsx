@@ -42,6 +42,9 @@ import {
 } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import { useParams } from '../router';
+import { useCurrentOrganizationQuery } from '../services/organizationsApi';
+import { resolvePodTimezone } from './podPresentation';
+import { isRouteClosed, isStopClosed, readableStatus, routeClock, routeHeading } from '../features/dispatch/utils/routeStopPresentation';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import LoadingState from '../components/ui/LoadingState';
@@ -78,25 +81,9 @@ function statusChipColor(status: string): 'default' | 'success' | 'warning' | 'e
   return tone === 'danger' ? 'error' : tone;
 }
 
-function isStopClosed(status: string) {
-  return ['SERVICED', 'COMPLETED', 'FAILED', 'RESCHEDULED', 'SKIPPED'].includes(String(status || '').toUpperCase());
-}
-
 function hasStopArrived(stop?: RouteRunStopRecord | null) {
   if (!stop) return false;
   return Boolean(stop.actualArrival) || String(stop.status).toUpperCase() === 'ARRIVED';
-}
-
-function formatWhen(value?: string | null) {
-  if (!value) return 'Pending';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString([], {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
 }
 
 function buildMapUrl(stop?: RouteRunStopRecord | null) {
@@ -115,7 +102,7 @@ function getRequirementLabel(requirement: ProofRequirement) {
   return 'Not needed';
 }
 
-function getSignaturePreview(proof: ProofArtifactRecord) {
+function getSignaturePreview(proof: ProofArtifactRecord, formatWhen: ReturnType<typeof routeClock>['when']) {
   const metadata = proof.metadata || {};
   const signerName = typeof metadata.signerName === 'string' ? metadata.signerName : 'Signature';
   const capturedAt = typeof metadata.capturedAt === 'string' ? metadata.capturedAt : proof.createdAt;
@@ -153,7 +140,9 @@ const driverIconButtonSx = {
 
 function SignatureCapture({
   onAccept,
+  busy,
 }: {
+  busy: boolean;
   onAccept: (payload: {
     signerName: string;
     strokes: Array<Array<{ x: number; y: number }>>;
@@ -275,14 +264,14 @@ function SignatureCapture({
         </Typography>
       )}
       <Stack direction="row" spacing={1}>
-        <Button variant="outlined" onClick={clear} fullWidth sx={driverSecondaryButtonSx}>
+        <Button variant="outlined" onClick={clear} disabled={busy} fullWidth sx={driverSecondaryButtonSx}>
           Clear
         </Button>
         <Button
           variant="contained"
           onClick={accept}
           fullWidth
-          disabled={!signerName.trim() || signerName.trim().length > 200 || !validStrokes}
+          disabled={busy || !signerName.trim() || signerName.trim().length > 200 || !validStrokes}
           sx={driverSecondaryButtonSx}
         >
           Accept signature
@@ -296,6 +285,9 @@ export default function DriverRouteRunPage() {
   const { id = '' } = useParams();
   const routeRunQuery = useRouteRunDetailQuery(id);
   const messagesQuery = useRouteRunMessagesQuery(id);
+  const organization = useCurrentOrganizationQuery();
+  const { timeZone } = resolvePodTimezone(organization.data?.serviceTimezone);
+  const { when: formatWhen } = useMemo(() => routeClock(timeZone), [timeZone]);
   const stopMutation = useRouteRunStopMutation();
   const createMessageMutation = useCreateRouteRunMessageMutation();
   const markMessagesReadMutation = useMarkRouteRunMessagesReadMutation();
@@ -321,7 +313,15 @@ export default function DriverRouteRunPage() {
   );
   const completedStops = orderedStops.filter((stop) => isStopClosed(stop.status)).length;
   const routeStatus = routeRun?.status.toLowerCase();
-  const terminalRoute = ['completed', 'cancelled', 'canceled', 'failed'].includes(routeStatus || '');
+  const terminalRoute = isRouteClosed(routeStatus || '');
+  const started = routeStatus === 'in_progress';
+  const paused = stopMutation.isPaused || createMessageMutation.isPaused;
+  const syncing = stopMutation.isPending || createMessageMutation.isPending;
+  const syncNotice = syncing && (
+    <Alert role="status" severity={paused ? 'warning' : 'info'}>
+      {paused ? 'Waiting for a connection. Keep this screen open. Your update is not confirmed yet.' : 'Saving… Wait for confirmation before continuing.'}
+    </Alert>
+  );
   const nextStop = terminalRoute ? null : orderedStops.find((stop) => !isStopClosed(stop.status)) || null;
   const noNextStopTitle = routeStatus === 'completed' ? 'Route complete'
     : terminalRoute ? 'Route closed'
@@ -369,14 +369,14 @@ export default function DriverRouteRunPage() {
     (proofRequirements.signature !== 'required' || signatureCaptured);
   const bolComplete =
     proofRequirements.bol !== 'unknown' &&
-    (proofRequirements.bol === 'not_required' || bolCaptured || bolSkipped);
+    (proofRequirements.bol === 'not_required' || bolCaptured || (proofRequirements.bol === 'optional' && bolSkipped));
   const documentsComplete =
     proofRequirements.documents !== 'unknown' &&
     (proofRequirements.documents === 'not_required' ||
       documentsCaptured ||
-      documentsSkipped);
+      (proofRequirements.documents === 'optional' && documentsSkipped));
   const proofPromptsComplete = signatureComplete && bolComplete && documentsComplete;
-  const canDepart = Boolean(nextStop && arrived && proofPromptsComplete);
+  const canDepart = Boolean(started && nextStop && arrived && proofPromptsComplete);
 
   const currentStage = !nextStop
     ? 'complete'
@@ -403,6 +403,7 @@ export default function DriverRouteRunPage() {
   }, [nextStop?.id]);
 
   const runStopAction = async (stopId: string, action: 'arrived' | 'serviced') => {
+    if (!started || stopMutation.isPending || nextStop?.id !== stopId || (action === 'arrived' && arrived)) return;
     if (action === 'serviced' && !canDepart) {
       setError('Finish the required stop steps before departing.');
       return;
@@ -442,7 +443,7 @@ export default function DriverRouteRunPage() {
     signerName: string;
     strokes: Array<Array<{ x: number; y: number }>>;
   }) => {
-    if (!signatureStop) return;
+    if (!signatureStop || !started || stopMutation.isPending || signatureStop.id !== nextStop?.id) return;
     setError(null);
     try {
       await stopMutation.mutateAsync({
@@ -570,15 +571,48 @@ export default function DriverRouteRunPage() {
     };
 
   const renderStep = () => {
+    const refresh = (
+      <Button variant="outlined" onClick={() => void routeRunQuery.refetch()}
+        disabled={routeRunQuery.isFetching || syncing} sx={driverSecondaryButtonSx}>
+        {routeRunQuery.isFetching ? 'Checking route…' : 'Refresh route'}
+      </Button>
+    );
     if (!nextStop) {
+      const allRecorded = orderedStops.length > 0 && completedStops === orderedStops.length;
       return (
-        <Stack spacing={1.2} alignItems="stretch">
-          <CheckCircle color="success" sx={{ fontSize: 42 }} />
-          <Typography variant="h5">{noNextStopTitle}</Typography>
-          <Typography variant="body2" color="text.secondary">
-            {terminalRoute && completedStops < orderedStops.length ? 'This route is closed. Contact dispatch about remaining work.'
-              : orderedStops.length ? 'All stops on this run have a recorded outcome.' : 'Check with dispatch for your next assignment.'}
+        <Stack spacing={1.2} alignItems="stretch" role="status">
+          {routeStatus === 'completed' && <CheckCircle color="primary" sx={{ fontSize: 42 }} />}
+          <Typography component="h2" variant="h5">
+            {terminalRoute ? 'Route closed' : allRecorded ? 'All stops recorded' : 'Waiting for assignment'}
           </Typography>
+          <Typography variant="body2" color="text.secondary">
+            {terminalRoute
+              ? completedStops < orderedStops.length ? 'Contact dispatch about remaining work.'
+                : 'Check with dispatch for your next assignment.'
+              : allRecorded ? 'The route is still open. Dispatch will review the outcomes and close the route. No need to repeat proof.'
+                : 'Check with dispatch for your next assignment.'}
+          </Typography>
+          {!terminalRoute && refresh}
+        </Stack>
+      );
+    }
+    if (!started) {
+      return (
+        <Stack spacing={1.2}>
+          <Typography component="h2" variant="h5">Waiting for dispatch</Typography>
+          <Typography variant="body2" color="text.secondary">
+            Dispatch must start this route before you can record an arrival. Refresh to check its status.
+          </Typography>
+          {refresh}
+        </Stack>
+      );
+    }
+    if (arrived && Object.values(proofRequirements).includes('unknown')) {
+      return (
+        <Stack spacing={1.2}>
+          <Typography component="h2" variant="h5">Proof requirements unavailable</Typography>
+          <Typography variant="body2">Refresh or contact dispatch before departing. Keep any proof already recorded.</Typography>
+          {refresh}
         </Stack>
       );
     }
@@ -622,6 +656,7 @@ export default function DriverRouteRunPage() {
             size="large"
             startIcon={<Draw />}
             onClick={() => setSignatureStop(nextStop)}
+            disabled={stopMutation.isPending}
             fullWidth
             sx={driverPrimaryButtonSx}
           >
@@ -751,13 +786,16 @@ export default function DriverRouteRunPage() {
     return <LoadingState label="Loading route run..." minHeight="50vh" />;
   }
 
-  if (!routeRun) {
+  if (!routeRun || routeRunQuery.isError) {
     return (
       <SurfacePanel>
         <Typography variant="h5">Route run unavailable</Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
           The requested route run could not be loaded for this driver.
         </Typography>
+        <Button variant="outlined" onClick={() => void routeRunQuery.refetch()} disabled={routeRunQuery.isFetching}>
+          Refresh route
+        </Button>
       </SurfacePanel>
     );
   }
@@ -790,8 +828,8 @@ export default function DriverRouteRunPage() {
           <Stack spacing={0.95}>
             <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between">
               <Box sx={{ minWidth: 0 }}>
-                <Typography variant="caption" color="text.secondary">
-                  Today route
+                <Typography variant="caption" color="text.secondary" title={routeRun.id} sx={{ overflowWrap: 'anywhere' }}>
+                  {routeHeading(routeRun.id, routeRun.routeData)}
                 </Typography>
                 <Typography variant="subtitle1" component="h1" sx={{ fontWeight: 800, lineHeight: 1.15 }}>
                   {nextStop
@@ -821,13 +859,13 @@ export default function DriverRouteRunPage() {
             <Box>
               <Stack direction="row" justifyContent="space-between" sx={{ mb: 0.45 }}>
                 <Typography variant="caption" color="text.secondary">
-                  {completedStops}/{orderedStops.length} complete
+                  {completedStops}/{orderedStops.length} {terminalRoute && routeStatus === 'completed' ? 'complete' : 'recorded'}
                 </Typography>
-                <StatusPill label={routeRun.status.replace(/_/g, ' ')} tone={statusTone(routeRun.status)} />
+                <StatusPill label={readableStatus(routeRun.status)} tone={statusTone(routeRun.status)} />
               </Stack>
               <LinearProgress
                 aria-label="Route stop completion"
-                aria-valuetext={`${completedStops} of ${orderedStops.length} stops completed`}
+                aria-valuetext={`${completedStops} of ${orderedStops.length} stops recorded`}
                 variant="determinate"
                 value={progress}
                 sx={{
@@ -954,6 +992,7 @@ export default function DriverRouteRunPage() {
         </SurfacePanel>
 
         {error ? <Alert severity="error">{error}</Alert> : null}
+        {!detailsDrawerOpen && !messageDrawerOpen && !signatureStop && syncNotice}
         {notice && !detailsDrawerOpen && !messageDrawerOpen ? (
           <Alert severity="success">{notice}</Alert>
         ) : null}
@@ -962,7 +1001,7 @@ export default function DriverRouteRunPage() {
           {renderStep()}
         </SurfacePanel>
 
-        {nextStop && currentStage !== 'arrive' ? (
+        {nextStop && (!started || currentStage !== 'arrive') ? (
           <Stack direction="row" spacing={0.75}>
             <Button
               variant="outlined"
@@ -1004,6 +1043,8 @@ export default function DriverRouteRunPage() {
               <Close />
             </IconButton>
           </Stack>
+          {syncNotice}
+          {error && <Alert severity="error">{error}</Alert>}
           <Stack spacing={1} sx={{ overflowY: 'auto', maxHeight: '52dvh', pr: 0.3 }}>
             {messages.map((message) => {
               const fromDriver = String(message.senderRole).toUpperCase() === 'DRIVER';
@@ -1078,7 +1119,9 @@ export default function DriverRouteRunPage() {
             </IconButton>
           </Stack>
 
-          {notice ? <Alert severity="success">{notice}</Alert> : null}
+          {syncNotice}
+          {error && <Alert severity="error">{error}</Alert>}
+          {notice && !syncing ? <Alert severity="success">{notice}</Alert> : null}
 
           {nextStop ? (
             <SurfacePanel variant="subtle" padding={1.2}>
@@ -1126,7 +1169,7 @@ export default function DriverRouteRunPage() {
               {nextStopProofs.map((proof) => (
                 <Typography key={proof.id} variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
                   {String(proof.type).toUpperCase() === 'SIGNATURE'
-                    ? getSignaturePreview(proof)
+                    ? getSignaturePreview(proof, formatWhen)
                     : `${proof.type} • ${
                         typeof proof.metadata?.originalName === 'string'
                           ? proof.metadata.originalName
@@ -1140,6 +1183,7 @@ export default function DriverRouteRunPage() {
           <SurfacePanel variant="subtle" padding={1.2}>
             <Stack spacing={0.8}>
               <Typography variant="subtitle2">Route stops</Typography>
+              <Typography variant="caption" sx={{ overflowWrap: 'anywhere' }}>Route ID: {routeRun.id}</Typography>
               {orderedStops.map((stop) => (
                 <Stack
                   key={stop.id}
@@ -1191,7 +1235,9 @@ export default function DriverRouteRunPage() {
           Capture signature
         </DialogTitle>
         <DialogContent sx={{ px: { xs: 2, sm: 3 }, py: 1 }}>
-          <SignatureCapture onAccept={(payload) => void saveSignature(payload)} />
+          {syncNotice}
+          {error && <Alert severity="error">{error}</Alert>}
+          <SignatureCapture busy={stopMutation.isPending} onAccept={(payload) => void saveSignature(payload)} />
         </DialogContent>
         <DialogActions sx={{ px: { xs: 2, sm: 3 }, pb: { xs: 2, sm: 2.4 } }}>
           <Button onClick={() => setSignatureStop(null)} sx={{ minHeight: 44 }}>

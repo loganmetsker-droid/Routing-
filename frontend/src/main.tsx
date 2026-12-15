@@ -37,6 +37,7 @@ async function bootstrap() {
   }
 
   const pathname = normalizedPathname(window.location.pathname);
+  if (!publicMarketingPaths.has(pathname)) document.getElementById('public-fallback')?.remove();
   const Root = publicMarketingPaths.has(pathname)
     ? (await import('./PublicRoot')).PublicRoot
     : (await import('./ApplicationRoot')).ApplicationRoot;

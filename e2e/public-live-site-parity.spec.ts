@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 
-const originalLockup = '/brand/assets/trovan-primary-lockup-crop.png';
-const liveMask = '/brand/assets/trovan-logo-background-mask.svg';
-const liveMaskSha = 'e5e6e8dfb8a577ba0425308afd8e57b47cd53fa6ca53f69bd57b1b1af584449e';
+const wordmark = '/brand/assets/trovan-half-script.png';
+const approvedSha = '8f692cb800abd514f7f9ca402a687c4922704f39825bf5495dbd6c264b55f56d';
 
 // This suite is a local review only. Prevent a mistaken live submission or
 // cross-origin provider request even when someone sets the base URL incorrectly.
@@ -21,33 +20,26 @@ test.beforeEach(async ({ page, baseURL }) => {
 });
 
 for (const width of [390, 898, 1536]) {
-  test(`keeps the original mask and both public lockups at ${width}px`, async ({ page }, testInfo) => {
+  test(`uses the approved unmasked half-script in both public lockups at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/');
-    const logos = page.locator('img[alt="Trovan — Intelligent routes. Delivered."]');
+    const logos = page.locator('img[alt="Trovan"]');
     await expect(logos).toHaveCount(2);
     for (const logo of await logos.all()) {
-      await expect(logo).toHaveAttribute('src', originalLockup);
-      const computed = await logo.evaluate((image) => {
-        const style = window.getComputedStyle(image);
-        return { image: style.getPropertyValue('mask-image'), size: style.maskSize, repeat: style.maskRepeat, mode: style.maskMode };
-      });
-      expect(computed.image).toContain(liveMask);
-      expect(computed.size).toBe('100% 100%');
-      expect(computed.repeat).toBe('no-repeat');
-      expect(computed.mode).toBe('alpha');
+      await expect(logo).toHaveAttribute('src', wordmark);
+      await expect(logo).toHaveCSS('mask-image', 'none');
+      await expect(logo).toHaveCSS('object-fit', 'contain');
     }
-    const mask = await page.request.get(liveMask, { maxRedirects: 0 });
-    expect(mask.ok()).toBe(true);
-    expect(mask.headers()['content-type']).toContain('image/svg+xml');
-    expect(createHash('sha256').update(await mask.body()).digest('hex')).toBe(liveMaskSha);
-    await logos.first().screenshot({ path: testInfo.outputPath('original-masked-lockup.png') });
+    const logo = await page.request.get(wordmark, { maxRedirects: 0 });
+    expect(logo.ok()).toBe(true);
+    expect(createHash('sha256').update(await logo.body()).digest('hex')).toBe(approvedSha);
+    await logos.first().screenshot({ path: testInfo.outputPath('approved-trovan.png') });
   });
 }
 
 test('keeps current homepage, footer and support wording without changing the link destination', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByRole('button', { name: 'Discuss a pilot' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('button', { name: 'Talk to us' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Operator scenarios', exact: true })).toHaveAttribute('href', '/testimonials');
   await page.goto('/resources');
   await expect(page.getByText('Login help, implementation questions, security review, and account-access paths.', { exact: true })).toBeVisible();
@@ -69,7 +61,7 @@ test('production form rejects generic API acceptance without a Worker receipt', 
     return route.fulfill({ json: { accepted: true } });
   });
   await page.goto('/');
-  await page.getByRole('button', { name: /^Book demo$/i }).first().click();
+  await page.getByRole('button', { name: /^Talk to us$/i }).first().click();
   const form = page.getByRole('dialog', { name: /Talk to Trovan/i });
   await form.getByRole('textbox', { name: /^Name\b/ }).fill('Synthetic Operator');
   await form.getByLabel(/Work email/).fill('operator@example.test');

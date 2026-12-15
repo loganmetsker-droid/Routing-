@@ -30,6 +30,17 @@ function render(html, route, { title, description }) {
   item('property', 'og:url', canonical);
   item('name', 'twitter:title', name);
   item('name', 'twitter:description', summary);
+  // Derive each public fallback from the same escaped catalog as its metadata.
+  // Login must not inherit the homepage or any sales controls.
+  if (route !== '/') {
+    const fallback = route === '/login'
+      ? '<main id="public-fallback"><h1>Sign in to Trovan</h1><p>JavaScript is required to sign in.</p><a href="/support">Get help</a></main>'
+      : `<main id="public-fallback"><p>Trovan</p><h1>${name}</h1><p>${summary}</p>
+          <nav aria-label="Explore Trovan"><a href="/">Home</a> <a href="/pricing">Pricing</a>
+          <a href="/security">Security</a> <a href="/support">Support</a>
+          <a href="mailto:sales@trytrovan.com">Talk to us</a></nav></main>`;
+    html = requireOne(html, /<main id="public-fallback">[\s\S]*?<\/main>/gi, fallback, 'public fallback');
+  }
   // Keep the existing homepage hint. These secondary shells must not preload a homepage image,
   // especially the current login screen, which does not display that image.
   return route === '/' ? html : html.replace(marketingImagePreload, '');

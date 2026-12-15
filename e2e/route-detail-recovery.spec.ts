@@ -29,11 +29,14 @@ for (const width of [1536, 898, 390]) {
       routeStatus = 200;
       await page.getByRole('button', { name: 'Retry route details' }).focus();
       await page.keyboard.press('Enter');
-      await expect(page.getByRole('heading', { name: 'Route Run test-run', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Route test-run', exact: true })).toBeFocused();
       await expect(page.locator('header').getByText('Dispatch', { exact: true })).toBeVisible();
-      const completeBounds = await page.getByTestId('route-run-complete-button').boundingBox();
-      expect(completeBounds).not.toBeNull();
-      expect(completeBounds!.x + completeBounds!.width).toBeLessThanOrEqual(width);
+      await expect(page.getByTestId('route-run-start-button')).toHaveCount(0);
+      await expect(page.getByTestId('route-run-complete-button')).toHaveCount(0);
+      await expect(page.getByText('Assign a driver before dispatch.')).toBeVisible();
+      const bounds = await page.getByTestId('route-run-detail-page').boundingBox();
+      expect(bounds).not.toBeNull();
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
       await expect(page.getByText('Messages could not be refreshed.', { exact: false })).toBeVisible();
       await expect(page.getByText('No driver-dispatch messages have been sent for this route yet.')).toHaveCount(0);
       messagesFailed = false;

@@ -1,0 +1,41 @@
+{
+  "fps": 24,
+  "frames": 841,
+  "chapters": [
+    {
+      "frame": 0,
+      "title": "Operations dashboard",
+      "description": "Today flags a late route and another that needs a driver."
+    },
+    {
+      "frame": 123,
+      "title": "Route planning",
+      "description": "Compare routes. This draft needs verified travel times."
+    },
+    {
+      "frame": 240,
+      "title": "Dispatch board",
+      "description": "Dispatch pinpoints a stop with an 18-minute delay."
+    },
+    {
+      "frame": 357,
+      "title": "Route execution",
+      "description": "The truck arrived at 9:23. The driver still needs a signature."
+    },
+    {
+      "frame": 474,
+      "title": "Fleet tracking",
+      "description": "Compare the planned route with the dotted GPS trace."
+    },
+    {
+      "frame": 591,
+      "title": "Proof of delivery",
+      "description": "Proof of delivery shows which stops still need evidence."
+    },
+    {
+      "frame": 708,
+      "title": "Customer tracking",
+      "description": "Customers can check both stops, even without a live location."
+    }
+  ]
+}

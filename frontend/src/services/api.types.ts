@@ -524,9 +524,11 @@ export type PlatformWebhookDeliveryRecord = {
 export type AnalyticsOverviewRecord = {
   generatedAt: string;
   serviceLevel: {
-    onTimeRate: number;
-    proofCaptureRate: number;
-    exceptionRate: number;
+    timedStops: number | null;
+    proofScopeStops: number | null;
+    onTimeRate: number | null;
+    proofCaptureRate: number | null;
+    exceptionRate: number | null;
     completedRouteRunsLast7Days: number;
   };
   operations: {

@@ -284,7 +284,7 @@ export default function ProofOfDeliveryPage() {
     ? signatureArtifact.metadata.signerTitle.trim()
     : 'Unknown';
   const stopLocation = selected?.stop.presentation?.location;
-  const statusOptions = ['All', 'Evidence complete', 'Evidence incomplete', 'Evidence missing', 'Not required', 'Unknown'];
+  const statusOptions = ['All', 'Evidence complete', 'Evidence incomplete', 'Evidence pending', 'Evidence missing', 'Not required', 'Unknown'];
   const driverOptions = ['All Drivers', ...Array.from(new Set(rows.map((row) => row.driverName))).sort()];
   const customerOptions = ['All Customers', ...Array.from(new Set(rows.map((row) => row.customerName))).sort()];
   const routeOptions = ['All Routes', ...Array.from(new Set(rows.map((row) => row.routeLabel))).sort()];

@@ -23,7 +23,7 @@ test('lead form requires a valid intake receipt and retains input on retry', asy
   });
 
   await page.goto('/');
-  await page.getByRole('button', { name: /^Book demo$/i }).first().click();
+  await page.getByRole('main').getByRole('button', { name: 'Talk to us' }).click();
   const dialog = page.getByRole('dialog', { name: /Talk to Trovan/i });
   await dialog.getByRole('textbox', { name: /^Name\b/ }).fill('Test Operator');
   await dialog.getByLabel(/Work email/).fill('operator@example.test');

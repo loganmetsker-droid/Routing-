@@ -122,6 +122,11 @@ export const painOptions: Array<{ key: PainKey; label: string; description: stri
 
 export const requestTypeOptions: RequestType[] = [...marketingRequestTypes];
 
+export const sampleFleetAlt = {
+  plan: 'Sample route planner with a draft restriction, planned stops and route assignments',
+  dispatch: 'DEN-331 arrived 18 minutes late at stop 1. The exception is beside the Denver fleet map.',
+};
+
 export const workflowPages: WorkflowPage[] = [
   {
     key: 'plan',
@@ -132,8 +137,8 @@ export const workflowPages: WorkflowPage[] = [
     body: 'Import stops, apply constraints, balance workload, and create dispatch-ready routes before the day starts.',
     problem: 'Late route plans force dispatchers to fix preventable problems while drivers are already waiting.',
     outcome: 'A planning workspace that shows imported stops, lane balance, route risk, and map context before publish.',
-    image: '/marketing/product-routing-density.png',
-    imageAlt: 'Current Trovan route planning workspace showing route density, stops, and publish-ready totals',
+    image: '/marketing/fleet-plan-workspace.png',
+    imageAlt: sampleFleetAlt.plan,
     capabilities: ['Import stops from CSV or order-system exports', 'Set time windows, capacity, territories, and driver limits', 'Compare route versions before sending approved routes to dispatch'],
     metrics: [
       { label: 'Planning mode', value: 'before dispatch' },
@@ -151,8 +156,8 @@ export const workflowPages: WorkflowPage[] = [
     body: 'See route progress, driver status, exceptions, and late-risk stops without chasing updates across calls and texts.',
     problem: 'Dispatch breaks down when route updates live in different places.',
     outcome: 'A live dispatch board that keeps assignments, route progress, exception flags, and same-day changes visible.',
-    image: '/marketing/product-dispatch.png',
-    imageAlt: 'Current Trovan dispatch board with unassigned jobs, active routes, live map, and exception communications',
+    image: '/marketing/fleet-dispatch.png',
+    imageAlt: sampleFleetAlt.dispatch,
     capabilities: ['Monitor live route progress by lane and driver', 'Handle exceptions without losing route context', 'Reassign or rebalance work while keeping a proof trail'],
     metrics: [
       { label: 'Dispatch state', value: 'live' },

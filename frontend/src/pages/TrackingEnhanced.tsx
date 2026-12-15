@@ -491,14 +491,14 @@ export default function TrackingEnhanced() {
             </Grid>
             <Grid item xs={12} sm={4}>
               <KpiTile
-                label="Fleet signal coverage"
+                label="Fleet signal coverage · 60 min"
                 value={`${activeVehicles}/${totalVehicles}`}
                 meta={
                   missingVehicles
                     ? `${missingVehicles} vehicle${missingVehicles === 1 ? '' : 's'} without a ping in the latest 60-minute window`
-                    : 'Every configured vehicle has recent telemetry'
+                    : 'All vehicles reported within the hour. Some positions may be stale.'
                 }
-                tone={missingVehicles ? 'warning' : 'success'}
+                tone={missingVehicles || freshnessCounts.stale ? 'warning' : 'success'}
               />
             </Grid>
           </Grid>

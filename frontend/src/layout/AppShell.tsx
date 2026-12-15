@@ -53,21 +53,20 @@ const COLLAPSED_SIDEBAR_WIDTH = 72;
 
 const pageCopy: Record<string, [string, string]> = {
   '/dashboard': ['Operations Dashboard', ''],
-  '/jobs': ['Jobs', 'Create and manage your jobs.'],
+  '/jobs': ['Jobs', ''],
   '/customers': ['Customers', 'Manage accounts, service locations, contacts, and delivery requirements'],
   '/drivers': ['Drivers', 'Maintain driver records, credentials, and vehicle assignments.'],
   '/vehicles': ['Vehicles', 'Track fleet availability, capacity, maintenance, and assignment readiness'],
-  '/planning': ['Route Planning & Optimization', ''],
-  '/routing': ['Route Planning & Optimization', ''],
-  '/dispatch': ['Dispatch Board', 'Assign, release, and monitor live work across routes and drivers.'],
-  '/route-runs': ['Dispatch', 'Route execution and delivery details'],
+  '/routing': ['Plan routes', ''],
+  '/dispatch': ['Dispatch', ''],
+  '/route-runs': ['Dispatch', ''],
   '/tracking': ['Tracking', 'Review reported route progress, driver status, proof, and ETA updates.'],
   '/pod': ['Proof of Delivery', 'Review proof capture, delivery evidence, exceptions, and route-linked records'],
   '/exceptions': ['Exceptions', 'Resolve route blockers, missed windows, POD gaps, and dispatch risks'],
   '/analytics': ['Reports', 'Review the operational measures available for this workspace.'],
   // Settings owns its visible H1. The shell identifies its broader workspace
   // context instead of repeating the page title a second time.
-  '/settings': ['Workspace', 'Configure users, rules, notifications, depots, integrations, and preferences'],
+  '/settings': ['Workspace', ''],
   '/academy': ['Trovan Academy', 'Role-based training, workspace tasks, and launch-readiness evidence'],
 };
 
@@ -294,7 +293,10 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
   const theme = useTheme();
   const { mode, toggleMode } = useTrovanThemeMode();
   const isDark = theme.palette.mode === 'dark';
-  const isNarrow = useMediaQuery(theme.breakpoints.down('md'));
+  const activeItem = getActiveNavItem(location.pathname);
+  const isPlanning = activeItem.to === '/routing';
+  const isMapDesk = isPlanning || activeItem.to === '/dispatch';
+  const isNarrow = useMediaQuery(theme.breakpoints.down(isMapDesk ? 1152 : 'md'));
   const [mobileOpen, setMobileOpen] = useState(false);
   const drawerClose = useRef<HTMLButtonElement>(null);
   const [desktopCollapsed, setDesktopCollapsed] = useState(false);
@@ -308,8 +310,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
     runtimeReadinessQuery.data,
     runtimeReadinessQuery.isError,
   );
-  const activeItem = getActiveNavItem(location.pathname);
-  const [pageTitle, pageSubtitle] = getPageCopy(location.pathname, activeItem.label);
+  const [pageTitle, pageSubtitle] = getPageCopy(activeItem.to, activeItem.label);
   const pageOwnsHeading = [...localHeadingPaths].some(
     (path) => location.pathname === path || location.pathname.startsWith(`${path}/`),
   );
@@ -389,7 +390,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
     <Box
       sx={{
         display: 'grid',
-        gridTemplateColumns: { xs: '1fr', md: `${sidebarWidth}px minmax(0, 1fr)` },
+        gridTemplateColumns: isNarrow ? 'minmax(0, 1fr)' : `${sidebarWidth}px minmax(0, 1fr)`,
         height: '100dvh',
         width: '100%',
         overflow: 'hidden',
@@ -452,7 +453,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
         </Box>
         <Box sx={{ flex: 1, minHeight: 0 }}>
           <NavigationContent
-            pathname={location.pathname}
+            pathname={activeItem.to}
             collapsed={false}
             runtimeStatus={runtimeStatus}
             onNavigate={() => setMobileOpen(false)}
@@ -463,7 +464,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
       <Box
         component="aside"
         sx={{
-          display: { xs: 'none', md: 'block' },
+          display: isNarrow ? 'none' : 'block',
           width: sidebarWidth,
           height: '100dvh',
           minHeight: 0,
@@ -480,7 +481,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
         }}
       >
         <NavigationContent
-          pathname={location.pathname}
+          pathname={activeItem.to}
           collapsed={desktopCollapsed}
           runtimeStatus={runtimeStatus}
           onNavigate={() => setMobileOpen(false)}
@@ -539,7 +540,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
             aria-expanded={isNarrow && mobileOpen}
             aria-controls={isNarrow && mobileOpen ? 'mobile-navigation' : undefined}
             onClick={() => setMobileOpen(true)}
-            sx={{ display: { xs: 'inline-flex', md: 'none' } }}
+            sx={{ display: isNarrow ? 'inline-flex' : 'none' }}
           >
             <MenuOutlined />
           </IconButton>
@@ -554,9 +555,9 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
                 fontWeight: 800,
               }}
             >
-              {isToday ? sessionUser?.organizationSlug || 'Route workspace' : pageTitle}
+              {isToday || (activeItem.to === '/jobs' && isNarrow) ? sessionUser?.organizationSlug || 'Route workspace' : pageTitle}
             </Typography>
-            {pageSubtitle ? (
+            {pageSubtitle && !(pageOwnsHeading && isNarrow) ? (
               <Typography sx={{ mt: 0.25, color: 'text.secondary', fontSize: 12.5, lineHeight: 1.25 }}>
                 {pageSubtitle}
               </Typography>
@@ -568,7 +569,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
             aria-label={`Current operating date: ${currentDateLabel}`}
             sx={{
               height: 40,
-              display: { xs: 'none', md: 'inline-flex' },
+              display: isPlanning ? 'none' : { xs: 'none', md: 'inline-flex' },
               minWidth: 150,
               px: 1.5,
               alignItems: 'center',
@@ -725,6 +726,7 @@ function AppShellContent({ onLogout, children }: AppShellProps) {
         </Menu>
 
         <Box
+          data-workspace-scroll=""
           sx={{
             minHeight: 0,
             flex: 1,

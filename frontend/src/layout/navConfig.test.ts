@@ -24,6 +24,12 @@ describe('Trovan approved dashboard navigation contract', () => {
 
   it('keeps routing, reports, fleet, POD, and exceptions addressable from the shell', () => {
     expect(getActiveNavItem('/routing').label).toBe('Plan routes');
+    expect(getActiveNavItem('/planning').to).toBe('/routing');
+    expect(getActiveNavItem('/routes').to).toBe('/routing');
+    expect(getActiveNavItem('/route-runs/123').to).toBe('/dispatch');
+    expect(getActiveNavItem('/messages').to).toBe('/dispatch');
+    expect(getActiveNavItem('/billing').to).toBe('/settings');
+    expect(getActiveNavItem('/integrations').to).toBe('/settings');
     expect(getActiveNavItem('/analytics').label).toBe('Reports');
     expect(getActiveNavItem('/vehicles').label).toBe('Vehicles');
     expect(getActiveNavItem('/pod').label).toBe('Proof of Delivery');

@@ -514,18 +514,30 @@ test.describe('launch UI audit', () => {
   test.describe.configure({ timeout: 900_000 });
   test('public launch route audit flow is interactive', async ({ page }) => {
     await gotoReady(page, '/');
+    // Static release previews have no Worker. Intercept only the loopback
+    // receipt contract here; the mock API run still exercises its own server.
+    const origin = process.env.PLAYWRIGHT_EXPECT_PUBLIC_LEAD_ORIGIN;
+    if (origin) {
+      expect(new URL(page.url()).origin).toBe(origin);
+      expect(new URL(origin).hostname).toBe('127.0.0.1');
+      await page.route(origin + '/api/marketing-leads', async route => {
+        expect(route.request().method()).toBe('POST');
+        expect(route.request().postDataJSON()).toMatchObject({ requestType: 'Route audit', fleetSize: '5–15' });
+        await route.fulfill({ status: 201, json: { id: 'local-route-audit', duplicate: false, notificationStatus: 'skipped' } });
+      });
+    }
 
     await expect(page.getByRole('heading', { name: /From depot to doorstep/i })).toBeVisible();
-    await expect(page.getByRole('button', { name: /^Book demo$/i }).first()).toBeVisible();
-    await expect(page.getByRole('link', { name: /^Watch a Demo$/i }).first()).toBeVisible();
+    await expect(page.getByRole('main').getByRole('button', { name: 'Talk to us' })).toBeVisible();
+    await expect(page.getByRole('link', { name: /^Watch the tour$/i }).first()).toBeVisible();
     await expect(page.getByLabel(/Route audit preview/i)).toHaveCount(0);
     await expect(page.getByText(/Start with one real route day/i)).toHaveCount(0);
     await expect(page.getByText(/Ready routes|Needs review|Live ETAs/i)).toHaveCount(0);
 
-    await page.getByRole('button', { name: /^Book demo$/i }).first().click();
+    await page.getByRole('button', { name: /^Talk to us$/i }).first().click();
     await expect(page.getByRole('dialog', { name: /Talk to Trovan/i })).toBeVisible();
     const requestType = page.getByRole('combobox', { name: /Request type/i });
-    await expect(requestType).toContainText('Book demo');
+    await expect(requestType).toContainText('Implementation planning');
     await requestType.click();
     await page.getByRole('option', { name: 'Route audit' }).click();
     await expect(requestType).toContainText('Route audit');
@@ -542,7 +554,7 @@ test.describe('launch UI audit', () => {
   });
 
   test('book demo opens the unified request modal with demo selected', async ({ page }) => {
-    await gotoReady(page, '/');
+    await gotoReady(page, '/demo');
 
     await page.getByRole('button', { name: /^Book demo$/i }).first().click();
     await expect(page.getByRole('dialog', { name: /Talk to Trovan/i })).toBeVisible();
@@ -777,22 +789,18 @@ test.describe('launch UI audit', () => {
     await expect(page.getByRole('tabpanel').getByRole('img').first()).toBeVisible();
   });
 
-  test('public header exposes Fleetio-inspired mega menus', async ({ page }) => {
+  test('public header keeps product, fleet solutions and resources accessible', async ({ page }) => {
     await gotoReady(page, '/');
 
     await page.getByRole('button', { name: /^Product$/i }).click();
-    await expect(page.getByRole('heading', { name: /Route day workflows/i })).toBeVisible();
-    await expect(page.getByText(/Plan, dispatch, driver execution, tracking, and proof/i)).toBeVisible();
-    await page.keyboard.press('Escape');
-
-    await page.getByRole('button', { name: /^Solutions$/i }).click();
-    await expect(page.getByRole('heading', { name: /Built for route-heavy operators/i })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Platform overview' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Plan routes' })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /Delivery operations/i })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /Distribution teams/i })).toBeVisible();
     await page.keyboard.press('Escape');
 
     await page.getByRole('button', { name: /^Resources$/i }).click();
-    await expect(page.getByRole('heading', { name: /Launch resources/i })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Careers' })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /Route audit checklist/i })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /Support/i })).toBeVisible();
   });
@@ -810,13 +818,13 @@ test.describe('launch UI audit', () => {
 
   test('homepage separates watching the demo from discussing an assisted pilot', async ({ page }) => {
     await gotoReady(page, '/');
-    await expect(page.getByRole('heading', { name: 'Inside the workspace' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'A day on the road' })).toBeVisible();
     await expect(page.getByText('Sample fleet · Select to enlarge', { exact: true })).toBeVisible();
     await expect(page.getByText(/Send us one real route day|Trovan sells one operating promise/)).toHaveCount(0);
-    await page.getByRole('button', { name: 'Discuss a pilot' }).click();
+    await page.getByRole('main').getByRole('button', { name: 'Talk to us' }).click();
     await expect(page.getByRole('combobox', { name: /Request type/i })).toContainText('Implementation planning');
     await page.keyboard.press('Escape');
-    await page.getByRole('link', { name: 'Watch a demo', exact: true }).first().click();
+    await page.getByRole('link', { name: 'Watch the tour', exact: true }).first().click();
     await expect(page).toHaveURL(/\/demo$/);
     await expect(page.getByLabel(/full route day product walkthrough video/i)).toBeVisible();
   });

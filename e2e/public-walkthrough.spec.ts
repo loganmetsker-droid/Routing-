@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { productTour } from '../frontend/src/pages/public-site/productTour';
 
 const videoName = 'Trovan full route day product walkthrough video';
 const mediaPath = '**/marketing/trovan-product-tour.mp4';
@@ -29,9 +30,7 @@ for (const viewport of [{ width: 1340, height: 860 }, { width: 390, height: 844 
       await expect(tabs.getByRole('tab').last()).toBeFocused();
       await expect(page.getByRole('tabpanel').getByRole('link')).toHaveAttribute('href', /\/platform\/proof$/);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(viewport.width);
-      await video.evaluate((v: HTMLVideoElement) => {
-        v.textTracks[0].mode = 'hidden';
-      });
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.textTracks[0].mode)).toBe('showing');
       await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.textTracks[0].cues?.length)).toBe(7);
       const timing = await video.evaluate((v: HTMLVideoElement) => ({
         duration: v.duration,
@@ -40,16 +39,52 @@ for (const viewport of [{ width: 1340, height: 860 }, { width: 390, height: 844 
       expect(timing.duration).toBeCloseTo(35.041667, 2);
       expect(timing.cues.every((c,i) => c.end <= timing.duration && c.end > c.start && (i === 0 || timing.cues[i-1].end === c.start))).toBe(true);
       expect(timing.cues[2]).toMatchObject({ start: 10, text: expect.stringContaining('Dispatch') });
-      for (const cue of timing.cues) {
+      for (const [i, cue] of timing.cues.entries()) {
+        const chapter = productTour.chapters[i];
+        expect(cue).toMatchObject({ start: chapter.start, text: chapter.description });
         await expect(page.getByRole('region', {name:'Walkthrough transcript'}).getByText(cue.text, {exact:false})).toBeVisible();
+        const button = page.getByRole('button', { name: new RegExp(chapter.title) });
+        if (viewport.width === 390) await button.tap();
+        else await button.press('Enter');
+        await expect(button).toHaveAttribute('aria-current', 'true');
+        await expect.poll(() => video.evaluate((v: HTMLVideoElement) =>
+          !v.seeking && v.paused && (v.textTracks[0].activeCues?.[0] as VTTCue | undefined)?.text
+        )).toBe(chapter.description);
       }
-      await page.getByRole('button', {name:/Customer tracking/}).click();
       await expect.poll(() => video.evaluate((v:HTMLVideoElement) => !v.seeking && Math.abs(v.currentTime-29.5)<.15)).toBe(true);
       await page.getByRole('button', {name:'Play walkthrough'}).click();
       await expect.poll(() => video.evaluate((v:HTMLVideoElement) => v.currentTime)).toBeGreaterThan(29.65);
     } finally { await context.close(); }
   });
 }
+
+test('homepage chapters seek the same recording and link directly to the transcript', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.goto('/');
+  const chapters = page.getByRole('list', { name: 'Walkthrough chapters' });
+  await expect(chapters.getByRole('button')).toHaveCount(7);
+  const proof = chapters.getByRole('button', { name: /Proof of delivery/ });
+  await proof.press('Enter');
+  await expect(proof).toHaveAttribute('aria-current', 'true');
+  await expect.poll(() => page.locator('video').evaluate((v: HTMLVideoElement) =>
+    !v.seeking && v.paused && (v.textTracks[0].activeCues?.[0] as VTTCue | undefined)?.text
+  )).toBe(productTour.chapters[5].description);
+  await page.getByRole('link', { name: 'Read the transcript' }).click();
+  await expect(page).toHaveURL(/\/demo#walkthrough-transcript$/);
+  await expect(page.getByRole('heading', { name: 'Walkthrough transcript' })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+});
+
+test('a missing caption file leaves playback and the transcript available', async ({ page }) => {
+  await page.route('**/marketing/trovan-product-tour.vtt', route => route.abort());
+  await page.goto('/demo');
+  await page.getByRole('button', { name: 'Play walkthrough' }).click();
+  await expect(page.getByRole('status').filter({hasText: 'Captions unavailable'})).toBeVisible();
+  await expect.poll(() => page.getByLabel(videoName).evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0);
+  await page.getByRole('button', { name: 'Pause walkthrough' }).click();
+  await page.getByRole('link', { name: 'Read the transcript' }).click();
+  await expect(page.getByRole('region', { name: 'Walkthrough transcript' })).toBeInViewport();
+});
 
 test('the transcript and product evidence remain usable when media is unavailable', async ({ page }) => {
   await page.route(mediaPath, route => route.abort());

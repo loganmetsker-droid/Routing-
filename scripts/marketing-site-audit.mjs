@@ -37,9 +37,9 @@ const viewportSpecs = [
   { label: 'mobile', width: 390, height: 844, deviceScaleFactor: 3 },
 ];
 
-const expectedPrimaryCta = 'Book demo';
+const expectedPrimaryCta = 'Talk to us';
 const homepagePlannerSources = new Set([
-  '/marketing/pilot-planner-preview.png',
+  '/marketing/fleet-plan-workspace.png',
 ]);
 const oldHeroSources = new Set([
   '/marketing/hero-route-command-center.png',
@@ -243,7 +243,7 @@ async function installPageGuards(page, errors) {
 
 async function collectDiscoveredLinks(page) {
   await page.goto(absoluteUrl('/'), { waitUntil: 'networkidle' });
-  for (const label of ['Product', 'Solutions', 'Resources', 'Company']) {
+  for (const label of ['Product', 'Resources']) {
     const button = page.getByRole('button', { name: new RegExp(`^${label}$`, 'i') });
     if (await button.count()) {
       await button.first().click().catch(() => {});
@@ -309,7 +309,7 @@ async function inspectRoute(routePath) {
     const ctas = Array.from(document.querySelectorAll('a, button'))
       .filter((node) => visibleText(node))
       .map((node) => node.textContent?.trim().replace(/\s+/g, ' ') || node.getAttribute('aria-label') || '')
-      .filter((text) => /Book demo|Get a free route audit|Watch product walkthrough|Request access|Cookie preferences/i.test(text));
+      .filter((text) => /Talk to us|Book demo|Get a free route audit|Watch product walkthrough|Request access|Cookie preferences/i.test(text));
     const brokenLinks = Array.from(document.querySelectorAll('a')).filter((link) => {
       const href = link.getAttribute('href');
       return href === '' || href === '#';
@@ -413,8 +413,8 @@ function writeMarkdownReport(results, crossSiteScreenshotUsage, crossSiteScreens
     '',
     '## CTA Map',
     '',
-    '- Primary global CTA: Book demo',
-    '- Homepage pilot CTA: Discuss a pilot (implementation planning)',
+    '- Primary global CTA: Talk to us',
+    '- Homepage sales CTA: Talk to us (implementation planning)',
     '- Demo CTA: Watch product walkthrough unless a real clickable guided tour is being used',
     '- Starter/Launch setup: reviewed before activation; no self-serve checkout is implied',
     '',

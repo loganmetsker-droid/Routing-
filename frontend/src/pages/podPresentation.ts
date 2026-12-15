@@ -8,7 +8,7 @@ export function serializePodCsvCell(value: unknown): string {
   return `"${literal.replace(/"/g, '""')}"`;
 }
 
-export type PodStatus = 'Evidence complete' | 'Evidence incomplete' | 'Evidence missing' | 'Not required' | 'Unknown';
+export type PodStatus = 'Evidence complete' | 'Evidence incomplete' | 'Evidence pending' | 'Evidence missing' | 'Not required' | 'Unknown';
 
 export type PodRow = {
   id: string;
@@ -63,6 +63,9 @@ export function rowStatus(stop: RouteRunStopRecord): { label: PodStatus; tone: S
   if (proofRequired === false) return { label: 'Not required', tone: 'default', validation: 'No proof required' };
   if (proof?.requiredProofComplete) return { label: 'Evidence complete', tone: 'success', validation: 'Required evidence complete' };
   if (proof?.proofCaptured || Number(proof?.capturedCount || 0) > 0) return { label: 'Evidence incomplete', tone: 'warning', validation: 'Required evidence incomplete' };
+  if (!stop.actualDeparture && ['PENDING', 'ARRIVED'].includes(stop.status)) {
+    return { label: 'Evidence pending', tone: 'info', validation: 'Proof is due before service is recorded' };
+  }
   return { label: 'Evidence missing', tone: 'danger', validation: 'Required evidence missing' };
 }
 

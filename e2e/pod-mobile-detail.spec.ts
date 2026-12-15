@@ -8,7 +8,7 @@ for (const width of [1536, 898, 390]) for (const mode of ['light', 'dark']) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/pod', { waitUntil: 'domcontentloaded' });
     await page.getByRole('combobox', { name: 'Status', exact: true }).click();
-    await page.getByRole('option', { name: 'Evidence missing', exact: true }).click();
+    await page.getByRole('option', { name: 'Evidence pending', exact: true }).click();
     const row = page.getByRole('row', { name: /^Select proof record / }).first();
     await expect(row).toBeVisible();
     const routeLabel = (await row.getByRole('cell').nth(4).innerText()).trim();
@@ -30,7 +30,7 @@ for (const width of [1536, 898, 390]) for (const mode of ['light', 'dark']) {
     await page.screenshot({ path: `.tmp/playwright/u9-pod-detail-${width}-${mode}.png` });
     await page.keyboard.press('Escape');
     await expect(detail).toHaveCount(0);
-    await expect(page.getByRole('combobox', { name: 'Status', exact: true })).toHaveText('Evidence missing');
+    await expect(page.getByRole('combobox', { name: 'Status', exact: true })).toHaveText('Evidence pending');
     await expect(row).toBeFocused();
     const after = await row.boundingBox();
     expect(Math.abs((before?.y ?? 0) - (after?.y ?? 0))).toBeLessThan(3);
@@ -43,6 +43,6 @@ for (const width of [1536, 898, 390]) for (const mode of ['light', 'dark']) {
     await detail.getByRole('button', { name: 'Clear POD selection' }).click();
     await expect(detail).toHaveCount(0);
     await expect(row).toBeFocused();
-    await expect(page.getByRole('combobox', { name: 'Status', exact: true })).toHaveText('Evidence missing');
+    await expect(page.getByRole('combobox', { name: 'Status', exact: true })).toHaveText('Evidence pending');
   });
 }

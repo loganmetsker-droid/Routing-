@@ -458,6 +458,9 @@ export class MetricsService implements OnModuleInit {
     return {
       generatedAt: now.toISOString(),
       serviceLevel: {
+        // Expose the existing sample sizes without changing the rate contract for older clients.
+        timedStops: eligibleOnTimeCount,
+        proofScopeStops: servicedStopsWithProofScope,
         onTimeRate: percent(onTimeCount, eligibleOnTimeCount),
         proofCaptureRate: percent(proofedStops, servicedStopsWithProofScope),
         exceptionRate: percent(totalExceptions, totalRoutes || 0),

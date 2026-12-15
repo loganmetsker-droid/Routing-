@@ -32,8 +32,8 @@ const routes = [
 const unsafeButton = /\b(delete|remove|logout|archive|cancel jobs|dispatch all|dispatch route|start|complete|publish|accept risk|send|save changes|update assignment|revoke|rotate|retry|replay)\b/i;
 const expectedTextByPath = {
   '/dashboard': [/Operations Dashboard/i, /Live Operations Map/i],
-  '/dispatch': [/Dispatch Board/i, /Unassigned Jobs/i, /Active Routes/i],
-  '/routing': [/Route Planning & Optimization/i, /Unassigned Jobs/i, /Route Summaries/i],
+  '/dispatch': [/Dispatch/i, /Unassigned Jobs/i, /Execution Priority/i],
+  '/routing': [/Plan routes/i, /Unassigned \d+/i, /Route Summaries/i],
   '/jobs': [/Jobs/i, /New Job/i],
   '/customers': [/Customers/i],
   '/drivers': [/Drivers/i],
@@ -49,7 +49,7 @@ const expectedTextByPath = {
 
 function expectedTextFor(routePath, viewportName) {
   if (routePath === '/routing' && viewportName === 'mobile') {
-    return [/Route Planning & Optimization/i];
+    return [/Plan routes/i];
   }
   return expectedTextByPath[routePath] || [];
 }

@@ -34,7 +34,14 @@ test('writes the approved route shells, not private application routes, and pres
   assert.match(login, /meta name="trovan-release-sha" content="a{40}"/);
   assert.match(login, /src="\/assets\/index-reviewed\.js"/);
   assert.doesNotMatch(login, /pilot-planner-preview-768\.webp/);
+  assert.doesNotMatch(login, /From depot|mailto:/);
+  assert.match(login, /JavaScript is required to sign in/);
+  const home = readFileSync(join(cfg.distRoot, 'index.html'), 'utf8');
+  assert.match(home, /<h1>From depot to doorstep\.<\/h1>/);
+  assert.match(home, /href="\/pricing"/);
+  assert.match(home, /href="mailto:sales@trytrovan.com"/);
   const support = readFileSync(join(cfg.distRoot, 'support.html'), 'utf8');
+  assert.match(support, /<h1>Test &amp; &quot;support&quot;<\/h1>/);
   assert.match(support, /<title>Test &amp; &quot;support&quot;<\/title>/);
   assert.match(support, /&lt;Test&gt; &gt; support/);
   assert.ok(!readdirSync(cfg.distRoot).includes('dashboard.html'));
