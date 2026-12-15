@@ -1,22 +1,22 @@
 WEBVTT
 
-00:00.000 --> 00:05.125
-The operations dashboard shows the sample day’s exceptions, work queue and route totals.
+00:00:00.000 --> 00:00:05.125
+Today flags a late route and another that needs a driver.
 
-00:05.125 --> 00:10.000
-The planning map shows sample routes, connected stops and draft route summaries.
+00:00:05.125 --> 00:00:10.000
+Compare routes. This draft needs verified travel times.
 
-00:10.000 --> 00:14.875
-The Dispatch board pairs the route map with assignments and execution priorities.
+00:00:10.000 --> 00:00:14.875
+Dispatch pinpoints a stop with an 18-minute delay.
 
-00:14.875 --> 00:19.750
-The route-run screen shows progress, exceptions and stop details.
+00:00:14.875 --> 00:00:19.750
+The truck arrived at 9:23. The driver still needs a signature.
 
-00:19.750 --> 00:24.625
-The telemetry screen shows vehicle status alongside the fleet map.
+00:00:19.750 --> 00:00:24.625
+Compare the planned route with the dotted GPS trace.
 
-00:24.625 --> 00:29.500
-Proof of delivery shows a sample evidence list and the selected stop’s record.
+00:00:24.625 --> 00:00:29.500
+Proof of delivery shows which stops still need evidence.
 
-00:29.500 --> 00:35.041
-A sample customer tracking page shows delivery status and stop progress.
+00:00:29.500 --> 00:00:35.041
+Customers can check both stops, even without a live location.

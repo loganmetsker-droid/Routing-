@@ -1,67 +1,161 @@
 {
   "schemaVersion": 1,
-  "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567",
+  "sourceSha": "b66dc476214b9aaffe2fbf80a4d37419f7f9cb1f",
   "sourceDirty": false,
   "dataProvenance": "illustrative-preview-data",
   "sanitizations": [
-    "Removed the local-only data-mode banner that is not rendered in production."
+    "Framed synthetic preview screens in the tour and four fleet illustrations. Map attribution and operational warnings remain visible."
   ],
+  "retainedAssets": {
+    "filenamePrefix": "product-",
+    "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567",
+    "sourceDirty": false,
+    "sanitizations": [
+      "Removed the local-only data-mode banner that is not rendered in production."
+    ],
+    "desktopViewport": {
+      "width": 1440,
+      "height": 900
+    },
+    "mobileViewport": {
+      "width": 390,
+      "height": 844
+    },
+    "verification": "Unchanged SHA-256 and byte count from the prior manifest; not re-recorded."
+  },
   "desktopViewport": {
-    "width": 1440,
-    "height": 900
+    "width": 1090,
+    "height": 727
   },
   "mobileViewport": {
-    "width": 390,
-    "height": 844
+    "width": 410,
+    "height": 1280
   },
   "screenshots": [
     {
       "route": "/dashboard",
-      "filename": "product-dashboard.png"
+      "filename": "product-dashboard.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/routing",
-      "filename": "product-routing.png"
+      "filename": "product-routing.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/dispatch",
-      "filename": "product-dispatch.png"
+      "filename": "product-dispatch.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/jobs",
-      "filename": "product-jobs.png"
+      "filename": "product-jobs.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/exceptions",
-      "filename": "product-exceptions.png"
+      "filename": "product-exceptions.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/route-runs/route-alpha-001",
-      "filename": "product-route-run.png"
+      "filename": "product-route-run.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/tracking",
-      "filename": "product-tracking.png"
+      "filename": "product-tracking.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/pod",
-      "filename": "product-proof.png"
+      "filename": "product-proof.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/driver/route-runs/route-alpha-001",
-      "filename": "product-driver-mobile.png"
+      "filename": "product-driver-mobile.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
     },
     {
       "route": "/track/demo-token",
-      "filename": "product-customer-tracking-mobile.png"
+      "filename": "product-customer-tracking-mobile.png",
+      "sourceSha": "61011c19d5b6c99c1969dd1ca032217c4a2d2567"
+    },
+    {
+      "route": "/dispatch",
+      "filename": "fleet-dispatch.png",
+      "viewport": {
+        "width": 1090,
+        "height": 727
+      }
+    },
+    {
+      "route": "/route-runs/route-gamma-003",
+      "filename": "fleet-delivery.png",
+      "viewport": {
+        "width": 1090,
+        "height": 727
+      }
+    },
+    {
+      "route": "/routing",
+      "filename": "fleet-plan-workspace.png",
+      "viewport": {
+        "width": 1090,
+        "height": 737
+      }
+    },
+    {
+      "route": "/routing",
+      "filename": "fleet-planning.png",
+      "viewport": {
+        "width": 1090,
+        "height": 737
+      }
     }
   ],
   "video": {
     "filename": "trovan-product-tour.mp4",
     "captions": "trovan-product-tour.vtt",
-    "poster": "trovan-product-tour-poster.webp"
+    "poster": "trovan-product-tour-poster.webp",
+    "width": 1280,
+    "height": 800,
+    "frames": 841,
+    "fps": 24,
+    "chapters": 7,
+    "desktopViewports": [
+      {
+        "width": 1072,
+        "height": 820
+      },
+      {
+        "width": 1072,
+        "height": 740
+      }
+    ]
   },
   "artifacts": [
+    {
+      "filename": "fleet-delivery.png",
+      "bytes": 43539,
+      "sha256": "593a1cdfd4f7cf7033aac99c344e98236e5ea651088e17b46acb5809e27d03cb"
+    },
+    {
+      "filename": "fleet-dispatch.png",
+      "bytes": 264376,
+      "sha256": "d501af1dfa98fbded0624c6d3b0416105898800588542b65d4ba70b07f51c9f8"
+    },
+    {
+      "filename": "fleet-plan-workspace.png",
+      "bytes": 298058,
+      "sha256": "8132162461434d146e6d438fd7b1cf52d8c0feb2b9f0909e35669ce4d0c41214"
+    },
+    {
+      "filename": "fleet-planning.png",
+      "bytes": 275628,
+      "sha256": "56984780daa0c51fe45d7a0c129b0e0b807a609809015693b55da54a3b7e6044"
+    },
     {
       "filename": "product-customer-tracking-mobile-640.webp",
       "bytes": 23666,
@@ -324,33 +418,33 @@
     },
     {
       "filename": "trovan-product-tour-poster-640.webp",
-      "bytes": 18536,
-      "sha256": "46a9e508b30ad792c7eb8d463a45faafc94a0e86c296e6db63c9df04ee0fe931"
+      "bytes": 17290,
+      "sha256": "598949aaee6d2ed0c868e13652995fbd87030721e5d499b9ea4174d864a6cf16"
     },
     {
       "filename": "trovan-product-tour-poster-768.webp",
-      "bytes": 25268,
-      "sha256": "5ac9fb3addb8296aa1d71ff6f48be5c7bf4735f5ed8e49e1c3e9a9964209ccdc"
+      "bytes": 22178,
+      "sha256": "617556047e60ac007c7f8c57637d0b34df3c37209deaa9e7a56db4910d15065a"
     },
     {
       "filename": "trovan-product-tour-poster.png",
-      "bytes": 201207,
-      "sha256": "bf79a4fee18b4801a9a4dce0fd7c15bffa33408c2dc9fc5b44d84baa42411e91"
+      "bytes": 126779,
+      "sha256": "46a3d6df465e380ad693cc7fc91ce4b1248f5215f38ad238c6fc1e8dc4674019"
     },
     {
       "filename": "trovan-product-tour-poster.webp",
-      "bytes": 62128,
-      "sha256": "f3ca236f7240edd15229fa4701a8ab08990ba7fa19297faaaa8696e79364b466"
+      "bytes": 43716,
+      "sha256": "f1476cc234ec6dd12715d7942cf8bc9eeb958111b57ca9ae817700ba9f3a4e35"
     },
     {
       "filename": "trovan-product-tour.mp4",
-      "bytes": 1673371,
-      "sha256": "a1f991907b8d787fb565b7492572b60e7bda75961e69aa0cd49f75bde9e1ad0d"
+      "bytes": 1856371,
+      "sha256": "ccd3976e716516cc28b87e9d7c050c2aaa77024b83c557fb9f26c69986a1d7e1"
     },
     {
       "filename": "trovan-product-tour.vtt",
-      "bytes": 565,
-      "sha256": "279ef67678e30b774852d34ccd4028451b83d8b966b36a3b38f1a186b9198dba"
+      "bytes": 624,
+      "sha256": "3fc4ca589188af9761542938f9e4846f9ac625cc683ec63d56beb49fd5697c00"
     }
   ]
 }
