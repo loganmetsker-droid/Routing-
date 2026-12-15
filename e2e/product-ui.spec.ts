@@ -428,6 +428,8 @@ test.describe('routing workspace product UI', () => {
 
   test('tracking workspace compares planned and actual traces and replays recorded positions', async ({ page }) => {
     await useAuthenticatedSession(page);
+    // Keep the map's independent live region present; signal refresh and replay must still work.
+    await page.route(/https:\/\/[^/]*(?:arcgis\.com|arcgisonline\.com)\//, route => route.abort());
     await page.goto('/tracking?workspaceMode=preview', {
       waitUntil: 'domcontentloaded',
       timeout: 30_000,
@@ -439,12 +441,16 @@ test.describe('routing workspace product UI', () => {
       'Preview telemetry · synthetic demo only',
     );
     await expect(page.locator('path.tracking-actual-trace')).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: /map.*(?:unavailable|not configured)/i })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Both' })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
+    const refreshReceipt = page.getByRole('status').filter({ hasText: /^Signals checked at / });
+    await expect(refreshReceipt).toHaveCount(0);
     await page.getByRole('button', { name: 'Refresh signals' }).click();
-    await expect(page.getByRole('status')).toContainText('Signals checked at');
+    await expect(refreshReceipt).toBeVisible();
+    await expect(refreshReceipt).toHaveText(/^Signals checked at \d{1,2}:\d{2}/);
 
     await page.getByTestId('tracking-vehicle-veh-van-2').click();
     await expect(page.getByTestId('tracking-history-controls')).toContainText(
