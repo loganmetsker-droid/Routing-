@@ -11,10 +11,12 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const api = 'https://api.stage.example.test';
 const release = 'a'.repeat(40);
 const legacy = 'https://legacy.example.test';
+const browserKey = 'AAPK' + 'synthetic_browser-only.offline-'.repeat(3);
 const customer = {
   VITE_REST_API_URL: api, VITE_API_URL: api, VITE_WS_URL: api,
   VITE_WS_WITH_CREDENTIALS: 'true', VITE_ENABLE_SOCKETS: 'true',
   VITE_API_TIMEOUT_MS: '8000', VITE_RELEASE_SHA: release,
+  VITE_ESRI_BASEMAP_BROWSER_KEY: browserKey,
 };
 const staff = {
   VITE_REST_API_URL: api, VITE_RELEASE_SHA: release,
@@ -23,6 +25,7 @@ const staff = {
 };
 const productionCustomer = {
   ...customer, VITE_WS_URL: 'wss://socket.example.test', VITE_WS_WITH_CREDENTIALS: 'false',
+  VITE_ESRI_BASEMAP_BROWSER_KEY: browserKey.replace('AAPK', 'AAPTK'),
 };
 const productionStaff = { ...staff, VITE_STAFF_SUPPORT_UI_ENABLED: 'false' };
 
@@ -72,6 +75,25 @@ test('protected customer and staff builds take only explicit inputs and never in
   }
 });
 
+test('protected maps require a browser key and never expose it to staff or error logs', (t) => {
+  for (const [mode, inputs] of [['staging', customer], ['release-production', productionCustomer]]) {
+    const { VITE_ESRI_BASEMAP_BROWSER_KEY: _omit, ...withoutKey } = inputs;
+    for (const key of [undefined, '', '   ', 'replace-me', browserKey.slice(4), 'Bearer ' + browserKey,
+      legacy + '/' + browserKey, browserKey + '\n']) {
+      const result = resolveBuild(t, mode, key === undefined ? withoutKey : { ...inputs, VITE_ESRI_BASEMAP_BROWSER_KEY: key });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /VITE_ESRI_BASEMAP_BROWSER_KEY/);
+      assert.doesNotMatch(result.stderr, /synthetic_browser-only|legacy\.example\.test|replace-me/);
+    }
+  }
+  for (const [mode, inputs] of [['staff-staging', staff], ['staff-release-production', productionStaff]]) {
+    const result = resolveBuild(t, mode, { ...inputs, VITE_ESRI_BASEMAP_BROWSER_KEY: browserKey });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /unexpected VITE_/);
+    assert.doesNotMatch(result.stderr, /synthetic_browser-only/);
+  }
+});
+
 test('protected production refuses missing or unsafe origins and rejects preview or extra inputs', (t) => {
   const { VITE_REST_API_URL: _unused, ...withoutRest } = productionCustomer;
   for (const [mode, inputs, expected] of [
@@ -117,6 +139,9 @@ test('release selects isolated modes before any provider deploy', () => {
   const customer = steps.find((step) => step.name === 'Build exact frontend');
   const staff = steps.find((step) => step.name === 'Build exact staff staging frontend');
   const staffProd = steps.find((step) => step.name === 'Build exact staff production frontend');
+  assert.equal(jobs.promote.environment, '${{ inputs.target }}');
+  assert.equal(customer.env.VITE_ESRI_BASEMAP_BROWSER_KEY, '${{ secrets.ESRI_BASEMAP_BROWSER_KEY }}');
+  assert.deepEqual(steps.filter((step) => step.env?.VITE_ESRI_BASEMAP_BROWSER_KEY), [customer]);
   assert.equal(customer.env.TROVAN_FRONTEND_BUILD_MODE, "${{ inputs.target == 'staging' && 'staging' || 'release-production' }}");
   assert.equal(customer.env.VITE_WS_URL, "${{ inputs.target == 'staging' && vars.BACKEND_URL || vars.WEBSOCKET_URL || vars.BACKEND_URL }}");
   assert.match(customer.run, /--mode "\$TROVAN_FRONTEND_BUILD_MODE"/);

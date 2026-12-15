@@ -20,6 +20,7 @@ import { StopEvent } from './entities/stop-event.entity';
 import { DispatchException } from './entities/dispatch-exception.entity';
 import { exceptionTransitionEventType, transitionDispatchException } from './exception-lifecycle';
 import { assertRouteResourcesAvailable } from '../planning/route-reservation';
+import { routeEventTime } from './route-event-time';
 import { ProofArtifact } from './entities/proof-artifact.entity';
 import { ProofUploadIntent } from './entities/proof-upload-intent.entity';
 import { RouteRunMessage, RouteRunMessageSenderRole } from './entities/route-run-message.entity';
@@ -839,8 +840,9 @@ export class RouteRunsService {
     }
 
     const manifest = new Set(route.jobIds || []);
+    const activeJobs = new Set(stops.filter(stop => this.isOutstandingStop(stop)).map(stop => stop.jobId));
     for (const id of this.cargoJobIds(route, stops)) {
-      if (!manifest.has(id)) {
+      if (!manifest.has(id) || !activeJobs.has(id)) {
         blockers.push({ code: 'ROUTE_STOP_JOB_SET_CHANGED',
           message: 'Review the active stop manifest before dispatch.', jobId: id, severity: 'blocking', routeId });
       }
@@ -1382,7 +1384,7 @@ export class RouteRunsService {
 
   async dispatchRoute(routeId: string, payload: DispatchRoutePayload = {}, actor?: Actor) {
     const note = String(payload.note || '').trim();
-    const dispatchedAt = new Date();
+    const dispatchedAt = routeEventTime();
     const { route, serviceAccessVersion } = await this.transitionActiveRoute(routeId, actor, async (current, manager) => {
       const readiness = await this.getDispatchReadiness(current, actor, manager);
       if (!readiness.ready) {
@@ -1419,10 +1421,11 @@ export class RouteRunsService {
           blockers: readiness.blockers,
         });
       }
-      await assertRouteResourcesAvailable(manager, {...current,status:RouteStatus.IN_PROGRESS});
+      const actualStart = routeEventTime();
+      await assertRouteResourcesAvailable(manager, { ...current, status: RouteStatus.IN_PROGRESS, actualStart }, 'start');
       current.status = RouteStatus.IN_PROGRESS;
       current.workflowStatus = RouteWorkflowStatus.IN_PROGRESS;
-      current.actualStart = new Date();
+      current.actualStart = actualStart;
     }, (saved) => ({ eventType: 'route-run.started', payload: { routeRun: saved } }));
     this.audit.record({
       actorId: actor?.userId || 'system',
@@ -1483,9 +1486,16 @@ export class RouteRunsService {
         where: { id: nextVehicleId, organizationId },
       });
       if (!vehicle) throw new NotFoundException('Vehicle is unavailable to this organization');
-      await assertRouteResourcesAvailable(manager, {...current, driverId:nextDriverId, vehicleId:nextVehicleId});
+      // Cargo fingerprints represent jobs, not the truck's load limits. Neither a
+      // direct selection nor a driver's default truck can transfer this solve.
+      if (nextVehicleId !== current.vehicleId) {
+        throw new BadRequestException({
+          code: 'ROUTE_VEHICLE_REQUIRES_REOPTIMIZATION',
+          message: 'Keep the planned vehicle or reoptimize in Routing before changing vehicles.',
+        });
+      }
+      await assertRouteResourcesAvailable(manager, { ...current, driverId: nextDriverId });
       current.driverId = nextDriverId;
-      current.vehicleId = nextVehicleId;
       await manager.getRepository(RouteAssignment).save(this.routeAssignments.create({
         organizationId: current.organizationId,
         routeId,
@@ -1518,8 +1528,8 @@ export class RouteRunsService {
         throw new BadRequestException('Stop is already arrived');
       }
       current.status = nextStatus;
-      if (nextStatus === 'ARRIVED') current.actualArrival = new Date();
-      if (['SERVICED', 'FAILED', 'RESCHEDULED', 'SKIPPED'].includes(nextStatus)) current.actualDeparture = new Date();
+      if (nextStatus === 'ARRIVED') current.actualArrival = routeEventTime();
+      if (['SERVICED', 'FAILED', 'RESCHEDULED', 'SKIPPED'].includes(nextStatus)) current.actualDeparture = routeEventTime();
       if (payload.note) current.notes = String(payload.note);
       await manager.getRepository(RouteRunStop).save(current);
       await manager.getRepository(StopEvent).save(this.stopEvents.create({

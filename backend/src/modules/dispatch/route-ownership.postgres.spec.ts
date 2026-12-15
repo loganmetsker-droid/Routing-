@@ -501,9 +501,43 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     } finally { await fresh.destroy(); }
   });
 
+  it.each(['driver','truck','shift','early','unknown duration','missing stop','handoff'] as const)(
+    'checks %s on legacy start using the actual instant and preserves rejected state',async scenario=>{
+      const f=await fixture(), routes=db.getRepository(Route);
+      const time=(hm:string)=>new Date('2030-01-02T'+hm+':00Z');
+      await routes.update(f.route.id,{driverId:f.ownDriver.id,plannedStart:time('08:00'),
+        totalDurationMinutes:scenario==='unknown duration' ? null : 60});
+      if(scenario!=='missing stop') await db.getRepository(Stop).save({organizationId:f.own.organizationId,routeId:f.route.id,
+        jobId:f.ownJob.id,jobStopId:randomUUID(),stopSequence:1,status:'PENDING'});
+      if(scenario==='shift' || scenario==='early') await db.getRepository(Shift).save({driverId:f.ownDriver.id,vehicleId:f.first.id,shiftDate:'2030-01-02',
+        scheduledStart:time('08:00'),scheduledEnd:time('10:00'),status:'scheduled'});
+      else if(scenario!=='missing stop' && scenario!=='unknown duration') await routes.save({organizationId:f.own.organizationId,status:'assigned',jobIds:[],
+        driverId:scenario==='truck'?null:f.ownDriver.id,vehicleId:scenario==='driver'?f.second.id:f.first.id,
+        plannedStart:time('10:00'),totalDurationMinutes:60});
+      const before=await routes.findOneByOrFail({id:f.route.id});
+      const now=time(scenario==='early'?'07:45':scenario==='handoff'?'09:00':'09:45');
+      vi.useFakeTimers({toFake:['Date'],now});
+      try {
+        const op=service().startRoute(f.route.id,f.own);
+        if(scenario==='handoff'){
+          await expect(op).resolves.toMatchObject({status:'in_progress',actualStart:now,plannedStart:time('08:00')});
+          expect((await routes.findOneByOrFail({id:f.route.id})).actualStart).toEqual(now);
+          return;
+        }
+        if(scenario==='missing stop') await expect(op).rejects.toThrow('ROUTE_STOP_JOB_SET_CHANGED');
+        else if (scenario==='unknown duration') await expect(op).rejects.toMatchObject({response:{code:'ROUTE_DURATION_REQUIRED'}});
+        else await expect(op).rejects.toMatchObject({response:{code:scenario==='shift'||scenario==='early'?'SHIFT_RESERVATION_CONFLICT':'RESOURCE_ALREADY_BOOKED'}});
+        expect(await routes.findOneByOrFail({id:f.route.id})).toEqual(before);
+        expect(await db.getRepository(Job).findOneByOrFail({id:f.ownJob.id})).toMatchObject({assignedRouteId:null,status:'pending'});
+        expect((await db.getRepository(Vehicle).findOneByOrFail({id:f.first.id})).status).toBe('available');
+      } finally { vi.useRealTimers(); }
+    });
+
   it('starts an active organization route atomically across route, vehicle and job rows', async () => {
     const f = await fixture();
-    await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id });
+    await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id, totalDurationMinutes:60 });
+    await db.getRepository(Stop).save({organizationId:f.own.organizationId,routeId:f.route.id,
+      jobId:f.ownJob.id,jobStopId:randomUUID(),stopSequence:1,status:'PENDING'});
     await service().startRoute(f.route.id, f.own);
     const fresh = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     try {
@@ -814,7 +848,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     const published = await db.getRepository(Version).save({ routeId: f.route.id, organizationId: f.own.organizationId,
       versionNumber: 1, status: 'PUBLISHED', snapshot: { route: { jobIds: [f.ownJob.id] } } });
     const approved = await db.getRepository(Version).save({ routeId: f.route.id, organizationId: f.own.organizationId,
-      versionNumber: 2, status: 'APPROVED', snapshot: { routeData: f.route.routeData, ...snapshot } });
+      versionNumber: 2, status: 'APPROVED', snapshot: { vehicleId: f.route.vehicleId, routeData: f.route.routeData, ...snapshot } });
     return { published, approved };
   }
 
@@ -839,6 +873,8 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
       // Starting now must also see another actually running route; version
       // publication moves an already-assigned 11:00 route back into 08:00.
       const morning = '2030-01-03T08:00:00-06:00', after = '2030-01-03T11:00:00-06:00';
+      if(action==='start') await db.getRepository(Stop).save({organizationId:f.own.organizationId,routeId:f.route.id,
+        jobId:f.ownJob.id,jobStopId:randomUUID(),stopSequence:1,status:'PENDING'});
       await routeRepo.update(f.route.id,{plannedStart:new Date(action==='assign'?morning:after),totalDurationMinutes:45,
         driverId: action==='assign'?null:f.ownDriver.id, status:action==='publish-version'?'assigned':'planned'});
       await routeRepo.save({organizationId:f.own.organizationId,vehicleId:action==='assign'?f.second.id:f.first.id,
@@ -1117,7 +1153,9 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
       const target = await db.getRepository(Route).save({ organizationId: f.own.organizationId,
         vehicleId: f.second.id, jobIds: [f.ownJob.id], jobCount: 1, routeData: verifiedRouteData });
       if (action === 'start') {
-        await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id });
+        await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id, totalDurationMinutes:60 });
+        await db.getRepository(Stop).save({organizationId:f.own.organizationId,routeId:f.route.id,
+          jobId:f.ownJob.id,jobStopId:randomUUID(),stopSequence:1,status:'PENDING'});
       }
       if (action === 'complete' || action === 'cancel') {
         await db.getRepository(Route).update(f.route.id, { status: 'in_progress' });
@@ -1501,7 +1539,9 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
 
   it('does not start with an outstanding job omitted from the legacy manifest, but preserves skipped history', async () => {
     const f = await fixture();
-    await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id });
+    await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id, totalDurationMinutes:60 });
+    await db.getRepository(Stop).save({organizationId:f.own.organizationId,routeId:f.route.id,
+      jobId:f.ownJob.id,jobStopId:randomUUID(),stopSequence:2,status:'PENDING'});
     const stop = await db.getRepository(Stop).save({ organizationId: f.own.organizationId, routeId: f.route.id,
       jobId: randomUUID(), jobStopId: randomUUID(), stopSequence: 1, status: 'PENDING' });
     await expect(service().startRoute(f.route.id, f.own)).rejects.toThrow('ROUTE_STOP_JOB_SET_CHANGED');

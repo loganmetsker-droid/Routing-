@@ -17,7 +17,9 @@ export function bookingsConflict(a: ResourceReservation, b: ResourceReservation)
 }
 
 export function routeReservation(route: Route): ResourceReservation {
-  const start = route.plannedStart ? new Date(route.plannedStart).getTime() : undefined;
+  const departure = route.status === RouteStatus.IN_PROGRESS && route.actualStart
+    ? route.actualStart : route.plannedStart;
+  const start = departure ? new Date(departure).getTime() : undefined;
   const seconds = route.routeData?.solvedDurationSeconds;
   const minutes = Number(route.totalDurationMinutes);
   // New plans persist the exact elapsed duration, including the return leg.
@@ -45,41 +47,55 @@ export async function activeRouteReservations(manager: EntityManager, organizati
   ];
   if (!where.length) return [];
   const routes = await manager.getRepository(Route).find({where,
-    select: {id: true, status:true, driverId: true, vehicleId: true, plannedStart: true, totalDurationMinutes: true, routeData: true}});
+    select: {id: true, status:true, driverId: true, vehicleId: true, plannedStart: true, actualStart: true, totalDurationMinutes: true, routeData: true}});
   return routes.filter(row => !excludeRouteId || row.id !== excludeRouteId)
     .map(row=>({...routeReservation(row), inProgress:row.status === RouteStatus.IN_PROGRESS}));
 }
 
 /** Caller holds the tenant organization FOR UPDATE, before locking the route.
  * Pass the proposed assignment/times, not stale fields from the preflight. */
-export async function assertRouteResourcesAvailable(manager: EntityManager, route: Route) {
+export async function assertRouteResourcesAvailable(manager: EntityManager, route: Route, transition?: 'start') {
   const org = route.organizationId;
   if (!org) throw new ConflictException('Organization scope required to verify route availability');
   const target = routeReservation(route);
+  const live = route.status === RouteStatus.IN_PROGRESS;
+  // Never initiate a run with an unknown return. An already-running legacy
+  // route can still be rerouted, but reserves its resources conservatively.
+  if (transition === 'start' && (!live || !route.actualStart || !Number.isFinite(new Date(target.end).getTime()))) {
+    throw new ConflictException({code:'ROUTE_DURATION_REQUIRED',message:'Reoptimize before starting: a verified return time is required.'});
+  }
+  // Recheck the original booking as well as the actual departure. In particular,
+  // starting entirely outside the planned shift must not make that shift disappear.
+  const planned = live && route.plannedStart
+    ? routeReservation({...route, status:RouteStatus.ASSIGNED}) : target;
+  const windows = planned.start === target.start ? [target] : [target, planned];
   const runs = await activeRouteReservations(manager, org, target.driverId ? [target.driverId] : [],
     target.vehicleId ? [target.vehicleId] : [], route.id);
-  if (runs.some(r => bookingsConflict(r, target) || (route.status === RouteStatus.IN_PROGRESS && r.inProgress))) {
+  if (runs.some(r => windows.some(window => bookingsConflict(r, window)) || (live && r.inProgress))) {
     throw new ConflictException({code:'RESOURCE_ALREADY_BOOKED',message:'Driver or vehicle is already booked during this route.'});
   }
-  const bounds: FindOptionsWhere<Shift> = {status:In(['scheduled','in_progress'])};
-  if (Number.isFinite(target.end)) bounds.scheduledStart = LessThan(new Date(target.end));
-  if (Number.isFinite(target.start)) bounds.scheduledEnd = MoreThan(new Date(target.start));
   // An unbound shift belongs to the driver; a bound shift must belong wholly
   // to this fleet. Never use an unrelated tenant's roster as evidence.
+  const scopes: FindOptionsWhere<Shift>[] = [];
+  if (target.driverId) scopes.push({driver:{organizationId:org}, driverId:target.driverId, vehicleId:IsNull()},
+    {driver:{organizationId:org}, driverId:target.driverId, vehicle:{organizationId:org}});
+  if (target.vehicleId) scopes.push({driver:{organizationId:org},vehicle:{organizationId:org},vehicleId:target.vehicleId});
+  if (!scopes.length) return;
   const where: FindOptionsWhere<Shift>[] = [];
-  if (target.driverId) where.push({...bounds, driver:{organizationId:org}, driverId:target.driverId, vehicleId:IsNull()},
-    {...bounds, driver:{organizationId:org}, driverId:target.driverId, vehicle:{organizationId:org}});
-  if (target.vehicleId) where.push({...bounds, driver:{organizationId:org},vehicle:{organizationId:org},vehicleId:target.vehicleId});
-  if (!where.length) return;
+  for (const window of windows) {
+    const bounds: FindOptionsWhere<Shift> = {status:In(['scheduled','in_progress'])};
+    if (Number.isFinite(window.end)) bounds.scheduledStart = LessThan(new Date(window.end));
+    if (Number.isFinite(window.start)) bounds.scheduledEnd = MoreThan(new Date(window.start));
+    where.push(...scopes.map(scope => ({...scope, ...bounds})));
+  }
   // When actually starting, an unclosed shift can still hold the truck
   // with a different driver (or the driver with a different truck).
-  if (route.status === RouteStatus.IN_PROGRESS) {
-    where.push(...where.map(({scheduledStart: _start, scheduledEnd: _end, ...scope}) =>
-      ({...scope, status:'in_progress' as const})));
+  if (live) {
+    where.push(...scopes.map(scope => ({...scope, status:'in_progress' as const})));
   }
   const shifts = await manager.getRepository(Shift).find({where,select:{driverId:true,vehicleId:true,scheduledStart:true,scheduledEnd:true}});
   if (shifts.some(s => s.driverId !== target.driverId || (s.vehicleId && s.vehicleId !== target.vehicleId) ||
-    !(s.scheduledStart.getTime() <= target.start && target.end <= s.scheduledEnd.getTime()))) {
+    windows.some(window => !(s.scheduledStart.getTime() <= window.start && window.end <= s.scheduledEnd.getTime())))) {
     throw new ConflictException({code:'SHIFT_RESERVATION_CONFLICT',message:'This route conflicts with a scheduled driver or vehicle shift.'});
   }
 }

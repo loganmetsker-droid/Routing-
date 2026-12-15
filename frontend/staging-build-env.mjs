@@ -4,7 +4,7 @@ const staffInputs = [
 ];
 const customerInputs = [
   'VITE_API_URL', 'VITE_WS_URL', 'VITE_WS_WITH_CREDENTIALS',
-  'VITE_ENABLE_SOCKETS', 'VITE_API_TIMEOUT_MS',
+  'VITE_ENABLE_SOCKETS', 'VITE_API_TIMEOUT_MS', 'VITE_ESRI_BASEMAP_BROWSER_KEY',
 ];
 
 function secureOrigin(value, name, label, protocols = ['https:']) {
@@ -43,6 +43,11 @@ function assertProtectedBuild(env, staff, staging) {
     }
     if (env.VITE_ENABLE_SOCKETS !== 'true' || env.VITE_WS_WITH_CREDENTIALS !== String(staging)) {
       throw new Error(`${label} requires ${staging ? 'credentialed' : 'non-credentialed'} browser sockets.`);
+    }
+    // Accept only the reviewed ArcGIS API-key formats, not URLs, bearer headers
+    // or generic service credentials. Provider scope and expiry need a hosted check.
+    if (!/^AAP(?:T)?K[A-Za-z0-9._~-]{32,}$/.test(env.VITE_ESRI_BASEMAP_BROWSER_KEY ?? '')) {
+      throw new Error(`${label} requires an origin-restricted VITE_ESRI_BASEMAP_BROWSER_KEY.`);
     }
   }
 }

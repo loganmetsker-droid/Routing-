@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium, expect } from '@playwright/test';
 import { withFirstFleetLocalStack } from './first-fleet-local-stack.mjs';
 import { importAndRead, signIn } from './rehearse-first-fleet-import.mjs';
-import { proveDriverStop, setupPeopleAndVehicle } from './rehearse-first-fleet-driver.mjs';
+import { proveDriverStop, setupPeopleAndVehicle, signedApi } from './rehearse-first-fleet-driver.mjs';
 import { validateRoutingProvenance } from './staging-smoke-contracts.mjs';
 
 const uuid = value => { assert.match(value, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i); return value; };
@@ -132,7 +132,7 @@ async function observeBlockedPlanner(page, api, planId) {
   finally { page.off('request', watch); page.off('console', boundary); }
 }
 
-async function run(stack, road) {
+export async function runPlanningJourney(stack, road) {
   const browser = await chromium.launch({ ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) });
   try {
     const { reader, ids } = await importAndRead(browser, stack, { downloadTemplate: true });
@@ -265,6 +265,12 @@ async function run(stack, road) {
     const detail = await ok('GET', 'route-runs/' + id);
     utc(detail.routeRun.dispatchedAt); utc(detail.routeRun.actualStart); sameIds(detail.stops.map(s => s.jobId), ids);
     assert.equal(Date.parse(detail.routeRun.plannedStart), Date.parse(shiftStart));
+    const actual = Date.parse(detail.routeRun.actualStart);
+    assert.equal(actual, Date.parse(started.routeRun.actualStart));
+    assert.ok(actual >= Date.parse(shiftStart) && actual < Date.parse(shiftStart) + 15 * 60_000);
+    const seconds = route.routeData.solvedDurationSeconds;
+    assert.ok(Number.isSafeInteger(seconds) && seconds > 0 && actual + seconds * 1000 <= Date.parse(shiftEnd));
+    console.log('PASS disposable 2030 route-event clock only: persisted start plus solved return fits the original Chicago shift. Session clocks unchanged.');
     const ordered = [...detail.stops].sort((a, b) => a.stopSequence - b.stopSequence);
     assert.equal(ordered.length, ids.length);
     let previousEta;
@@ -288,12 +294,33 @@ async function run(stack, road) {
     }
     sameIds(receipts.map(r => r.jobId), ids);
     assert.equal(new Set(receipts.flatMap(r => r.files.map(f => f.sha256))).size, ids.length * 2);
+    const finisher = await signIn(browser, stack);
+    const completed = await signedApi(finisher.page, stack.api, 'route-runs/' + id + '/complete', {});
+    assert.equal(completed.routeRun.status,'completed');
+    await finisher.context.close();
+    const after = await signIn(browser, stack);
+    assert.notEqual(after.sessionId, finisher.sessionId);
+    assert.equal(after.organizationId, reader.organizationId);
+    const closed = await signedApi(after.page, stack.api, 'route-runs/' + id);
+    assert.equal(closed.routeRun.status, 'completed');
+    assert.ok(Date.parse(closed.routeRun.completedAt) >= actual);
+    sameIds(closed.routeRun.jobIds, ids);
+    for (const jobId of ids) {
+      const result = await signedApi(after.page, stack.api, 'jobs/' + jobId);
+      assert.equal(result.job.id, jobId);
+      assert.equal(result.job.status, 'completed');
+      assert.equal(result.job.assignedRouteId, id);
+    }
+    await after.context.close();
+    console.log('PASS route closure and both original completed jobs read back in a new dispatcher session.');
     if (process.env.FLEET_EVIDENCE_DIR) {
       const dir = mkdtempSync(join(process.env.FLEET_EVIDENCE_DIR, 'same-job-'));
       writeFileSync(join(dir, 'receipts.json'), JSON.stringify({source:'unchanged-customer-download', serviceDay,
         timezone:organization.serviceTimezone, scheduledStart:shiftStart, scheduledEnd:shiftEnd,
-        publishedStart:route.plannedStart, importedJobIds:ids, receipts}, null, 2) + '\n', {mode:0o600, flag:'wx'});
+        publishedStart:route.plannedStart, eventClock:'isolated-local-simulation', actualStart:closed.routeRun.actualStart,
+        completedAt:closed.routeRun.completedAt, solvedDurationSeconds:seconds, importedJobIds:ids, receipts}, null, 2) + '\n', {mode:0o600, flag:'wx'});
     }
+    return { organizationId: reader.organizationId, routeId: id, receipts };
   } finally { await browser.close(); }
 }
 
@@ -301,5 +328,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   assert.ok(args.length === 0 || (args.length === 1 && ['--road', '--candidate-road'].includes(args[0])), 'Usage: rehearse-first-fleet-planning.mjs [--road | --candidate-road]');
   const reviewedRoad = args.length === 1;
-  await withFirstFleetLocalStack(stack => run(stack, reviewedRoad), { reviewedRoad, candidateOptimizer: args[0] === '--candidate-road' });
+  await withFirstFleetLocalStack(stack => runPlanningJourney(stack, reviewedRoad), { reviewedRoad, candidateOptimizer: args[0] === '--candidate-road' });
 }

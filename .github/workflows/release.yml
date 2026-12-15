@@ -269,6 +269,9 @@ jobs:
           VITE_ENABLE_SOCKETS: 'true'
           VITE_API_TIMEOUT_MS: '8000'
           VITE_RELEASE_SHA: ${{ inputs.release_sha }}
+          # Public in the bundle. Use a separate basemap-only, origin-restricted
+          # browser key in each protected environment, never a server secret.
+          VITE_ESRI_BASEMAP_BROWSER_KEY: ${{ secrets.ESRI_BASEMAP_BROWSER_KEY }}
         run: npm run build --workspace=frontend -- --mode "$TROVAN_FRONTEND_BUILD_MODE"
 
       - name: Verify exact customer and website HTML metadata

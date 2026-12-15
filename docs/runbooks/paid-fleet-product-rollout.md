@@ -16,7 +16,7 @@ The first fleet is a paying customer on normal commercial terms. It is not an un
 
 ## Known boundaries in this implementation
 
-- Daylight, Dusk and Aerial can use existing no-credential **loopback preview** sources. Deployed builds do not silently use those sources. Unconfigured restricted builds show a clear map warning and retain operational lists. The protected build's environment allowlist has not been opened to a paid map credential. That warning is a safe failure, **not** a marketable production map. Don't deploy this candidate over an existing operational map until licensed access is proven.
+- Daylight, Dusk and Aerial can use no-credential **loopback preview** sources only. A protected customer build requires a separately approved origin-restricted browser key (see [staging setup](../staging-setup.md#protected-release-environment)). A provider outage must leave operational lists available with a visible map warning. Do not promote until licensed access, origin restrictions and budget controls are proven.
 - Pin colors are stable across filtering a common fleet snapshot; distinct RGB values do not guarantee all routes look distinct to every viewer. Keep text, vehicle identifiers and the route outline. Zoom reveals geographic detail, not extra GPS accuracy.
 - Real user sessions, role boundaries and expiry must be checked with the deployed identity service even if the local session harness passed. A locally downloaded proof file does not establish hosted object-storage durability.
 - The unchanged staff-mutation allowlist still excludes cargo approval. The inventory delta from the earlier polished candidate is limited to reading/approving the customer's cargo profiles and recording its job cargo confirmation.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Route } from '../dispatch/entities/route.entity';
+import { Route, RouteStatus } from '../dispatch/entities/route.entity';
 import { bookingsConflict, routeReservation } from './route-reservation';
 
 const route = (start: string, seconds: number, extra: Partial<Route> = {}) => routeReservation(Object.assign(new Route(), {
@@ -7,6 +7,19 @@ const route = (start: string, seconds: number, extra: Partial<Route> = {}) => ro
   routeData:{solvedDurationSeconds:seconds}, ...extra,
 }));
 describe('resource reservations at publish', () => {
+  it.each([
+    ['2030-01-02T09:45:00Z','2030-01-02T10:45:00Z'],
+    ['2030-01-02T07:45:00Z','2030-01-02T08:45:00Z'],
+    ['2026-03-08T01:30:00-06:00','2026-03-08T03:30:00-05:00'],
+    ['2026-11-01T01:30:00-05:00','2026-11-01T01:30:00-06:00'],
+    ['2030-01-02T23:30:00Z','2030-01-03T00:30:00Z'],
+  ])('projects return from the actual departure %s, including overnight and DST', (actual, end) => {
+    const running = route('2030-01-02T08:00Z', 3600, {actualStart:new Date(actual), status:RouteStatus.IN_PROGRESS});
+    expect(running.start).toBe(Date.parse(actual));
+    expect(running.end).toBe(Date.parse(end));
+    expect(bookingsConflict(running, route(end, 1800))).toBe(false);
+    expect(bookingsConflict(running, route(new Date(Date.parse(end)-1).toISOString(), 1800))).toBe(true);
+  });
   it.each([
     ['2026-03-08T01:30:00-06:00','2026-03-08T03:30:00-05:00'],
     ['2026-11-01T01:30:00-05:00','2026-11-01T01:30:00-06:00'],

@@ -105,7 +105,9 @@ describe.skipIf(!url)('domain mutations stage webhook deliveries atomically', ()
     const jobIds = Array.from({ length: jobCount }, () => randomUUID());
     const route = await db.getRepository(Route).save({
       organizationId, driverId: driver.id, vehicleId: vehicle.id, jobIds, jobCount,
+      plannedStart: new Date(), totalDurationMinutes: 30,
       routeData: { data_quality: 'live', optimization_status: 'optimized', is_fallback: false,
+        solvedDurationSeconds: 1800,
         cargoInputs: testCargoInputs(jobIds, organizationId),
         planner_diagnostics: { provenance: { matrix_mode: 'road_network', fallback_used: false } } },
     });

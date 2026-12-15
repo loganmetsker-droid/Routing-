@@ -1,4 +1,5 @@
 import { assertRouteResourcesAvailable } from '../planning/route-reservation';
+import { routeEventTime } from './route-event-time';
 import {
   Injectable,
   Logger,
@@ -1793,6 +1794,13 @@ export class DispatchService {
         throw new BadRequestException('ROUTE_VERSION_STALE_AFTER_REROUTE');
       }
       this.requireVerifiedRouteForOperation({ routeData: snapshotRouteData } as Route);
+      // Applying an older solve must not bind it to a different truck on the locked route.
+      if (!route.vehicleId || version.snapshot.vehicleId !== route.vehicleId) {
+        throw new BadRequestException({
+          code: 'ROUTE_VEHICLE_REQUIRES_REOPTIMIZATION',
+          message: 'This version does not verify the current vehicle. Reoptimize in Routing before publishing.',
+        });
+      }
       const nextJobIds = Array.isArray(snapshotRoute.jobIds)
         ? (snapshotRoute.jobIds as string[])
         : route.jobIds;
@@ -1919,7 +1927,7 @@ export class DispatchService {
     return vehicle;
   }
 
-  private async requireOperationalCargo(manager: EntityManager, route: Route, jobs: Job[], inputs: unknown) {
+  private async requireOperationalCargo(manager: EntityManager, route: Route, jobs: Job[], inputs: unknown, starting = false) {
     requireSolvedCargo(jobs, inputs);
     const manifest = new Set(jobs.map((job) => job.id));
     // Historical skipped stops are not current cargo. An outstanding stop that
@@ -1928,7 +1936,10 @@ export class DispatchService {
       select: { jobId: true }, where: { routeId: route.id, organizationId: route.organizationId,
         status: In(['PENDING', 'DISPATCHED', 'ARRIVED']) },
     });
-    if (activeStops.some((stop) => !manifest.has(stop.jobId))) {
+    // A draft may still be assembling its stops, but the start transition
+    // must see every manifest job. A removed job's historical stop cannot count.
+    const activeJobs = new Set(activeStops.map(stop => stop.jobId));
+    if (activeStops.some(stop => !manifest.has(stop.jobId)) || (starting && activeJobs.size !== manifest.size)) {
       throw new BadRequestException('ROUTE_STOP_JOB_SET_CHANGED: Review the active stop manifest before dispatch.');
     }
   }
@@ -2231,11 +2242,11 @@ export class DispatchService {
         throw new BadRequestException('ROUTE_START_NOT_READY: Assign an active driver and owned vehicle before starting');
       }
       const lockedJobs = await this.lockRouteJobsForMutation(manager, route, route.jobIds);
-      await this.requireOperationalCargo(manager, route, lockedJobs, route.routeData?.cargoInputs);
+      await this.requireOperationalCargo(manager, route, lockedJobs, route.routeData?.cargoInputs, true);
       route.status = RouteStatus.IN_PROGRESS;
-      route.actualStart = new Date();
+      route.actualStart = routeEventTime();
       this.syncPersistedWorkflowStatus(route);
-      await this.checkOperationalReservation(manager, route);
+      await assertRouteResourcesAvailable(manager, route, 'start');
       await manager.getRepository(Vehicle).update({ id: route.vehicleId, organizationId }, { status: 'in_route' });
       if (route.jobIds.length) {
         const claim = await manager.getRepository(Job).createQueryBuilder().update()

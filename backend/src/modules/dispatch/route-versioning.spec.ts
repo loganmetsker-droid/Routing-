@@ -290,6 +290,7 @@ describe('DispatchService route versioning', () => {
           totalDurationMinutes: 81,
         },
         driverId: 'driver-2',
+        vehicleId: harness.route.vehicleId,
         notes: 'Approved dispatch note',
         plannedStart: '2026-04-11T08:00:00.000Z',
         routeData: { ...verifiedRouteData, route: [{ job_id: 'job-2' }, { job_id: 'job-1' }] },
@@ -335,6 +336,23 @@ describe('DispatchService route versioning', () => {
         actorUserId: 'admin-1',
       }),
     );
+  });
+
+  it.each(['vehicle-2', null, undefined])('rejects an approved snapshot without a matching truck (%s)', async vehicleId => {
+    const harness = createServiceHarness();
+    const original = structuredClone(harness.route);
+    harness.routeVersionRepository.findOne.mockResolvedValue({
+      id: 'version-old-truck', routeId: harness.route.id, versionNumber: 2, status: 'APPROVED',
+      snapshot: { vehicleId, route: { jobIds: harness.route.jobIds }, routeData: verifiedRouteData },
+    });
+
+    await expect(harness.service.publishRouteVersion(harness.route.id, 'version-old-truck'))
+      .rejects.toMatchObject({ response: { code: 'ROUTE_VEHICLE_REQUIRES_REOPTIMIZATION' } });
+    expect(harness.route).toEqual(original);
+    expect(harness.routeVersionRepository.update).not.toHaveBeenCalled();
+    expect(harness.routeRepository.save).not.toHaveBeenCalled();
+    expect(harness.dispatchEventRepository.save).not.toHaveBeenCalled();
+    expect(harness.dispatchGateway.emitRouteUpdated).not.toHaveBeenCalled();
   });
 
   it('forks a draft version before mutating a published route', async () => {

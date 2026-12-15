@@ -102,8 +102,13 @@ async function runIsolated(callback, road) {
     } finally { closeSync(fd); }
   }
   const checkDb = sql => run(pgCommand('psql'), ['-XAt', '-v', 'ON_ERROR_STOP=1', '-d', dbName], pgEnv, sql);
+  // The road exercise follows a fixed 2030 CSV. Use a shared test epoch
+  // across local role changes, never a runtime clock option in the product.
+  const epoch = Date.now();
   async function startApi(extra = {}) {
-    const child = start(process.execPath, [main], { ...runtime, ...extra }, 'api');
+    const args = road ? ['--require', join(root,'scripts/fixtures/first-fleet-route-clock.cjs'),main] : [main];
+    const child = start(process.execPath, args, { ...runtime, ...extra,
+      ...(road ? {FLEET_LOCAL_TEST_EPOCH: String(epoch)} : {}) }, 'api');
     await until(async () => {
       assert.ok(running(child), 'Owned API exited before startup');
       try { const r = await fetch(api + '/api/auth/config', { redirect: 'error', signal: AbortSignal.timeout(1000) });

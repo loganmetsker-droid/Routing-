@@ -450,7 +450,7 @@ describe('RouteRunsService', () => {
   it('records audit entries for route and stop lifecycle transitions', async () => {
     audit.record.mockClear();
     const routes = createRepo([{ id: 'route-1', organizationId: 'org-1', status: 'assigned', workflowStatus: 'ready_for_dispatch',
-      driverId: 'driver-1', vehicleId: 'vehicle-1', jobIds: ['job-1'],
+      driverId: 'driver-1', vehicleId: 'vehicle-1', jobIds: ['job-1'], totalDurationMinutes:60,
       routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs(['job-1'], 'org-1') } }]);
     const job = confirmedTestJob('job-1', 'org-1', { assignedRouteId: 'route-1' });
     routes.transactionRepositories.set(Job, Object.assign(createRepo([job]), {
@@ -1198,16 +1198,17 @@ describe('RouteRunsService', () => {
     );
   });
 
-  it('auto-applies a driver current vehicle during dispatch reassignment', async () => {
+  it('assigns a driver whose current vehicle matches the solved vehicle', async () => {
     const routes = createRepo([
       {
         id: 'route-1',
         organizationId: 'org-1',
-        vehicleId: null,
+        vehicleId: 'vehicle-1',
         driverId: null,
         status: 'planned',
         workflowStatus: 'planned',
-        routeData: verifiedRouteData,
+        jobIds: ['job-1'],
+        routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs(['job-1'], 'org-1') },
       },
     ]);
     const drivers = createRepo([
@@ -1240,6 +1241,43 @@ describe('RouteRunsService', () => {
 
     expect(result.routeRun.driverId).toBe('driver-1');
     expect(result.routeRun.vehicleId).toBe('vehicle-1');
+    expect(assignments.save).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['explicit smaller truck', 'assigned', 'vehicle-1', { vehicleId: 'small' }],
+    ['implicit driver truck', 'assigned', 'vehicle-1', { driverId: 'driver-2' }],
+    ['truck missing after deletion', 'planned', null, { driverId: 'driver-2' }],
+    ['truck with adequate capacity but no solve', 'planned', 'vehicle-1', { vehicleId: 'large' }],
+    ['active truck swap', 'in_progress', 'vehicle-1', { vehicleId: 'small' }],
+  ] as const)('requires a new solve before a vehicle change: %s', async (_, status, vehicleId, change) => {
+    const route = {
+      id: 'route-1', organizationId: 'org-1', driverId: 'driver-1', vehicleId, status,
+      jobIds: ['job-1'], routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs(['job-1'], 'org-1') },
+    };
+    const original = structuredClone(route);
+    const routes = createRepo([route]);
+    const assignments = createRepo();
+    const drivers = createRepo([
+      { id: 'driver-1', organizationId: 'org-1' },
+      { id: 'driver-2', organizationId: 'org-1', currentVehicleId: 'small' },
+    ]);
+    const vehicles = createRepo([
+      { id: 'vehicle-1', organizationId: 'org-1', capacityWeightKg: 500 },
+      { id: 'small', organizationId: 'org-1', capacityWeightKg: 100 },
+      { id: 'large', organizationId: 'org-1', capacityWeightKg: 1000 },
+    ]);
+    routes.transactionRepositories.set(RouteAssignment, assignments);
+    routes.transactionRepositories.set(Driver, drivers);
+    routes.transactionRepositories.set(Vehicle, vehicles);
+    const service = new RouteRunsService(routes, createRepo(), assignments, createRepo(),
+      createRepo(), createRepo(), audit, drivers, vehicles);
+
+    await expect(service.reassign(route.id, change, { organizationId: 'org-1', roles: ['DISPATCHER'] }))
+      .rejects.toMatchObject({ response: { code: 'ROUTE_VEHICLE_REQUIRES_REOPTIMIZATION' } });
+    expect(route).toEqual(original);
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(assignments.save).not.toHaveBeenCalled();
   });
 
   it('blocks reassignment of a legacy route without optimizer evidence before writes', async () => {

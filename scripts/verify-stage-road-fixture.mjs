@@ -6,10 +6,12 @@ const depot = [39.0997, -94.5786];
 const stagedSmokeStops = [[39.1068, -94.5704], [39.0839, -94.5854]];
 
 async function waitForLocalHttp(url) {
-  const until = Date.now() + 20_000;
+  // The network-isolated Mac fixture starts a docker-exec relay for each
+  // connection. Avoid piling up one-second retries during cold emulation.
+  const until = Date.now() + 60_000;
   while (Date.now() < until) {
     try {
-      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(1_000) });
+      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5_000) });
       await response.body?.cancel();
       if (response.ok) return;
     } catch { /* Start up the local fixture, never retarget it. */ }

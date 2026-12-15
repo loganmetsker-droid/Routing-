@@ -6,6 +6,7 @@ import { RouteRunStop } from './entities/route-run-stop.entity';
 import { StopEvent } from './entities/stop-event.entity';
 import { ProofArtifact } from './entities/proof-artifact.entity';
 import { hasDrawableSignature } from './signature-proof';
+import { routeEventTime } from './route-event-time';
 import { Job, JobStatus } from '../jobs/entities/job.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 
@@ -120,7 +121,7 @@ export async function reconcileRouteCompletion(manager: EntityManager, route: Ro
     .map((stop) => stop.jobId))];
   const followUpJobIdSet = new Set(followUpJobIds);
   const servicedJobIds = activeJobIds.filter((jobId) => !followUpJobIdSet.has(jobId));
-  const completedAt = new Date();
+  const completedAt = routeEventTime();
   route.status = RouteStatus.COMPLETED;
   route.workflowStatus = RouteWorkflowStatus.COMPLETED;
   route.completedAt = completedAt;

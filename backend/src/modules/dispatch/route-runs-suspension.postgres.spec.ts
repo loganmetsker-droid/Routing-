@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { DataSource } from 'typeorm';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const url = process.env.TROVAN6_TEST_DATABASE_URL;
 
@@ -71,7 +71,7 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organization.id),
       customerName: 'Synthetic cargo', pickupAddress: 'Test pickup', deliveryAddress: 'Test dock',
       timeWindowStart: new Date('2030-01-01T10:00Z'), timeWindowEnd: new Date('2030-01-01T11:00Z') });
-    const route = await db.getRepository(Route).save({ organizationId: organization.id, vehicleId: vehicle.id,
+    const route = await db.getRepository(Route).save({ organizationId: organization.id, vehicleId: vehicle.id, totalDurationMinutes:60,
       driverId: driver.id, jobIds: [job.id], jobCount: 1,
       routeData: { ...verifiedRouteData, cargoInputs: testCargoInputs([job.id], organization.id) } });
     await db.getRepository(Job).update(job.id, { assignedRouteId: route.id, status: 'scheduled' });
@@ -428,8 +428,57 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     expect((await repo.findOneByOrFail({id:f.route.id})).actualStart).toBeNull();
   });
 
+  it.each(['dispatch','start'])('rejects a missing second stop before %s even when both jobs have solved cargo', async action => {
+    const f = await stopFixture();
+    const job = await db.getRepository(Job).findOneByOrFail({id:f.stop.jobId});
+    const extra = await db.getRepository(Job).save({...job, ...confirmedTestJob(randomUUID(), f.organization.id)});
+    const jobIds = [job.id, extra.id];
+    const repo = db.getRepository(Route);
+    await repo.update(f.route.id, {jobIds, jobCount:2, routeData:{...verifiedRouteData, cargoInputs:testCargoInputs(jobIds, f.organization.id)}});
+    const before = await repo.findOneByOrFail({id:f.route.id});
+    const op = action==='start' ? f.service.startRoute(f.route.id,f.actor) : f.service.dispatchRoute(f.route.id,{},f.actor);
+    await expect(op).rejects.toMatchObject({response:{blockers:expect.arrayContaining([
+      expect.objectContaining({code:'ROUTE_STOP_JOB_SET_CHANGED',jobId:extra.id}),
+    ])}});
+    expect(await repo.findOneByOrFail({id:f.route.id})).toEqual(before);
+    expect(f.audit.record).not.toHaveBeenCalled();
+  });
+
+  it.each(['driver', 'truck', 'shift overrun', 'before shift', 'after shift', 'unknown duration', 'exact handoff'] as const)(
+    'checks the actual departure against %s under the route lock', async scenario => {
+      const f = await stopFixture(), repo = db.getRepository(Route);
+      const time = (hhmm:string) => new Date('2030-01-02T'+hhmm+':00Z');
+      await repo.update(f.route.id,{plannedStart:time('08:00'),totalDurationMinutes:scenario==='unknown duration' ? null : 60});
+      const next = scenario === 'driver' || scenario === 'truck' || scenario === 'exact handoff';
+      if (next) {
+        await repo.save({organizationId:f.organization.id, jobIds:[], status:'assigned', plannedStart:time('10:00'),
+          totalDurationMinutes:60, driverId:scenario==='truck'?null:f.driver.id,vehicleId:scenario==='driver'?null:f.vehicle.id});
+      } else if (scenario !== 'unknown duration') {
+        await db.getRepository('Shift').save({driverId:f.driver.id,vehicleId:f.vehicle.id,shiftDate:'2030-01-02',
+          status:'scheduled',scheduledStart:time('08:00'),scheduledEnd:time('10:00')});
+      }
+      const now = time(scenario==='before shift'?'06:00':scenario==='after shift'?'11:00':scenario==='exact handoff'?'09:00':'09:45');
+      const before = await repo.findOneByOrFail({id:f.route.id});
+      vi.useFakeTimers({toFake:['Date'], now});
+      try {
+        const op = f.service.startRoute(f.route.id,f.actor);
+        if (scenario==='exact handoff') {
+          await expect(op).resolves.toMatchObject({routeRun:{status:'in_progress',actualStart:now,plannedStart:time('08:00')}});
+          expect((await repo.findOneByOrFail({id:f.route.id})).actualStart).toEqual(now);
+        } else {
+          const code = next ? 'RESOURCE_ALREADY_BOOKED' : scenario==='unknown duration' ? 'ROUTE_DURATION_REQUIRED' : 'SHIFT_RESERVATION_CONFLICT';
+          await expect(op).rejects.toMatchObject({response:{code}});
+          expect(await repo.findOneByOrFail({id:f.route.id})).toEqual(before);
+          expect(f.audit.record).not.toHaveBeenCalled();
+        }
+      } finally { vi.useRealTimers(); }
+    });
+
   describe('live route-to-shift handoff', () => {
     const begin = '2030-01-01T23:00:00Z', handoff = '2030-01-02T07:00:00Z', end = '2030-01-02T15:00:00Z';
+    // Pin only Date, not the lock/retry timers, to the planned departure.
+    beforeEach(() => { vi.useFakeTimers({toFake:['Date'], now:new Date(begin)}); });
+    afterEach(() => { vi.useRealTimers(); });
     async function handoffFixture(shared: 'driver' | 'truck' | 'crew', endedRoster = false) {
       const f = await stopFixture();
       const Shifts = compiled('modules/shifts/shifts.service.js').ShiftsService;
@@ -487,12 +536,12 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
         shift: () => f.shifts.startShift(shift.id, f.actor),
       };
       const waitForWaiters = async (count: number) => {
-        const until = Date.now() + 4000;
+        const until = performance.now() + 4000;
         do {
           const [row] = await db.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock'", [schema]);
           if (row.n >= count) return;
           await new Promise(resolve => setTimeout(resolve, 15));
-        } while (Date.now() < until);
+        } while (performance.now() < until);
         throw new Error('Did not observe '+count+' competing starts at the database lock');
       };
       const attempts: Promise<PromiseSettledResult<any>[]>[] = [];
@@ -762,6 +811,35 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
       expect(await fresh.getRepository(RouteAssignment).countBy({ routeId: f.route.id })).toBe(0);
     } finally { await fresh.destroy(); }
   });
+
+  it.each(['explicit', 'driver default', 'in progress'])(
+    'preserves the original truck and solve after a rejected %s substitution', async (mode) => {
+      const f = await stopFixture();
+      const vehicles = db.getRepository(Vehicle);
+      // The confirmed fixture has one 420 lb pallet, too heavy for this 100 kg truck.
+      await vehicles.update(f.vehicle.id, { capacityWeightKg: 500 });
+      const other = await vehicles.save({ organizationId: f.organization.id, make: 'Synthetic',
+        model: 'Small van', year: 2026, licensePlate: randomUUID().slice(0, 18), capacityWeightKg: 100 });
+      if (mode === 'driver default') {
+        await db.getRepository(Driver).update(f.driver.id, { currentVehicleId: other.id });
+      }
+      if (mode === 'in progress') {
+        await db.getRepository(Route).update(f.route.id, { status: 'in_progress', actualStart: new Date() });
+      }
+      Object.assign(f.service, { routeAssignments: db.getRepository(RouteAssignment) });
+      const before = await db.getRepository(Route).findOneByOrFail({ id: f.route.id });
+      const change = mode === 'driver default' ? { driverId: f.driver.id } : { vehicleId: other.id };
+
+      await expect(f.service.reassign(f.route.id, change, f.actor))
+        .rejects.toMatchObject({ response: { code: 'ROUTE_VEHICLE_REQUIRES_REOPTIMIZATION' } });
+      const fresh = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
+      try {
+        expect(await fresh.getRepository(Route).findOneByOrFail({ id: f.route.id })).toEqual(before);
+        expect(await fresh.getRepository(RouteAssignment).countBy({ routeId: f.route.id })).toBe(0);
+        expect(f.audit.record).not.toHaveBeenCalled();
+      } finally { await fresh.destroy(); }
+    },
+  );
 
   it('persists active completion and reassignment with a matching assignment record', async () => {
     const completion = await stopFixture();
