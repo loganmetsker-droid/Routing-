@@ -33,3 +33,20 @@ services:
       ROUTING_SERVICE_INTERNAL_TOKEN: trovan6_p0_only_optimizer_token
     ports:
       - "127.0.0.1::8000"
+  solved-routing-service:
+    # Same optimizer as the estimated-matrix negative case, with an isolated
+    # two-point table for the successful assignment cases. Never a hosted URL.
+    depends_on: [routing-service]
+    image: trovan-p0-routing-service:local
+    pull_policy: never
+    command: ["python", "/app/p0_solved_routing.py"]
+    volumes:
+      - ../../scripts/fixtures/p0-solved-routing.py:/app/p0_solved_routing.py:ro
+    environment:
+      ROUTING_SERVICE_ENV: local
+      ROUTING_MATRIX_PROVIDER: osrm
+      ROUTING_MATRIX_PROVIDER_LABEL: p0-synthetic-table
+      ROUTING_MATRIX_ALLOW_FALLBACK: "false"
+      ROUTING_SERVICE_INTERNAL_TOKEN: trovan6_p0_only_optimizer_token
+    ports:
+      - "127.0.0.1::8000"

@@ -44,6 +44,54 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
     }
   }
 
+  function useSolvedRouting(t) {
+    const target = process.env.TROVAN6_TEST_SOLVED_ROUTING_URL;
+    assert.match(target ?? '', /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
+    assert.ok(Number(new URL(target).port) <= 65535);
+    assert.notEqual(target, process.env.TROVAN6_TEST_ROUTING_SERVICE_URL);
+    const { DispatchService } = compiled('modules/dispatch/dispatch.service.js');
+    const dispatch = app.get(DispatchService);
+    const previous = dispatch.routingServiceUrl;
+    dispatch.routingServiceUrl = target;
+    t.after(() => { dispatch.routingServiceUrl = previous; });
+    return dispatch;
+  }
+
+  async function createSolvableVan(token, organizationId) {
+    const { body } = await request(app.getHttpServer()).post('/api/vehicles')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        make: 'Synthetic', model: 'Pallet van', year: 2024, licensePlate: `P0-${randomUUID().slice(0, 8)}`,
+        vehicleType: 'van', fuelType: 'diesel', capacityWeightKg: 1500, capacityVolumeM3: 12.5,
+        routingProfile: { cargo: { interiorLengthIn: 120, interiorWidthIn: 80, interiorHeightIn: 78,
+          doorHeightIn: 70, maxPalletPositions: 2, maxStackLevels: 1 } },
+      }).expect(201);
+    const id = body.vehicle.id;
+    await database.query('UPDATE vehicles SET current_location = $1 WHERE id = $2 AND organization_id = $3',
+      [JSON.stringify({ lat: 38.627, lng: -90.199 }), id, organizationId]);
+    return id;
+  }
+
+  async function confirmMeasuredCargo(token, job) {
+    const { body } = await request(app.getHttpServer()).post(`/api/jobs/${job.id}/confirm-cargo`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ source: 'measured', expectedRevision: job.revision, load: {
+        palletCount: 1, palletLengthIn: 40, palletWidthIn: 40, palletHeightIn: 24, palletWeightLb: 100, stackable: false,
+      } }).expect(201);
+    assert.equal(body.job.cargoVerified, true);
+  }
+
+  function assertSolved(solution, jobId) {
+    assert.equal(solution.success, true);
+    assert.deepEqual(solution.route.map(stop => stop.job_id), [jobId]);
+    assert.equal(solution.num_jobs, 1);
+    const provenance = solution.planner_diagnostics.provenance;
+    assert.equal(provenance.matrix_mode, 'road_network');
+    assert.equal(provenance.matrix_provider, 'p0-synthetic-table');
+    assert.equal(provenance.fallback_used, false);
+    assert.match(solution.cargoInputs[jobId], /^[a-f0-9]{64}$/);
+  }
+
   before(async () => {
     assertTestTarget();
     assert.equal(process.env.DATABASE_URL, databaseUrl, 'Nest and test targets must match');
@@ -170,38 +218,45 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
       .expect((response) => assert.equal(response.body.job.customerName, 'Synthetic P0 customer'));
   });
 
-  it('delivers named route-assignment jobs through Bull and persists both records', async () => {
+  it('reconciles a confirmed job through Bull only after it belongs to a solved route', async (t) => {
     const login = await request(app.getHttpServer())
       .post('/api/auth/login')
       .send({ email: ownerEmail, password: ownerPassword })
       .expect(201);
     const organizationId = login.body.user.organizationId;
+    useSolvedRouting(t);
+    const vehicleId = await createSolvableVan(login.body.accessToken, organizationId);
     const created = await request(app.getHttpServer())
       .post('/api/jobs')
       .set('Authorization', `Bearer ${login.body.accessToken}`)
       .send({
         customerName: 'Synthetic queued assignment',
         deliveryAddress: '300 Test Avenue, Test City',
-        timeWindowStart: '2030-01-02T10:00:00.000Z',
-        timeWindowEnd: '2030-01-02T11:00:00.000Z',
+        deliveryLocation: { lat: 38.635, lng: -90.201 },
       })
       .expect(201);
     const jobId = created.body.job.id;
-    const { Route, RouteStatus } = compiled('modules/dispatch/entities/route.entity.js');
-    const route = await app.get(DataSource).getRepository(Route).save({
-      organizationId,
-      jobIds: [],
-      jobCount: 0,
-      status: RouteStatus.PLANNED,
-      routeData: {
-        data_quality: 'live', optimization_status: 'optimized', is_fallback: false,
-        planner_diagnostics: { provenance: { matrix_mode: 'road_network', fallback_used: false } },
-      },
-    });
     const { getQueueToken } = require('@nestjs/bull');
     const queue = app.get(getQueueToken('jobs'));
-    const assigned = await queue.add('assign-to-route', { jobId }, { attempts: 1 });
-    const outcome = await assigned.finished();
+    const assign = async () => (await queue.add('assign-to-route', { jobId }, { attempts: 1 })).finished();
+    assert.deepEqual(await assign(), { success: false, jobId, reason: 'cargo-confirmation-required' });
+    await confirmMeasuredCargo(login.body.accessToken, created.body.job);
+    assert.deepEqual(await assign(), { success: false, jobId, reason: 'no-open-route-available' });
+    assert.deepEqual(await database.query('SELECT assigned_route_id FROM jobs WHERE id = $1', [jobId]),
+      [{ assigned_route_id: null }]);
+    const published = await request(app.getHttpServer()).post('/api/dispatch/routes')
+      .set('Authorization', `Bearer ${login.body.accessToken}`)
+      .send({ vehicleId, jobIds: [jobId] }).expect(201);
+    const route = published.body.route;
+    const [saved] = await database.query('SELECT route_data FROM routes WHERE id = $1 AND organization_id = $2',
+      [route.id, organizationId]);
+    assertSolved(saved.route_data, jobId);
+    // Reproduce only the missing job-side link that the queue is allowed to repair.
+    const repairedFixture = await database.query(
+      'UPDATE jobs SET assigned_route_id = NULL, status = $1 WHERE id = $2 AND organization_id = $3 AND assigned_route_id = $4 RETURNING id',
+      [created.body.job.status, jobId, organizationId, route.id]);
+    assert.equal(repairedFixture[1], 1);
+    const outcome = await assign();
     assert.equal(outcome.success, true);
     assert.equal(outcome.jobId, jobId);
     assert.equal(outcome.routeId, route.id);
@@ -351,17 +406,12 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
     assert.notEqual(job.status, 'assigned');
   });
 
-  it('claims an optimized job only once across concurrent route requests', async () => {
+  it('claims an optimized job only once across concurrent route requests', async (t) => {
     const login = await request(app.getHttpServer()).post('/api/auth/login')
       .send({ email: ownerEmail, password: ownerPassword }).expect(201);
     const token = login.body.accessToken;
     const organizationId = login.body.user.organizationId;
-    const vehicleResponse = await request(app.getHttpServer()).post('/api/vehicles')
-      .set('Authorization', `Bearer ${token}`)
-      .send({ make: 'Synthetic', model: 'Concurrent Van', year: 2024,
-        licensePlate: `P0-${randomUUID().slice(0, 8)}`, vehicleType: 'van', fuelType: 'diesel' })
-      .expect(201);
-    const vehicleId = vehicleResponse.body.vehicle.id;
+    const vehicleId = await createSolvableVan(token, organizationId);
     const jobResponse = await request(app.getHttpServer()).post('/api/jobs')
       .set('Authorization', `Bearer ${token}`)
       .send({ customerName: 'Synthetic concurrency customer',
@@ -370,26 +420,25 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
       .expect(201);
     const jobId = jobResponse.body.job.id;
 
-    const { DispatchService } = compiled('modules/dispatch/dispatch.service.js');
-    const dispatch = app.get(DispatchService);
+    await confirmMeasuredCargo(token, jobResponse.body.job);
+    const dispatch = useSolvedRouting(t);
     const originalCall = dispatch.callRoutingService;
     let arrivals = 0;
     let releaseBoth;
     const bothOptimized = new Promise((resolve) => { releaseBoth = resolve; });
-    const barrierTimeout = setTimeout(() => releaseBoth(), 5000);
-    dispatch.callRoutingService = async () => {
+    let timedOut = false;
+    const barrierTimeout = setTimeout(() => { timedOut = true; releaseBoth(); }, 45000);
+    // The real optimizer admits one solve per fleet. Serialize only solves, never the DB claims.
+    let solving = Promise.resolve();
+    dispatch.callRoutingService = async (...args) => {
+      const next = solving.then(() => originalCall.apply(dispatch, args));
+      solving = next.catch(() => {});
+      const solution = await next;
+      assertSolved(solution, jobId);
       arrivals += 1;
       if (arrivals === 2) releaseBoth();
       await bothOptimized;
-      return {
-        success: true,
-        route: [{ job_id: jobId, sequence: 1, location: { latitude: 38.635, longitude: -90.201 } }],
-        total_distance_km: 1, total_duration_minutes: 5, num_jobs: 1,
-        vehicle_start_location: { latitude: 38.627, longitude: -90.199 },
-        polyline: { type: 'LineString', coordinates: [[-90.199, 38.627], [-90.201, 38.635]] },
-        data_quality: 'live', optimization_status: 'optimized', is_fallback: false,
-        planner_diagnostics: { provenance: { matrix_mode: 'road_network', fallback_used: false } },
-      };
+      return solution;
     };
     try {
       const [first, second] = await Promise.all([1, 2].map(() => request(app.getHttpServer())
@@ -397,6 +446,7 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
         .set('Authorization', `Bearer ${token}`)
         .send({ vehicleId, jobIds: [jobId] })));
       assert.equal(arrivals, 2, 'Both requests must reach optimization before the write race');
+      assert.equal(timedOut, false, 'Neither request may start writing before both solves finish');
       assert.deepEqual([first.status, second.status].sort(), [201, 400]);
       const [rejected] = [first, second].filter((response) => response.status === 400);
       assert.match(JSON.stringify(rejected.body), /JOBS_INVALID_STATUS|JOBS_ALREADY_ASSIGNED/);
@@ -405,6 +455,8 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
         [organizationId, JSON.stringify([jobId])],
       );
       assert.equal(routes.length, 1);
+      const winner = [first, second].find(response => response.status === 201);
+      assert.equal(winner.body.route.id, routes[0].id);
       assert.deepEqual(await database.query(
         'SELECT route_id, status FROM route_versions WHERE route_id = $1', [routes[0].id],
       ), [{ route_id: routes[0].id, status: 'PUBLISHED' }]);

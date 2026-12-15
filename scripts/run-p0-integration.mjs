@@ -80,6 +80,7 @@ try {
   const pgPort = port('postgres', 5432);
   const redisPort = port('redis', 6379);
   const routingPort = port('routing-service', 8000);
+  const solvedRoutingPort = port('solved-routing-service', 8000);
   run('npm', ['run', 'build', '--workspace=backend']);
   const databaseUrl = `postgresql://postgres:trovan6_p0_only@127.0.0.1:${pgPort}/trovan6_audit_p0`;
   run(process.execPath, ['--test', resolve(root, 'scripts/p0-real-stack.mjs')], { cwd, env: {
@@ -93,20 +94,23 @@ try {
     GRAPHQL_ENABLED: 'false', ENABLE_SCHEDULER: '0', QUEUE_REQUIRED: 'true',
     ROUTING_SERVICE_URL: `http://127.0.0.1:${routingPort}`,
     TROVAN6_TEST_ROUTING_SERVICE_URL: `http://127.0.0.1:${routingPort}`,
+    TROVAN6_TEST_SOLVED_ROUTING_URL: `http://127.0.0.1:${solvedRoutingPort}`,
     ROUTING_SERVICE_INTERNAL_TOKEN: 'trovan6_p0_only_optimizer_token',
     GEOCODING_PROVIDER: 'disabled', STORAGE_MODE: 'local',
   } });
   if (process.argv.includes('--restore-rehearsal')) await rehearseLocalRestore(cwd, databaseUrl);
   // Run every database-backed regression against this disposable stack too.
   // The earlier CI unit pass intentionally has no database URL and skips them.
-  run('npm', ['run', 'test', '--workspace=backend'], {
+  // All workers share one PostGIS instance; avoid overlapping a host CPU's
+  // worth of schema migrations. This changes scheduling, not timeouts or coverage.
+  run('npm', ['run', 'test', '--workspace=backend', '--', '--maxWorkers=2'], {
     env: {
       ...baseEnv, TROVAN6_TEST_DATABASE_URL: databaseUrl,
       TROVAN6_TEST_REDIS_URL: `redis://127.0.0.1:${redisPort}`,
     },
   });
 } catch (error) {
-  composeRun('logs', 'routing-service');
+  composeRun('logs', 'routing-service', 'solved-routing-service');
   throw error;
 } finally {
   // Only this run's unique project is removed; no initial reset or orphan deletion.
