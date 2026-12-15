@@ -68,8 +68,17 @@ test.describe('Step 3 migrated UI controls', () => {
   test('tracking exposes map style and route scope controls', async ({ page }, testInfo) => {
     await gotoProtected(page, '/tracking', testInfo.project.use.baseURL);
 
-    await expect(page.getByRole('button', { name: /^Satellite$/ })).toBeVisible();
-    await expect(page.getByRole('button', { name: /^Streets$/ })).toBeVisible();
+    const appearance = page.getByRole('group', { name: 'Map appearance' });
+    const daylight = appearance.getByRole('button', { name: 'Daylight', exact: true });
+    const dusk = appearance.getByRole('button', { name: 'Dusk', exact: true });
+    const aerial = appearance.getByRole('button', { name: 'Aerial', exact: true });
+    await expect(daylight).toHaveAttribute('aria-pressed', 'true');
+    await dusk.press('Enter');
+    await expect(dusk).toHaveAttribute('aria-pressed', 'true');
+    await expect(daylight).toHaveAttribute('aria-pressed', 'false');
+    await aerial.click();
+    await expect(aerial).toHaveAttribute('aria-pressed', 'true');
+    await expect(dusk).toHaveAttribute('aria-pressed', 'false');
     await expect(page.getByRole('button', { name: /^Planned$/ })).toBeVisible();
     await expect(page.getByRole('button', { name: /^Actual$/ })).toBeVisible();
     await expect(page.getByRole('button', { name: /^Both$/ })).toHaveAttribute(

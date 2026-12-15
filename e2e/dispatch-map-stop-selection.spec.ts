@@ -6,24 +6,31 @@ for (const input of ['pointer', 'keyboard']) {
     await preparePreviewSession(page, { role: 'dispatcher' });
     await page.setViewportSize({ width: 1536, height: 900 });
     await page.goto('/dispatch', { waitUntil: 'domcontentloaded' });
+    // The taller fleet map can fit the two stops separately at its initial zoom.
+    // Use Leaflet's overview zoom gesture to actually exercise the shared marker.
+    await expect(page.getByRole('combobox', { name: /^Find a map stop/ })).toBeVisible();
+    await page.getByRole('button', { name: 'Zoom out', exact: true }).click({ modifiers: ['Shift'] });
     const group = page.getByRole('button', { name: '2 nearby stops on DEN-112' });
     await expect(group).toBeVisible();
-    await group.focus();
-    await page.keyboard.press('Enter');
+    if (input === 'keyboard') await group.press('Enter');
+    else await group.click();
     const popup = page.locator('.leaflet-popup-content');
     await expect(popup).toContainText('Nearby stops');
-    const firstStop = popup.getByRole('button', { name: /^Stop #1 ·/ });
+    const stopNumber = input === 'keyboard' ? 2 : 1;
+    const address = input === 'keyboard' ? '2100 Santa Fe' : '1425 Market Ave';
+    await expect(popup.getByRole('button', { name: /^Stop #[12] ·/ })).toHaveCount(2);
+    const stop = popup.getByRole('button', { name: new RegExp(`^Stop #${stopNumber} ·`) });
     if (input === 'keyboard') {
-      await firstStop.focus();
-      await expect(firstStop).toBeFocused();
+      await stop.focus();
+      await expect(stop).toBeFocused();
       await page.keyboard.press('Enter');
     } else {
-      await firstStop.click();
+      await stop.click();
     }
-    await expect(page.getByRole('combobox', { name: /^Find a map stop/ })).toContainText('DEN-112 stop 1');
+    await expect(page.getByRole('combobox', { name: /^Find a map stop/ })).toContainText(`DEN-112 stop ${stopNumber}`);
     await expect(popup).toHaveCount(1);
-    await expect(popup.getByText('Stop #1', { exact: true })).toBeVisible();
-    await expect(popup).toContainText('1425 Market Ave');
+    await expect(popup.getByText(`Stop #${stopNumber}`, { exact: true })).toBeVisible();
+    await expect(popup).toContainText(address);
     await page.getByRole('button', { name: 'Close popup' }).click();
     await expect(popup).toHaveCount(0);
   });
