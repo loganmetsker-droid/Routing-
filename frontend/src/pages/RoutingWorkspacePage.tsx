@@ -3182,7 +3182,11 @@ function RoutingWorkspace({ timezone }: { timezone: ReturnType<typeof resolvePod
           Today
         </Button>
       </Box>
-      <Typography variant="body2" sx={{ fontWeight: 650, mr: 'auto', fontVariantNumeric: 'tabular-nums' }}>
+      <Typography variant="body2" sx={{
+        // Let the count take two lines before moving the entire action group below the date.
+        flex: isDesktopWorkspace ? '1 1 100px' : undefined,
+        fontWeight: 650, mr: 'auto', fontVariantNumeric: 'tabular-nums',
+      }}>
         {routedStopCount} of {totalJobCount} jobs planned
         {!isDesktopWorkspace ? ` · ${unassignedJobCount} unassigned` : ''}
       </Typography>

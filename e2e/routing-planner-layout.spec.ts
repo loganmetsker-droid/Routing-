@@ -5,6 +5,24 @@ test.beforeEach(async ({ page }) => {
   await preparePreviewSession(page, { role: 'dispatcher' });
 });
 
+test('wide font metrics keep tablet planning actions beside the date and the map in view', async ({ page }) => {
+  await page.setViewportSize({ width: 898, height: 778 });
+  await page.goto('/routing');
+  await page.getByTestId('routing-optimize-routes-button').waitFor();
+  // Stress the count without compounding platform differences in the native date input and buttons.
+  await page.addStyleTag({ content: '[data-testid="routing-planning-toolbar"] > p { letter-spacing: 4px !important; }' });
+  await page.evaluate(() => document.fonts.ready);
+  const date = page.getByTestId('routing-service-date-control');
+  const optimize = page.getByTestId('routing-optimize-routes-button');
+  await expect(optimize).toBeInViewport({ ratio: 1 });
+  const dateBox = await date.boundingBox();
+  const actionBox = await optimize.boundingBox();
+  expect(actionBox!.y).toBeLessThan(dateBox!.y + dateBox!.height);
+  const map = page.getByTestId('routing-map-panel').locator('.leaflet-container');
+  await expect(map).toBeVisible();
+  expect((await map.boundingBox())!.y).toBeLessThanOrEqual(250);
+});
+
 test('the route list, selected route and real map share the tablet’s first screen', async ({ page }) => {
   await page.setViewportSize({ width: 898, height: 778 });
   await page.goto('/routing');

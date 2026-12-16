@@ -435,7 +435,10 @@ async function clickAuditableControls(page: Page, routePath: string) {
           `${Math.floor(chapter.start)}s · ${chapter.title}`;
         const chapter = productTour.chapters.find((entry) => chapterLabel(entry) === label);
         if (!chapter) throw new Error(`Unknown walkthrough chapter: ${label}`);
-        const video = page.getByLabel('Trovan full route day product walkthrough video', { exact: true });
+        const video = page.getByLabel(routePath === '/'
+          ? 'Trovan product tour recording from dashboard through customer tracking'
+          : 'Trovan full route day product walkthrough video', { exact: true });
+        await expect(video).toHaveCount(1);
         const seekSettledAt = (start: number) => video.evaluate((element, seconds) => {
           const media = element as HTMLVideoElement;
           return media.readyState >= HTMLMediaElement.HAVE_METADATA &&
