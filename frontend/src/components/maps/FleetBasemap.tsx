@@ -13,6 +13,40 @@ import './mapPresentation.css';
 export function FleetBasemap({ appearance = 'clean' }: { appearance?: TrovanMapStyle }) {
   const map = useMap();
   useEffect(() => {
+    const credits = map.attributionControl?.getContainer();
+    if (!credits) return;
+    // Leaflet replaces all credit links when a layer finishes loading. Restore
+    // only a displaced link, never a deliberate tab or click to another control.
+    // WebKit does not emit focusout when a focused node is removed.
+    let focused: HTMLAnchorElement | null = null;
+    const onFocusIn = (event: FocusEvent) => {
+      focused = event.target instanceof HTMLAnchorElement ? event.target : null;
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      const previous = event.target;
+      queueMicrotask(() => {
+        if (focused === previous && focused?.isConnected) focused = null;
+      });
+    };
+    const observer = new MutationObserver(() => {
+      if (!focused || focused.isConnected) return;
+      const { href } = focused;
+      focused = null;
+      if (!credits.isConnected || document.activeElement !== document.body) return;
+      Array.from(credits.querySelectorAll('a')).find(item => item.href === href)
+        ?.focus({ preventScroll: true });
+    });
+    credits.addEventListener('focusin', onFocusIn);
+    credits.addEventListener('focusout', onFocusOut);
+    observer.observe(credits, { childList: true });
+    return () => {
+      observer.disconnect();
+      credits.removeEventListener('focusin', onFocusIn);
+      credits.removeEventListener('focusout', onFocusOut);
+    };
+  }, [map]);
+
+  useEffect(() => {
     const abort = new AbortController();
     const { signal } = abort;
     const host = map.getContainer();

@@ -9,6 +9,26 @@ const luminance = (rgb: number[]) => rgb.slice(0, 3).reduce((sum, value, index) 
 
 const components = (css: string) => (css.match(/[\d.]+/g) || []).map(Number);
 
+test('refreshing attribution retains the focused credit but does not take focus back', async ({ page }) => {
+  await preparePreviewSession(page, { role: 'owner' });
+  await page.addInitScript(() => localStorage.setItem('trovan.theme.mode', 'dark'));
+  await page.setViewportSize({ width: 1536, height: 900 });
+  await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
+  const credit = page.locator('main .leaflet-control-attribution').first();
+  const link = credit.getByRole('link', { name: 'Leaflet' });
+  // Leaflet rebuilds the credit's children when the asynchronous basemap adds attribution.
+  const refresh = () => credit.evaluate(el => el.replaceChildren(...Array.from(el.childNodes, node => node.cloneNode(true))));
+  await link.focus();
+  await expect(link).toBeFocused();
+  await refresh();
+  await expect(link).toBeFocused();
+  await expect(link).toHaveCSS('outline-style', 'solid');
+  const zoom = page.locator('main .leaflet-control-zoom-in').first();
+  await zoom.focus();
+  await refresh();
+  await expect(zoom).toBeFocused();
+});
+
 for (const width of [390, 1536]) for (const mode of ['light', 'dark']) {
   test('map attribution stays readable above tiles at ' + width + 'px in ' + mode, async ({ page }) => {
     await preparePreviewSession(page, { role: 'owner' });
