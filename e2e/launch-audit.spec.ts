@@ -430,6 +430,19 @@ async function clickAuditableControls(page: Page, routePath: string) {
       }
     };
     try {
+      if (routePath === '/routing' && label === 'Plan totals') {
+        // This is an in-page focus jump. Background map changes cannot prove it worked.
+        const totals = page.getByRole('region', { name: 'Plan totals', exact: true });
+        await expect(totals).toHaveCount(1);
+        await expect(totals).not.toBeFocused();
+        await page.getByRole('button', { name: 'Plan totals', exact: true }).click();
+        await expect(totals).toBeFocused();
+        await expect(totals.getByTestId('routing-planning-kpis')).toBeInViewport();
+        await expect(page.getByTestId('routing-publish-summary-dialog')).toHaveCount(0);
+        clicked.push({ ...item, result: 'clicked-and-proven', interaction: 'pointer-click',
+          reason: 'Plan totals received focus and the planning KPIs are in view' });
+        continue;
+      }
       if (item.walkthroughChapter) {
         const chapterLabel = (chapter: typeof productTour.chapters[number]) =>
           `${Math.floor(chapter.start)}s · ${chapter.title}`;
