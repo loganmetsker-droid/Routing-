@@ -17,6 +17,8 @@ import { AuditService } from '../../common/audit/audit.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { WorkosService } from '../../common/integrations/workos.service';
+import { PlatformOperatorGuard } from '../marketing-leads/platform-operator.guard';
+import { AppUser } from '../organizations/entities/app-user.entity';
 
 describe('Dispatch HTTP integration', () => {
   let app: INestApplication;
@@ -75,6 +77,8 @@ describe('Dispatch HTTP integration', () => {
     ] as any[],
     actors: [] as Array<{ action: string; actorUserId?: string; role?: string }>,
   };
+
+  const manualDispatch = vi.fn(async () => ({ success: true, routesCreated: 0, routeIds: [] }));
 
   const dispatchServiceMock = {
     presentRoute: (route: any) => route,
@@ -206,6 +210,27 @@ describe('Dispatch HTTP integration', () => {
   };
 
   beforeAll(async () => {
+    const createSession = vi.fn((value) => value);
+    const saveSession = vi.fn(async (value) => ({
+      id: 'session-1', ...value,
+      createdAt: new Date('2026-04-10T10:00:00.000Z'),
+      updatedAt: new Date('2026-04-10T10:00:00.000Z'),
+      revokedAt: null,
+    }));
+    const authManager: any = {
+      getRepository: (entity: any) => ({
+        findOne: async ({ where }: any) => entity.name === 'AppUser'
+          ? { id: where.id, email: 'operator@example.com', isActive: true }
+          : entity.name === 'OrganizationMembership'
+            ? { id: 'membership-1', roles: [where.userId === 'viewer-user' ? 'VIEWER' : 'ADMIN'] }
+            : entity.name === 'Organization'
+              ? { id: where.id }
+              : null,
+        create: createSession,
+        save: saveSession,
+      }),
+      transaction: async (operation: any) => operation(authManager),
+    };
     const moduleRef = await Test.createTestingModule({
       imports: [
         ConfigModule.forRoot({
@@ -217,7 +242,7 @@ describe('Dispatch HTTP integration', () => {
               AUTH_ADMIN_PASSWORD: 'ChangeMe123!',
               AUTH_ADMIN_ROLE: 'ADMIN',
               AUTH_ADMIN_ROLES: 'ADMIN,DISPATCHER',
-              AUTH_SESSION_ENFORCEMENT: 'false',
+              AUTH_SESSION_ENFORCEMENT: 'true',
               JWT_SECRET: 'integration-secret',
               NODE_ENV: 'test',
             }),
@@ -264,25 +289,25 @@ describe('Dispatch HTTP integration', () => {
         {
           provide: getRepositoryToken(AuthSession),
           useValue: {
-            create: vi.fn((value) => value),
-            save: vi.fn(async (value) => ({
-              id: 'session-1',
-              ...value,
-              createdAt: new Date('2026-04-10T10:00:00.000Z'),
-              updatedAt: new Date('2026-04-10T10:00:00.000Z'),
-              revokedAt: null,
-            })),
+            manager: authManager,
+            update: vi.fn(async () => ({ affected: 1 })),
+            create: createSession,
+            save: saveSession,
             findOne: vi.fn(async () => ({
               id: 'session-1',
               userId: 'user-1',
+              organizationId: 'org-1',
+              authProvider: 'local-config',
               revokedAt: null,
               lastSeenAt: new Date(),
             })),
           },
         },
         { provide: DispatchService, useValue: dispatchServiceMock },
-        { provide: DispatchWorker, useValue: {} },
+        { provide: DispatchWorker, useValue: { manualDispatch } },
         { provide: AuditService, useValue: { record: vi.fn() } },
+        { provide: PlatformOperatorGuard, useValue: { canActivate: vi.fn(() => false) } },
+        { provide: getRepositoryToken(AppUser), useValue: { findOne: vi.fn() } },
       ],
     }).compile();
 
@@ -377,6 +402,8 @@ describe('Dispatch HTTP integration', () => {
       email: 'viewer@example.com',
       role: 'VIEWER',
       roles: ['VIEWER'],
+      sid: 'viewer-session',
+      organizationId: 'org-1',
     });
 
     await request(app.getHttpServer())
@@ -400,5 +427,22 @@ describe('Dispatch HTTP integration', () => {
         expect.objectContaining({ action: 'start', actorUserId: 'user-1' }),
       ]),
     );
+  });
+
+  it('passes only the authenticated organization to manual auto-dispatch', async () => {
+    manualDispatch.mockClear();
+    const loginResponse = await request(app.getHttpServer())
+      .post('/api/auth/login')
+      .send({ email: 'admin@example.com', password: 'ChangeMe123!' })
+      .expect(201);
+    const token = loginResponse.body.accessToken as string;
+
+    await request(app.getHttpServer())
+      .post('/api/dispatch/auto-dispatch')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ objective: 'distance' })
+      .expect(200);
+
+    expect(manualDispatch).toHaveBeenCalledExactlyOnceWith('distance', 'org-1');
   });
 });

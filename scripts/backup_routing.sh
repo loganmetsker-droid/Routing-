@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_HOME="${TROVAN_HOME:-$HOME/.trovan-routing}"
@@ -9,6 +10,7 @@ TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 TARGET_DIR="$BACKUP_DIR/backup-$TIMESTAMP"
 
 mkdir -p "$TARGET_DIR" "$RUNTIME_DIR"
+chmod 700 "$BACKUP_DIR" "$TARGET_DIR" "$RUNTIME_DIR"
 
 echo "Creating backup at $TARGET_DIR"
 

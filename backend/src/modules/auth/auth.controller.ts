@@ -21,6 +21,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { LoginDto } from './dto/login.dto';
 import { WorkosCallbackDto } from './dto/workos-callback.dto';
 import { AuthService } from './auth.service';
+import { PlatformOperatorGuard } from '../marketing-leads/platform-operator.guard';
 
 type RequestContext = {
   headers?: Record<string, string | string[] | undefined>;
@@ -59,11 +60,13 @@ export class AuthController {
   async workosAuthorizeUrl(
     @Query('organizationId') organizationId?: string,
     @Query('state') state?: string,
+    @Query('codeChallenge') codeChallenge?: string,
   ) {
     const configuration = await this.authService.getAuthConfiguration();
     const url = await this.authService.getWorkosAuthorizeUrl(
       organizationId,
       state,
+      codeChallenge,
     );
     if (!url) {
       return {
@@ -76,6 +79,15 @@ export class AuthController {
       url,
       auth: configuration,
     };
+  }
+
+  @Public()
+  @Get('workos/staff/authorize-url')
+  async staffWorkosAuthorizeUrl(
+    @Query('state') state?: string,
+    @Query('codeChallenge') codeChallenge?: string,
+  ) {
+    return { url: await this.authService.getWorkosAuthorizeUrl(undefined, state, codeChallenge, 'staff') };
   }
 
   @Public()
@@ -107,6 +119,19 @@ export class AuthController {
         ipAddress: req.ip || null,
       },
       body.invitationToken,
+      body.codeVerifier,
+    );
+  }
+
+  @Public()
+  @Post('workos/staff/callback')
+  staffWorkosCallback(@Body() body: WorkosCallbackDto, @Req() req: RequestContext) {
+    return this.authService.loginWithWorkosCode(
+      body.code,
+      { userAgent: getUserAgent(req) || null, ipAddress: req.ip || null },
+      undefined,
+      body.codeVerifier,
+      'staff',
     );
   }
 
@@ -143,12 +168,21 @@ export class AuthController {
       .then((session) => ({ session }));
   }
 
-  @Get('logout-url')
+  @Post('logout')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
   logoutUrl(@Req() req: RequestContext) {
     return this.authService
       .getLogoutUrl(req.user!.sessionId || '', req.user!.userId)
+      .then((url) => ({ url }));
+  }
+
+  @Post('staff/logout')
+  @UseGuards(JwtAuthGuard, PlatformOperatorGuard)
+  @ApiBearerAuth('JWT-auth')
+  staffLogoutUrl(@Req() req: RequestContext) {
+    return this.authService
+      .getLogoutUrl(req.user!.sessionId || '', req.user!.userId, 'staff')
       .then((url) => ({ url }));
   }
 }

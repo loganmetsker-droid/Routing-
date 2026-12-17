@@ -5,7 +5,7 @@ import {
   normalizeOptimizationObjective,
   type OptimizationObjective,
 } from '@shared/contracts';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from '../router';
 import {
   Alert,
@@ -40,9 +40,16 @@ import {
 } from '@mui/icons-material';
 import { alpha, useTheme } from '@mui/material/styles';
 import MultiRouteMap, { type MapDisplayMode } from '../components/maps/MultiRouteMap';
+import FleetMapLink from './fleet-map/FleetMapLink';
+import {
+  isConfirmedPublishedPlan,
+  resolveRoutingWorkspaceMode,
+  type RoutingWorkspaceRuntimeMode,
+} from './routing-workspace/routingWorkspaceMode';
 import { OpsCommandBar } from '../components/ops';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
+import { fleetDesk } from '../theme/operationalTheme';
 import { buildPlannerMapRoutes, type OpsMapRoute } from '../features/dispatch/utils/opsMapData';
 import {
   getErrorMessage,
@@ -51,9 +58,12 @@ import {
 } from '../services/api.types';
 import { useDriversQuery, useVehiclesQuery } from '../services/fleetApi';
 import { useJobsQuery } from '../services/jobsApi';
+import { useCurrentOrganizationQuery } from '../services/organizationsApi';
+import { resolvePodTimezone } from './podPresentation';
 import {
   acceptRoutePlanPublishRisk,
   batchMoveRoutePlanStops,
+  freshlyCheckedPublishReadiness,
   generateDraftRoutePlan,
   insertJobIntoRoutePlan,
   publishRoutePlan,
@@ -133,8 +143,10 @@ const objectives: Array<{ value: OptimizationObjective; label: string }> = [
   { value: 'balanced', label: 'Balanced' },
 ];
 
-function todayServiceDate() {
-  return new Date().toISOString().slice(0, 10);
+function todayServiceDate(timeZone: string) {
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
 }
 
 const marketingServiceDate = '2026-06-02';
@@ -184,7 +196,6 @@ type RouteFitRecommendation = {
   fits: boolean;
   blocker?: string | null;
 };
-type RoutingWorkspaceRuntimeMode = 'dev-test' | 'production';
 type RoutingWorkspaceCapabilities = {
   exceptionDecisionApi: boolean;
   publishReadinessApi: boolean;
@@ -243,13 +254,6 @@ const enabledRoutingWorkspaceCapabilities: RoutingWorkspaceCapabilities = {
   structuredPlannerErrors: true,
   rolePermissions: true,
 };
-
-function getRoutingWorkspaceRuntimeMode(searchParams: URLSearchParams): RoutingWorkspaceRuntimeMode {
-  const requestedMode = searchParams.get('workspaceMode');
-  if (requestedMode === 'production') return 'production';
-  if (requestedMode === 'dev' || requestedMode === 'test') return 'dev-test';
-  return import.meta.env.PROD ? 'production' : 'dev-test';
-}
 
 function getRoutingWorkspaceCapabilities(
   searchParams: URLSearchParams,
@@ -778,15 +782,26 @@ function buildMarketingPlannerSeed(serviceDate: string) {
 
 
 export default function RoutingWorkspacePage() {
+  const organization = useCurrentOrganizationQuery();
+  // Resolve the initial service day once, before fetching a plan. A background
+  // organization refresh must not change the day a dispatcher is editing.
+  if (organization.isLoading) return <RoutingWorkspaceSkeleton />;
+  return <RoutingWorkspace timezone={resolvePodTimezone(organization.data?.serviceTimezone)} />;
+}
+
+function RoutingWorkspace({ timezone }: { timezone: ReturnType<typeof resolvePodTimezone> }) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const routingWorkspaceRuntimeMode = getRoutingWorkspaceRuntimeMode(searchParams);
+  const routingWorkspaceRuntimeMode = resolveRoutingWorkspaceMode(
+    window.location,
+    import.meta.env.DEV || import.meta.env.MODE === 'test',
+  );
   const routingWorkspaceCapabilities = getRoutingWorkspaceCapabilities(
     searchParams,
     routingWorkspaceRuntimeMode,
   );
   const areRoutingWorkspaceQueryStatesAllowed = routingWorkspaceRuntimeMode !== 'production';
   const scenarioParam = areRoutingWorkspaceQueryStatesAllowed ? searchParams.get('scenario') : null;
-  const captureParam = searchParams.get('capture');
+  const captureParam = areRoutingWorkspaceQueryStatesAllowed ? searchParams.get('capture') : null;
   const frameParam = searchParams.get('frame');
   const forcedFailure = areRoutingWorkspaceQueryStatesAllowed ? searchParams.get('failure') : null;
   const theme = useTheme();
@@ -811,12 +826,15 @@ export default function RoutingWorkspacePage() {
   const [selectedVehicleIds, setSelectedVehicleIds] = useState<string[]>([]);
   const [objective, setObjective] = useState<OptimizationObjective>('balanced');
   const [serviceDate, setServiceDate] = useState(() =>
-    searchParams.get('serviceDate') || (searchParams.get('capture') === 'marketing' ? marketingServiceDate : todayServiceDate()),
+    searchParams.get('serviceDate') || (searchParams.get('capture') === 'marketing' ? marketingServiceDate : todayServiceDate(timezone.timeZone)),
   );
   const [mode, setMode] = useState<'suggested' | 'manual'>('suggested');
   const [warningsExpanded, setWarningsExpanded] = useState(false);
+  const checksButton = useRef<HTMLButtonElement>(null);
+  const planTotals = useRef<HTMLElement>(null);
   const [routingActionNotice, setRoutingActionNotice] = useState<string | null>(null);
   const [leftPanelTab, setLeftPanelTab] = useState<LeftPanelTab>('jobs');
+  const [planningFiltersOpen, setPlanningFiltersOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('overview');
   const [density, setDensity] = useState<ViewDensity>(
     () => (searchParams.get('density') === 'compact' ? 'compact' : 'comfortable'),
@@ -848,6 +866,7 @@ export default function RoutingWorkspacePage() {
   const [editingRouteSummaryViewId, setEditingRouteSummaryViewId] = useState<string | null>(null);
   const [editingRouteSummaryViewName, setEditingRouteSummaryViewName] = useState('');
   const [unassignedSort, setUnassignedSort] = useState<UnassignedSort>('priority');
+  const [unassignedLimit, setUnassignedLimit] = useState(50);
   const [mapDisplayMode, setMapDisplayMode] = useState<MapDisplayMode>('selected');
   const [mobilePanel, setMobilePanel] = useState<'map' | 'routes' | 'jobs'>('map');
   const [roadRouteGeometry, setRoadRouteGeometry] = useState<RoadRouteGeometryState>({});
@@ -872,8 +891,8 @@ export default function RoutingWorkspacePage() {
     getRoutingWorkspacePreferenceStorageKey(),
   );
   const [preferencesHydrated, setPreferencesHydrated] = useState(false);
-  const isDesktopWorkspace = useMediaQuery('(min-width:1180px)');
   const isMarketingCapture = captureParam === 'marketing';
+  const isDesktopWorkspace = useMediaQuery(isMarketingCapture ? '(min-width:1180px)' : '(min-width:800px)');
   const isHeroMarketingCapture = isMarketingCapture && frameParam === 'hero';
   const isDenseProductScenario = !isMarketingCapture && scenarioParam === 'dense-route-day';
   const isDense300ProductScenario = !isMarketingCapture && scenarioParam === 'dense-300-stop-day';
@@ -1561,9 +1580,9 @@ export default function RoutingWorkspacePage() {
   const routeBalanceScore = groups.length
     ? Math.max(0, Math.round(100 - (averageDistanceKm ? (maxDistanceSpreadKm / averageDistanceKm) * 100 : 0)))
     : 0;
-  const slaCompliance = totalJobCount
-    ? Math.max(0, Math.round(100 - ((unassignedJobCount + openPlanExceptionCount) / totalJobCount) * 100))
-    : 100;
+  const plannedCoverage = totalJobCount
+    ? Math.min(100, Math.round((routedStopCount / totalJobCount) * 100))
+    : 0;
   const estimatedFuelCost = totalDistanceMiles * 0.68;
   const estimatedLaborCost = (totalDurationMinutes / 60) * 32;
   const isPlanPublished = plan?.status === 'published';
@@ -1589,6 +1608,7 @@ export default function RoutingWorkspacePage() {
   const hasStaleRouteDataWarning =
     isStaleRouteDataScenario || normalizeText(plan?.warnings).includes('stale');
   const optimizerProvenance = optimizerProvenanceFromPlan(plan);
+  const estimatedTravel = Boolean(optimizerProvenance?.fallbackUsed || optimizerProvenance?.matrixMode === 'estimated');
   const hasUnassignedBlocker = Boolean(plan?.id) && unassignedJobCount > 0;
   const hasBlockingExceptions = Boolean(plan?.id) && openPlanExceptionCount > 0;
   const publishReadiness = routingWorkspaceCapabilities.publishReadinessApi
@@ -1597,6 +1617,7 @@ export default function RoutingWorkspacePage() {
   const publishBlockingBlockers = publishReadiness?.blockingBlockers || [];
   const hasPublishReadinessBlockers =
     Boolean(plan?.id) && publishBlockingBlockers.length > 0;
+  const requiresReview = hasUnassignedBlocker || hasBlockingExceptions || hasPublishReadinessBlockers || estimatedTravel;
   const primaryActionLabel = !plan?.id
     ? 'Generate route draft'
     : isPlanPublished && !isRevisionMode
@@ -1605,7 +1626,7 @@ export default function RoutingWorkspacePage() {
       ? 'Resolve unassigned'
     : hasBlockingExceptions
       ? 'Review exceptions'
-      : hasPublishReadinessBlockers
+      : hasPublishReadinessBlockers || estimatedTravel
         ? 'Resolve blockers'
         : 'Publish plan';
   const planStatusLabel = !plan?.id
@@ -1616,14 +1637,14 @@ export default function RoutingWorkspacePage() {
       ? 'Resolve unassigned'
     : hasBlockingExceptions
       ? 'Review exceptions'
-    : hasPublishReadinessBlockers
+    : hasPublishReadinessBlockers || estimatedTravel
       ? 'Warnings'
       : 'Ready to publish';
   const planStatusTone = !plan?.id
     ? 'default'
     : isPlanPublished && !isRevisionMode
       ? 'success'
-    : hasUnassignedBlocker || hasBlockingExceptions || hasPublishReadinessBlockers
+    : requiresReview
       ? 'warning'
       : 'success';
   const hasDurableDraftSave =
@@ -1874,6 +1895,7 @@ export default function RoutingWorkspacePage() {
           hasException,
           polyline: {
             coordinates: roadGeometry.coordinates,
+            kind: 'road',
           },
         };
       }),
@@ -1942,7 +1964,7 @@ export default function RoutingWorkspacePage() {
       handleReviewExceptions();
       return;
     }
-    if (hasPublishReadinessBlockers) {
+    if (hasPublishReadinessBlockers || estimatedTravel) {
       setError(null);
       setWarningsExpanded(true);
       return;
@@ -1952,11 +1974,8 @@ export default function RoutingWorkspacePage() {
       setSaving(true);
       setError(null);
       try {
-        const latestReadiness = await publishReadinessQuery.refetch();
-        if (!latestReadiness.data) {
-          throw new Error('Publish readiness could not be verified.');
-        }
-        if (!latestReadiness.data.ready) {
+        const latestReadiness = freshlyCheckedPublishReadiness(plan.id, await publishReadinessQuery.refetch());
+        if (!latestReadiness.ready) {
           setWarningsExpanded(true);
           return;
         }
@@ -1972,7 +1991,7 @@ export default function RoutingWorkspacePage() {
   };
 
   const handleConfirmPublish = async () => {
-    if (!plan?.id) return;
+    if (!plan?.id || estimatedTravel) return;
     const nextVersion = routingWorkspaceCapabilities.routeVersionApi
       ? nextRouteVersion(routeVersion)
       : null;
@@ -1985,20 +2004,30 @@ export default function RoutingWorkspacePage() {
       let publishResult: PublishRoutePlanResult | null = null;
       if (!isLocalPlannerScenario) {
         if (routingWorkspaceCapabilities.publishReadinessApi) {
-          const latestReadiness = await publishReadinessQuery.refetch();
-          if (latestReadiness.data && !latestReadiness.data.ready) {
+          const latestReadiness = freshlyCheckedPublishReadiness(plan.id, await publishReadinessQuery.refetch());
+          if (!latestReadiness.ready) {
             throw new Error('Route plan is not ready to publish.');
           }
         }
         publishResult = await publishRoutePlan(plan.id);
+        if (publishResult?.ok !== true || !isConfirmedPublishedPlan(publishResult.routePlan, plan.id)) {
+          throw new Error('The server did not confirm publication. Refresh the route day before dispatching.');
+        }
+        const refreshedPlan = (await plannerQuery.refetch()).data?.plan;
+        if (!isConfirmedPublishedPlan(refreshedPlan, plan.id)) {
+          throw new Error('Publication could not be verified from the route day. Refresh before dispatching.');
+        }
+        setPlan(refreshedPlan || null);
       } else if (routingWorkspaceRuntimeMode !== 'production') {
         publishResult = {
           ok: true,
           routePlan: plan,
           routeRuns: groups,
         };
+        setPlan((current) => (current ? { ...current, status: 'published' } : current));
+      } else {
+        throw new Error('Local route scenarios cannot be published from a hosted workspace.');
       }
-      setPlan((current) => (current ? { ...current, status: 'published' } : current));
       setRouteVersion(nextVersion);
       setPublishedRouteRunCount(Array.isArray(publishResult?.routeRuns) ? publishResult.routeRuns.length : 0);
       setIsRevisionMode(false);
@@ -2686,7 +2715,7 @@ export default function RoutingWorkspacePage() {
     return <RoutingWorkspaceSkeleton />;
   }
 
-  const demandJobs = jobs
+  const filteredJobs = jobs
     .filter((job) => {
       const query = normalizeText(stopSearch);
       if (query && !jobSearchText(job).includes(query)) return false;
@@ -2707,10 +2736,11 @@ export default function RoutingWorkspacePage() {
         unassignedPriorityRank(left.priority) - unassignedPriorityRank(right.priority) ||
         String(left.customerName || left.id).localeCompare(String(right.customerName || right.id))
       );
-    })
-    .slice(0, isMarketingCapture ? 6 : 50);
+    });
+  const demandJobs = filteredJobs.slice(0, isMarketingCapture ? 6 : 50);
   const unassignedJobIds = new Set(unassignedJobs.map((job) => job.id));
-  const queuedUnassignedJobs = demandJobs.filter((job) => unassignedJobIds.has(job.id));
+  const filteredUnassignedJobs = filteredJobs.filter((job) => unassignedJobIds.has(job.id));
+  const queuedUnassignedJobs = filteredUnassignedJobs.slice(0, isMarketingCapture ? 6 : unassignedLimit);
   const bestFitByJobId = new Map(
     queuedUnassignedJobs.map((job) => [
       job.id,
@@ -3098,161 +3128,142 @@ export default function RoutingWorkspacePage() {
     setRoutingActionNotice(`${view.name} deleted from saved views.`);
   };
 
+  const openPlanningFilters = (tab: LeftPanelTab) => {
+    setLeftPanelTab(tab);
+    if (isDesktopWorkspace) setPlanningFiltersOpen(true);
+    else setMobilePanel('jobs');
+  };
+
   const commandBar = (
-    <Stack spacing={1.05} data-testid="routing-planning-toolbar">
-      <Stack
-        direction={{ xs: 'column', lg: 'row' }}
-        spacing={1}
-        justifyContent="space-between"
-        alignItems={{ xs: 'stretch', lg: 'center' }}
+    <SurfacePanel
+      variant="command"
+      padding={1}
+      data-testid="routing-planning-toolbar"
+      sx={{
+        display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1,
+        '& .MuiIconButton-root': { minWidth: 32, minHeight: 36 },
+      }}
+    >
+      <Box
+        data-testid="routing-service-date-control"
+        title={timezone.fallback ? 'Fleet timezone unavailable. Using UTC.' : timezone.timeZone}
+        sx={{ display: 'flex', alignItems: 'center', gap: 0.35, width: 'fit-content', maxWidth: '100%' }}
       >
-        <SurfacePanel
-          variant="subtle"
-          padding={0.35}
-          data-testid="routing-service-date-control"
-          sx={{ display: 'flex', alignItems: 'center', gap: 0.35, width: 'fit-content', maxWidth: '100%' }}
+        <IconButton
+          size="small"
+          aria-label="Previous route day"
+          onClick={() => handleServiceDateChange(shiftServiceDate(serviceDate, -1))}
         >
-          <IconButton
-            size="small"
-            aria-label="Previous route day"
-            onClick={() => handleServiceDateChange(shiftServiceDate(serviceDate, -1))}
-          >
-            <ChevronLeft fontSize="small" />
-          </IconButton>
-          <TextField
-            type="date"
-            size="small"
-            label="Route day"
-            value={serviceDate}
-            onChange={(event) => handleServiceDateChange(event.target.value)}
-            InputLabelProps={{ shrink: true }}
-            inputProps={{ 'data-testid': 'routing-service-date-input' }}
-            sx={{ width: 154 }}
-          />
-          <IconButton
-            size="small"
-            aria-label="Next route day"
-            onClick={() => handleServiceDateChange(shiftServiceDate(serviceDate, 1))}
-          >
-            <ChevronRight fontSize="small" />
-          </IconButton>
-          <Button
-            size="small"
-            variant="text"
-            onClick={() => handleServiceDateChange(todayServiceDate())}
-            sx={{ minWidth: 54 }}
-          >
-            Today
+          <ChevronLeft fontSize="small" />
+        </IconButton>
+        <TextField
+          type="date"
+          size="small"
+          label={timezone.fallback ? 'Route day · UTC' : 'Route day'}
+          value={serviceDate}
+          onChange={(event) => handleServiceDateChange(event.target.value)}
+          InputLabelProps={{ shrink: true }}
+          inputProps={{ 'data-testid': 'routing-service-date-input' }}
+          sx={{ width: 154 }}
+        />
+        <IconButton
+          size="small"
+          aria-label="Next route day"
+          onClick={() => handleServiceDateChange(shiftServiceDate(serviceDate, 1))}
+        >
+          <ChevronRight fontSize="small" />
+        </IconButton>
+        <Button
+          size="small"
+          variant="text"
+          onClick={() => handleServiceDateChange(todayServiceDate(timezone.timeZone))}
+          sx={{ minWidth: 54 }}
+        >
+          Today
+        </Button>
+      </Box>
+      <Typography variant="body2" sx={{
+        // Let the count take two lines before moving the entire action group below the date.
+        flex: isDesktopWorkspace ? '1 1 100px' : undefined,
+        fontWeight: 650, mr: 'auto', fontVariantNumeric: 'tabular-nums',
+      }}>
+        {routedStopCount} of {totalJobCount} jobs planned
+        {!isDesktopWorkspace ? ` · ${unassignedJobCount} unassigned` : ''}
+      </Typography>
+      <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center"
+        sx={{ '& .MuiButton-root': { px: { xs: 1, sm: 1.5 }, minHeight: 40 } }}>
+        <TextField
+          select
+          size="small"
+          label="Scenario"
+          value={objective}
+          onChange={(event) => setObjective(normalizeOptimizationObjective(event.target.value))}
+          sx={{ minWidth: { xs: 104, sm: 120 } }}
+        >
+          {objectives.map((item) => (
+            <MenuItem key={item.value} value={item.value}>
+              {item.label === 'Balanced' ? 'Baseline' : item.label}
+            </MenuItem>
+          ))}
+        </TextField>
+        <Button
+          variant="outlined"
+          onClick={handleSaveDraft}
+          disabled={saving}
+          data-testid="routing-draft-refresh-button"
+        >
+          {draftActionLabel}
+        </Button>
+        <Button
+          variant="contained"
+          onClick={plan?.id ? handleReoptimize : handleGenerate}
+          disabled={saving || (!plan?.id && (selectedJobIds.length === 0 || selectedVehicleIds.length === 0))}
+          data-testid={plan?.id ? 'routing-optimize-routes-button' : 'routing-generate-draft-button'}
+        >
+          {plan?.id ? 'Optimize Routes' : 'Generate route draft'}
+        </Button>
+        {plan?.id && !isRouteLanesReadOnly && !requiresReview ? (
+          <Button variant="outlined" onClick={handlePublish} disabled={saving} data-testid="routing-publish-button">
+            Publish plan
           </Button>
-        </SurfacePanel>
-        <Stack direction="row" spacing={0.8} useFlexGap flexWrap="wrap" justifyContent={{ lg: 'flex-end' }}>
-          <Button
-            variant="contained"
-            onClick={plan?.id ? handleReoptimize : handleGenerate}
-            disabled={saving || (!plan?.id && (selectedJobIds.length === 0 || selectedVehicleIds.length === 0))}
-            data-testid={plan?.id ? 'routing-optimize-routes-button' : 'routing-generate-draft-button'}
-            sx={{ minWidth: 148 }}
-          >
-            {plan?.id ? 'Optimize Routes' : 'Generate route draft'}
-          </Button>
-          <Button
-            variant={mode === 'suggested' ? 'contained' : 'outlined'}
-            onClick={() => handlePlanningModeChange('suggested')}
-            disabled={saving}
-          >
-            Auto Assign
-          </Button>
-          <Button
-            variant="outlined"
-            onClick={() => {
-              setRoutingActionNotice('Rebalancing routes with the latest job and capacity data.');
-              void handleReoptimize();
-            }}
-            disabled={saving || !plan?.id}
-          >
-            Rebalance
-          </Button>
-          <Button
-            variant="outlined"
-            onClick={() => {
-              setMapDisplayMode('density');
-              setDensity('comfortable');
-              setRoutingActionNotice('Scenario compare opened using route density view.');
-            }}
-          >
-            Scenario Compare
-          </Button>
-        </Stack>
+        ) : null}
       </Stack>
-      <Stack
-        direction={{ xs: 'column', md: 'row' }}
-        spacing={0.8}
-        justifyContent="space-between"
-        alignItems={{ xs: 'stretch', md: 'center' }}
+    </SurfacePanel>
+  );
+
+  const planningTools = (
+    <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
+      <Typography variant="h6" sx={{ mr: 'auto' }}>Planning tools</Typography>
+      <Button variant="outlined" onClick={() => openPlanningFilters('jobs')}>Jobs &amp; vehicles</Button>
+      <Button
+        variant="outlined"
+        aria-pressed={mode === 'suggested'}
+        onClick={() => handlePlanningModeChange('suggested')}
+        disabled={saving}
       >
-        <Stack direction="row" spacing={0.65} useFlexGap flexWrap="wrap">
-          <StatusPill label={`${groups.length} routes`} tone={groups.length ? 'info' : 'default'} />
-          <StatusPill label={`${routedStopCount} routed stops`} tone={routedStopCount ? 'accent' : 'default'} />
-          <StatusPill
-            label={`${unassignedJobCount} unassigned`}
-            tone={unassignedJobCount ? 'warning' : 'success'}
-          />
-          <Typography variant="caption" color="text.secondary" sx={{ alignSelf: 'center', fontWeight: 750 }}>
-            {serviceDateDisplayValue}
-          </Typography>
-        </Stack>
-        <Stack direction="row" spacing={0.8} useFlexGap flexWrap="wrap" justifyContent={{ xs: 'flex-start', sm: 'flex-end' }}>
-          <TextField
-            select
-            size="small"
-            label="Scenario"
-            value={objective}
-            onChange={(event) => setObjective(normalizeOptimizationObjective(event.target.value))}
-            sx={{ minWidth: 190 }}
-          >
-            {objectives.map((item) => (
-              <MenuItem key={item.value} value={item.value}>
-                {item.label === 'Balanced' ? 'Baseline' : item.label}
-              </MenuItem>
-            ))}
-          </TextField>
-          <Button
-            variant="outlined"
-            onClick={handleSaveDraft}
-            disabled={saving}
-            data-testid="routing-draft-refresh-button"
-          >
-            {draftActionLabel}
-          </Button>
-          {!plan?.id ? null : isPlanPublished && !isRevisionMode ? (
-            <StatusPill
-              label={canShowDispatchHandoff ? 'Dispatch handoff ready' : 'Published'}
-              tone="success"
-            />
-          ) : (
-            <Button
-              variant="contained"
-              onClick={
-                hasUnassignedBlocker
-                  ? handleResolveUnassigned
-                  : hasBlockingExceptions
-                    ? handleReviewExceptions
-                    : handlePublish
-              }
-              disabled={saving || !plan?.id}
-              data-testid={
-                hasUnassignedBlocker
-                  ? 'routing-resolve-unassigned-button'
-                  : hasBlockingExceptions
-                    ? 'routing-review-exceptions-button'
-                    : 'routing-publish-button'
-              }
-            >
-              {primaryActionLabel}
-            </Button>
-          )}
-        </Stack>
-      </Stack>
+        Auto Assign
+      </Button>
+      <Button
+        variant="outlined"
+        onClick={() => {
+          setRoutingActionNotice('Rebalancing routes with the latest job and capacity data.');
+          void handleReoptimize();
+        }}
+        disabled={saving || !plan?.id}
+      >
+        Rebalance
+      </Button>
+      <Button
+        variant="outlined"
+        onClick={() => {
+          setMobilePanel('map');
+          setMapDisplayMode('density');
+          setDensity('comfortable');
+          setRoutingActionNotice('Scenario compare opened using route density view.');
+        }}
+      >
+        Scenario Compare
+      </Button>
     </Stack>
   );
 
@@ -3263,50 +3274,37 @@ export default function RoutingWorkspacePage() {
         display: 'grid',
         gridTemplateColumns: {
           xs: 'repeat(2, minmax(0, 1fr))',
-          md: 'repeat(5, minmax(0, 1fr))',
+          sm: 'repeat(5, minmax(0, 1fr))',
         },
-        gap: 0,
-        border: '1px solid',
-        borderColor: 'divider',
-        borderRadius: 1.4,
-        overflow: 'hidden',
-        bgcolor: 'background.paper',
+        gap: { xs: 2, md: 0 },
+        py: 1,
+        bgcolor: 'transparent',
       }}
     >
       {[
-        ['Total Miles', formatRouteDistance(totalDistanceKm), '+ live plan'],
-        ['Est. Fuel Cost', formatMoney(estimatedFuelCost), '+ derived from miles'],
-        ['Labor Hours', formatPlanningDuration(totalDurationMinutes || totalServiceMinutes), '+ route duration'],
-        ['Route Balance Score', `${routeBalanceScore} / 100`, '+ workload spread'],
-        ['SLA Compliance', `${slaCompliance}%`, '+ routable work'],
-      ].map(([label, value, delta], index) => (
+        ['Total miles', formatRouteDistance(totalDistanceKm), 'Planned distance'],
+        ['Est. fuel cost', formatMoney(estimatedFuelCost), 'Based on mileage'],
+        ['Labor hours', formatPlanningDuration(totalDurationMinutes || totalServiceMinutes), 'Route duration'],
+        ['Route balance', `${routeBalanceScore} / 100`, 'Workload spread'],
+        ['Planned coverage', `${plannedCoverage}%`, `${routedStopCount} of ${totalJobCount} jobs routed`],
+      ].map(([label, value, delta]) => (
         <Box
           key={label}
           sx={{
-            p: 1.15,
-            minHeight: 70,
-            gridColumn: {
-              xs: index === 4 ? '1 / -1' : 'auto',
-              md: 'auto',
-            },
-            borderRight: {
-              xs: index < 4 && index % 2 === 0 ? '1px solid' : 'none',
-              md: index === 4 ? 'none' : '1px solid',
-            },
-            borderBottom: {
-              xs: index < 4 ? '1px solid' : 'none',
-              md: 'none',
-            },
+            px: { xs: 1.5, md: 2 },
+            minHeight: 66,
+            borderLeft: '1px solid',
             borderColor: 'divider',
+            overflowWrap: 'anywhere',
           }}
         >
-          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 800 }}>
+          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 400, fontSize: 13 }}>
             {label}
           </Typography>
-          <Typography sx={{ mt: 0.35, fontSize: { xs: 22, md: 19, xl: 22 }, fontWeight: 900, lineHeight: 1 }}>
+          <Typography sx={{ mt: 0.6, fontSize: { xs: 24, md: 23, xl: 26 }, fontWeight: 600, lineHeight: 1.2, fontVariantNumeric: 'tabular-nums' }}>
             {value}
           </Typography>
-          <Typography variant="caption" sx={{ mt: 0.7, display: 'block', color: 'success.main', fontWeight: 750 }}>
+          <Typography variant="caption" sx={{ mt: 0.5, display: 'block', color: 'text.secondary', fontWeight: 400 }}>
             {delta}
           </Typography>
         </Box>
@@ -3321,6 +3319,9 @@ export default function RoutingWorkspacePage() {
       data-testid="routing-planning-unassigned-panel"
       sx={{
         overflow: 'hidden',
+        display: 'flex',
+        flexDirection: 'column',
+        ...(!isMarketingCapture ? { height: '100%', border: 0 } : {}),
         minHeight: 0,
         maxHeight: { md: 'min(64vh, 660px)', xl: 'min(66vh, 720px)' },
       }}
@@ -3335,10 +3336,7 @@ export default function RoutingWorkspacePage() {
         <Button
           size="small"
           variant="text"
-          onClick={() => {
-            setLeftPanelTab('jobs');
-            setRoutingActionNotice('Job filters are available in the Jobs panel.');
-          }}
+          onClick={() => openPlanningFilters('jobs')}
         >
           Filters
         </Button>
@@ -3361,13 +3359,16 @@ export default function RoutingWorkspacePage() {
           Preview the best fit, then insert after an automatic constraint check.
         </Typography>
       </Box>
-      <List disablePadding sx={{ mt: 0.5, maxHeight: { md: 'clamp(260px, 38vh, 430px)', xl: 'clamp(340px, 42vh, 520px)' }, overflowY: 'auto' }}>
+      <List disablePadding sx={{ mt: 0.5, minHeight: 0, overflowY: 'auto' }}>
         {queuedUnassignedJobs.length === 0 ? (
           <ListItem sx={{ py: 2 }}>
-            <ListItemText primary="No unassigned jobs" secondary="All visible work is already routed." />
+            <ListItemText
+              primary={unassignedJobCount ? 'No matching unassigned jobs' : 'No unassigned jobs'}
+              secondary={unassignedJobCount ? 'Check your job filters or refresh the plan.' : 'All visible work is already routed.'}
+            />
           </ListItem>
         ) : (
-          queuedUnassignedJobs.slice(0, 8).map((job, index) => {
+          queuedUnassignedJobs.map((job, index) => {
             const selected = selectedJobIds.includes(job.id);
             const priority = getPriorityLabel(job.priority);
             const recommendation = bestFitByJobId.get(job.id) || null;
@@ -3462,21 +3463,150 @@ export default function RoutingWorkspacePage() {
             );
           })
         )}
+        {queuedUnassignedJobs.length < filteredUnassignedJobs.length && !isMarketingCapture ? (
+          <ListItem>
+            <Button onClick={() => setUnassignedLimit((count) => count + 50)}>
+              Show more jobs ({filteredUnassignedJobs.length - queuedUnassignedJobs.length} remaining)
+            </Button>
+          </ListItem>
+        ) : null}
       </List>
     </SurfacePanel>
   );
 
   const routeSummariesPanel = (
-    <SurfacePanel variant="panel" padding={0} data-testid="routing-route-summaries-panel" sx={{ overflow: 'hidden', minHeight: 0 }}>
-      <Stack spacing={0.8} sx={{ px: 1.2, py: 1, borderBottom: '1px solid', borderColor: 'divider' }}>
-        <Stack direction="row" alignItems="center" justifyContent="space-between">
-          <Box>
-            <Typography variant="h6">Route Summaries</Typography>
+    <SurfacePanel
+      variant="panel"
+      padding={0}
+      data-testid="routing-route-summaries-panel"
+      sx={{
+        display: 'flex', flexDirection: 'column', overflow: 'hidden', minHeight: 0,
+        ...(isDesktopWorkspace && !isMarketingCapture ? { height: '100%', border: 0 } : {}),
+      }}
+    >
+      <Stack spacing={0} sx={{ flex: 1, minHeight: 0, maxHeight: isDesktopWorkspace && !isMarketingCapture ? 'none' : 'max(280px, 50vh)', overflowY: 'auto' }}>
+        {routeSummaryGroups.length === 0 ? (
+          <Box sx={{ px: 1.2, py: 2 }}>
+            <Typography variant="body2" sx={{ fontWeight: 850 }}>
+              No routes in this view
+            </Typography>
             <Typography variant="caption" color="text.secondary">
-              Attention-first route review
+              Choose another filter or clear the route search.
             </Typography>
           </Box>
-          <Button size="small" variant="text" onClick={() => setMapDisplayMode('all')}>
+        ) : routeSummaryGroups.map((group) => {
+          const mapRoute = mapRoutes.find((route) => route.id === group.id);
+          const driver = group.driverId ? drivers.find((item) => item.id === group.driverId) : null;
+          const vehicle = group.vehicleId ? vehicles.find((item) => item.id === group.vehicleId) : null;
+          const driverName = driver
+            ? [driver.firstName, driver.lastName].filter(Boolean).join(' ') || driver.id
+            : group.driverId ? 'Driver assigned' : 'Driver needed';
+          const needsAttention = routeGroupNeedsAttention(group);
+          const workload = routeWorkloadPercent(group);
+          const columnValues: Record<RouteSummaryColumnId, { label: string; value: string }> = {
+            driver: { label: 'Driver', value: driverName },
+            vehicle: {
+              label: 'Vehicle',
+              value: vehicle?.licensePlate || group.vehicleId || 'Vehicle needed',
+            },
+            stops: { label: 'Stops', value: `${group.stops.length} ${group.stops.length === 1 ? 'stop' : 'stops'}` },
+            distance: {
+              label: 'Miles',
+              value: formatRouteDistance(group.totalDistanceKm),
+            },
+            duration: {
+              label: 'Route time',
+              value: formatPlanningDuration(group.totalDurationMinutes),
+            },
+            service: {
+              label: 'Service',
+              value: formatPlanningDuration(group.serviceTimeMinutes),
+            },
+            weight: {
+              label: 'Weight',
+              value: `${Math.round(Number(group.totalWeightKg || 0)).toLocaleString()} kg`,
+            },
+            volume: {
+              label: 'Volume',
+              value: `${Number(group.totalVolumeM3 || 0).toFixed(1)} m³`,
+            },
+            workload: { label: 'Workload', value: `${workload}% workload` },
+          };
+          const assignments = routeSummaryColumns.filter((id) => id === 'driver' || id === 'vehicle');
+          const metrics = routeSummaryColumns.filter((id) => id !== 'driver' && id !== 'vehicle');
+          return (
+            <Box
+              key={group.id}
+              component="button"
+              type="button"
+              onClick={() => setSelectedGroupId(group.id)}
+              aria-pressed={group.id === selectedGroup?.id}
+              data-testid={`routing-route-summary-${group.id}`}
+              sx={{
+                width: '100%',
+                flexShrink: 0,
+                appearance: 'none',
+                border: 0,
+                textAlign: 'left',
+                font: 'inherit',
+                color: 'text.primary',
+                cursor: 'pointer',
+                px: 1.5,
+                py: 1.25,
+                borderBottom: '1px solid',
+                borderColor: 'divider',
+                bgcolor: group.id === selectedGroup?.id ? alpha(theme.palette.primary.main, 0.1) : 'transparent',
+                '&:hover': {
+                  bgcolor: alpha(mapRoute?.color || theme.palette.primary.main, 0.08),
+                },
+                '&:focus-visible': {
+                  outline: `2px solid ${theme.palette.primary.main}`,
+                  outlineOffset: -2,
+                },
+              }}
+            >
+              <Stack direction="row" alignItems="center" spacing={0.85}>
+                <Box sx={{ width: 9, height: 9, borderRadius: '50%', flexShrink: 0, bgcolor: mapRoute?.color || 'primary.main' }} />
+                <Typography variant="subtitle1" sx={{ fontWeight: 750, overflowWrap: 'anywhere' }}>
+                  {group.label}
+                </Typography>
+                <Typography variant="caption" color="text.secondary" noWrap>
+                  {group.stops[0] ? getStopCity(group.stops[0]) : 'Route'}
+                </Typography>
+                <Box sx={{ flex: 1 }} />
+                <StatusPill
+                  label={needsAttention ? 'Attention' : 'Ready'}
+                  tone={needsAttention ? 'warning' : 'success'}
+                />
+              </Stack>
+              {[assignments, metrics].map((columns, line) => columns.length ? (
+                <Stack direction="row" flexWrap="wrap" useFlexGap key={line}
+                  sx={{ pl: 2, columnGap: 1, mt: 0.25, color: line ? 'text.secondary' : 'text.primary' }}>
+                  {columns.map((id) => (
+                    <Typography
+                      key={id}
+                      component="span"
+                      variant="body2"
+                      title={id === 'driver' && group.driverId ? `Driver: ${group.driverId}` : columnValues[id].label}
+                      data-testid={`routing-route-summary-${group.id}-column-${id}`}
+                      sx={{
+                        fontSize: line ? 12 : 13, lineHeight: 1.5, overflowWrap: 'anywhere',
+                        ...(id === 'workload' && workload > 100 ? { color: 'error.main', fontWeight: 750 } : {}),
+                      }}
+                    >
+                      {id === 'service' ? 'Service: ' : ''}{columnValues[id].value}
+                    </Typography>
+                  ))}
+                </Stack>
+              ) : null)}
+            </Box>
+          );
+        })}
+      </Stack>
+      <Stack spacing={0.8} sx={{ px: 1.2, py: 1, borderTop: '1px solid', borderColor: 'divider' }}>
+        <Stack direction="row" alignItems="center" justifyContent="space-between">
+          <Typography variant="subtitle2" sx={{ fontSize: 13 }}>Route Summaries</Typography>
+          <Button size="small" variant="text" onClick={() => { setMapDisplayMode('all'); setMobilePanel('map'); }}>
             View on map
           </Button>
         </Stack>
@@ -3484,7 +3614,7 @@ export default function RoutingWorkspacePage() {
           <Typography
             variant="caption"
             color={activeRouteSummaryViewIsModified ? 'warning.main' : 'text.secondary'}
-            sx={{ fontWeight: 850, mr: 'auto' }}
+            sx={{ fontWeight: 650, mr: 'auto', overflowWrap: 'anywhere' }}
             data-testid="routing-active-summary-view"
           >
             {activeRouteSummaryView?.name || 'Custom view'}
@@ -3509,6 +3639,7 @@ export default function RoutingWorkspacePage() {
           >
             Columns {routeSummaryColumns.length}
           </Button>
+          <Button size="small" onClick={() => planTotals.current?.focus()}>Plan totals</Button>
           <Button
             size="small"
             variant="text"
@@ -3544,152 +3675,6 @@ export default function RoutingWorkspacePage() {
           <ToggleButton value="ready">Ready {Math.max(0, visibleGroupedStops.length - attentionRouteCount)}</ToggleButton>
         </ToggleButtonGroup>
       </Stack>
-      <Stack spacing={0} sx={{ maxHeight: 'calc(100vh - 386px)', overflowY: 'auto' }}>
-        {routeSummaryGroups.length === 0 ? (
-          <Box sx={{ px: 1.2, py: 2 }}>
-            <Typography variant="body2" sx={{ fontWeight: 850 }}>
-              No routes in this view
-            </Typography>
-            <Typography variant="caption" color="text.secondary">
-              Choose another filter or clear the route search.
-            </Typography>
-          </Box>
-        ) : routeSummaryGroups.map((group) => {
-          const mapRoute = mapRoutes.find((route) => route.id === group.id);
-          const driver = group.driverId ? drivers.find((item) => item.id === group.driverId) : null;
-          const vehicle = group.vehicleId ? vehicles.find((item) => item.id === group.vehicleId) : null;
-          const driverName = driver
-            ? [driver.firstName, driver.lastName].filter(Boolean).join(' ') || driver.id
-            : 'Unassigned';
-          const needsAttention = routeGroupNeedsAttention(group);
-          const workload = routeWorkloadPercent(group);
-          const columnValues: Record<RouteSummaryColumnId, { label: string; value: string }> = {
-            driver: { label: 'Driver', value: driverName },
-            vehicle: {
-              label: 'Vehicle',
-              value: vehicle?.licensePlate || group.vehicleId || 'Pending',
-            },
-            stops: { label: 'Stops', value: String(group.stops.length) },
-            distance: {
-              label: 'Miles',
-              value: formatRouteDistance(group.totalDistanceKm).replace(' mi', ''),
-            },
-            duration: {
-              label: 'Route time',
-              value: formatPlanningDuration(group.totalDurationMinutes),
-            },
-            service: {
-              label: 'Service',
-              value: formatPlanningDuration(group.serviceTimeMinutes),
-            },
-            weight: {
-              label: 'Weight',
-              value: `${Math.round(Number(group.totalWeightKg || 0)).toLocaleString()} kg`,
-            },
-            volume: {
-              label: 'Volume',
-              value: `${Number(group.totalVolumeM3 || 0).toFixed(1)} m³`,
-            },
-            workload: { label: 'Workload', value: `${workload}%` },
-          };
-          const metricColumns = routeSummaryColumns.filter((columnId) => columnId !== 'workload');
-          return (
-            <Box
-              key={group.id}
-              component="button"
-              type="button"
-              onClick={() => setSelectedGroupId(group.id)}
-              aria-pressed={group.id === selectedGroup?.id}
-              data-testid={`routing-route-summary-${group.id}`}
-              sx={{
-                width: '100%',
-                appearance: 'none',
-                border: 0,
-                textAlign: 'left',
-                font: 'inherit',
-                color: 'text.primary',
-                cursor: 'pointer',
-                px: 1.2,
-                py: 1,
-                borderBottom: '1px solid',
-                borderColor: 'divider',
-                bgcolor: group.id === selectedGroup?.id ? alpha(mapRoute?.color || theme.palette.primary.main, 0.08) : 'transparent',
-                '&:hover': {
-                  bgcolor: alpha(mapRoute?.color || theme.palette.primary.main, 0.08),
-                },
-                '&:focus-visible': {
-                  outline: `2px solid ${theme.palette.primary.main}`,
-                  outlineOffset: -2,
-                },
-              }}
-            >
-              <Stack direction="row" alignItems="center" spacing={0.85}>
-                <Box sx={{ width: 9, height: 9, borderRadius: '50%', bgcolor: mapRoute?.color || 'primary.main' }} />
-                <Typography variant="body2" sx={{ fontWeight: 900 }} noWrap>
-                  {group.label}
-                </Typography>
-                <Typography variant="caption" color="text.secondary" noWrap>
-                  {group.stops[0] ? getStopCity(group.stops[0]) : 'Route'}
-                </Typography>
-                <Box sx={{ flex: 1 }} />
-                <StatusPill
-                  label={needsAttention ? 'Attention' : 'Ready'}
-                  tone={needsAttention ? 'warning' : 'success'}
-                />
-              </Stack>
-              {metricColumns.length ? (
-                <Box
-                  sx={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                    columnGap: 1,
-                    rowGap: 0.75,
-                    alignItems: 'start',
-                    mt: 0.8,
-                  }}
-                >
-                  {metricColumns.map((columnId) => (
-                    <Box
-                      key={columnId}
-                      sx={{ minWidth: 0 }}
-                      data-testid={`routing-route-summary-${group.id}-column-${columnId}`}
-                    >
-                      <Typography variant="caption" color="text.secondary" display="block" noWrap>
-                        {columnValues[columnId].label}
-                      </Typography>
-                      <Typography variant="caption" sx={{ fontWeight: 850 }} display="block" noWrap>
-                        {columnValues[columnId].value}
-                      </Typography>
-                    </Box>
-                  ))}
-                </Box>
-              ) : null}
-              {routeSummaryColumns.includes('workload') ? (
-                <Stack
-                  direction="row"
-                  alignItems="center"
-                  spacing={1}
-                  sx={{ mt: 0.8 }}
-                  data-testid={`routing-route-summary-${group.id}-column-workload`}
-                >
-                  <Typography variant="caption" color={workload > 100 ? 'error.main' : 'text.secondary'} sx={{ fontWeight: 850, minWidth: 78 }}>
-                    {workload}% workload
-                  </Typography>
-                  <Box sx={{ flex: 1, height: 6, borderRadius: 99, bgcolor: alpha(theme.palette.text.primary, 0.1), overflow: 'hidden' }}>
-                    <Box
-                      sx={{
-                        width: `${Math.min(workload, 100)}%`,
-                        height: '100%',
-                        bgcolor: workload > 100 ? 'error.main' : needsAttention ? 'warning.main' : 'success.main',
-                      }}
-                    />
-                  </Box>
-                </Stack>
-              ) : null}
-            </Box>
-          );
-        })}
-      </Stack>
     </SurfacePanel>
   );
 
@@ -3697,9 +3682,16 @@ export default function RoutingWorkspacePage() {
     <SurfacePanel variant="panel" padding={1.1} data-testid="routing-planning-alerts-panel">
       <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.8 }}>
         <Typography variant="h6">Alerts</Typography>
-        <Button size="small" variant="text" onClick={() => setWarningsExpanded((current) => !current)}>
-          View all alerts
-        </Button>
+        {hasPublishReadinessBlockers && !isRouteLanesReadOnly ? (
+          <Button size="small" variant="text" onClick={() => {
+            setWarningsExpanded(true);
+            checksButton.current?.focus();
+          }}>
+            View all checks
+          </Button>
+        ) : openPlanExceptionCount ? (
+          <Button size="small" onClick={handleReviewExceptions}>Review exceptions</Button>
+        ) : null}
       </Stack>
       <Stack spacing={0.75}>
         {(publishBlockingBlockers.length ? publishBlockingBlockers.slice(0, 3) : exceptionRecords.filter((item) => item.status === 'open').slice(0, 3)).map((alert, index) => (
@@ -3735,7 +3727,7 @@ export default function RoutingWorkspacePage() {
         <Box>
           <Typography variant="h6">Scenarios</Typography>
           <Typography variant="caption" color="text.secondary">
-            Compare optimization strategies
+            Illustrative estimates based on the current plan
           </Typography>
         </Box>
         {[
@@ -3793,7 +3785,7 @@ export default function RoutingWorkspacePage() {
                 Import jobs, select a service date with work, or connect an order source before route planning.
               </Typography>
             </Box>
-            <Button variant="outlined" onClick={() => setLeftPanelTab('jobs')}>
+            <Button variant="outlined" onClick={() => openPlanningFilters('jobs')}>
               Open jobs
             </Button>
           </Stack>
@@ -3804,7 +3796,7 @@ export default function RoutingWorkspacePage() {
           severity="warning"
           data-testid="routing-no-vehicles-state"
           action={
-            <Button color="inherit" size="small" onClick={() => setLeftPanelTab('vehicles')}>
+            <Button color="inherit" size="small" onClick={() => openPlanningFilters('vehicles')}>
               Vehicles
             </Button>
           }
@@ -3822,7 +3814,7 @@ export default function RoutingWorkspacePage() {
           severity="warning"
           data-testid="routing-no-drivers-state"
           action={
-            <Button color="inherit" size="small" onClick={() => setLeftPanelTab('routes')}>
+            <Button color="inherit" size="small" onClick={() => openPlanningFilters('routes')}>
               Routes
             </Button>
           }
@@ -3855,51 +3847,76 @@ export default function RoutingWorkspacePage() {
           </Typography>
         </Alert>
       ) : null}
-      {hasPublishReadinessBlockers ? (
+      {plan?.id && !isRouteLanesReadOnly && requiresReview ? (
         <Alert
           severity="warning"
           data-testid="routing-publish-readiness-alert"
-          action={
-            <Button
-              color="inherit"
-              size="small"
-              endIcon={warningsExpanded ? <ExpandLess /> : <ExpandMore />}
-              onClick={() => setWarningsExpanded((current) => !current)}
-              data-testid="routing-warnings-toggle"
-              sx={{ fontWeight: 850 }}
-            >
-              {warningsExpanded ? 'Hide' : 'Show'}
-            </Button>
-          }
+          sx={{
+            px: 1.5, py: 0.5,
+            '& .MuiAlert-icon': { alignSelf: 'flex-start', mt: 0.25, mr: 1 },
+            '& .MuiAlert-message': { flex: 1, minWidth: 0, py: 0 },
+          }}
         >
-          <Stack spacing={warningsExpanded ? 1 : 0.25}>
-            <Box>
-              <Typography variant="subtitle2" sx={{ fontWeight: 850 }}>
-                Warnings
-              </Typography>
-              <Typography variant="body2">
-                {publishBlockingBlockers.length} planner check{publishBlockingBlockers.length === 1 ? '' : 's'} need review before publish.
-              </Typography>
-            </Box>
-            <Collapse in={warningsExpanded} timeout="auto" unmountOnExit>
-              <Stack spacing={0.75} sx={{ pt: 0.75 }}>
-                {publishBlockingBlockers.slice(0, 6).map((blocker, index) => (
+          <Stack direction="row" alignItems="center" useFlexGap flexWrap="wrap" columnGap={1.5}>
+            <Typography variant="body2" sx={{ mr: 'auto', py: 0.75 }}>
+              <Box component="strong" sx={{ mr: 1 }}>Draft only</Box>
+              {estimatedTravel ? 'Estimated travel times. ' : ''}Publishing blocked.
+            </Typography>
+            {hasUnassignedBlocker || hasBlockingExceptions ? (
+              <Button
+                size="small"
+                onClick={hasUnassignedBlocker ? handleResolveUnassigned : handleReviewExceptions}
+                disabled={saving}
+                data-testid={hasUnassignedBlocker ? 'routing-resolve-unassigned-button' : 'routing-review-exceptions-button'}
+              >
+                {primaryActionLabel}
+              </Button>
+            ) : null}
+            {hasPublishReadinessBlockers || estimatedTravel ? (
+              <Button
+                size="small"
+                ref={checksButton}
+                aria-expanded={warningsExpanded}
+                aria-controls="planner-checks"
+                endIcon={warningsExpanded ? <ExpandLess /> : <ExpandMore />}
+                onClick={() => setWarningsExpanded((current) => !current)}
+                data-testid={hasUnassignedBlocker || hasBlockingExceptions ? 'routing-warnings-toggle' : 'routing-publish-button'}
+                sx={{ textDecoration: 'underline', textUnderlineOffset: 3 }}
+              >
+                <span data-testid={hasUnassignedBlocker || hasBlockingExceptions ? undefined : 'routing-warnings-toggle'}>
+                  {warningsExpanded ? 'Hide checks' : hasPublishReadinessBlockers
+                    ? `Review ${publishBlockingBlockers.length} check${publishBlockingBlockers.length === 1 ? '' : 's'}`
+                    : 'Review estimate'}
+                </span>
+              </Button>
+            ) : null}
+          </Stack>
+          <Collapse id="planner-checks" in={warningsExpanded} timeout="auto" mountOnEnter unmountOnExit>
+            <Box role="region" aria-label="Publish checks" tabIndex={0}
+              sx={{ maxHeight: 'min(40vh, 360px)', overflowY: 'auto', '&:focus-visible': { outline: '2px solid', outlineOffset: -2 } }}>
+              {estimatedTravel ? (
+                <Typography variant="body2" sx={{ py: 1 }}>
+                  Road travel times and distances are required before publishing or dispatching this plan.
+                </Typography>
+              ) : null}
+              <Stack component="ul" sx={{ m: 0, p: 0, listStyle: 'none' }}>
+                {publishBlockingBlockers.map((blocker, index) => (
                   <Stack
-                    key={`${blocker.code}-${blocker.jobId || blocker.groupId || blocker.warningIndex || index}`}
+                    component="li"
+                    key={`${blocker.code}-${blocker.jobId || blocker.groupId || ''}-${blocker.warningIndex ?? index}`}
                     direction={{ xs: 'column', md: 'row' }}
                     justifyContent="space-between"
                     alignItems={{ md: 'center' }}
                     spacing={0.75}
                     sx={{
-                      border: '1px solid',
+                      borderTop: '1px solid',
                       borderColor: 'divider',
-                      borderRadius: 1,
                       px: 1,
                       py: 0.75,
                       bgcolor: alpha(theme.palette.background.paper, 0.72),
                     }}
                   >
-                    <Box sx={{ minWidth: 0 }}>
+                    <Box sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                       <Typography variant="body2" sx={{ fontWeight: 850 }}>
                         {blocker.code.replace(/_/g, ' ')}
                       </Typography>
@@ -3920,14 +3937,9 @@ export default function RoutingWorkspacePage() {
                     )}
                   </Stack>
                 ))}
-                {publishBlockingBlockers.length > 6 ? (
-                  <Typography variant="caption" color="text.secondary">
-                    + {publishBlockingBlockers.length - 6} more blockers
-                  </Typography>
-                ) : null}
               </Stack>
-            </Collapse>
-          </Stack>
+            </Box>
+          </Collapse>
         </Alert>
       ) : null}
       {isOffline ? (
@@ -4215,6 +4227,7 @@ export default function RoutingWorkspacePage() {
     exceptions: 'Exceptions only',
   };
 
+  const boardHeight = 'clamp(470px, calc(100dvh - 250px), 780px)';
   const mapPanel = (
     <SurfacePanel
       variant="canvas"
@@ -4222,6 +4235,9 @@ export default function RoutingWorkspacePage() {
       data-testid="routing-map-panel"
       sx={{
         overflow: 'hidden',
+        // The drawing toolbar stays white on every basemap, including in dark mode.
+        '& .trovan-map .MuiPaper-root .MuiButton-text': { color: fleetDesk.ink },
+        '& .trovan-map .MuiPaper-root .MuiButton-contained': { color: 'primary.contrastText' },
         flex: isDesktopWorkspace ? '1 1 0' : undefined,
         minHeight: isDesktopWorkspace ? '100%' : { xs: 430, md: 540 },
         height: isDesktopWorkspace ? '100%' : { xs: 430, md: 540 },
@@ -4229,54 +4245,6 @@ export default function RoutingWorkspacePage() {
         flexDirection: 'column',
       }}
     >
-      <Stack
-        direction="row"
-        justifyContent="space-between"
-        alignItems="center"
-        gap={1}
-        sx={{ px: 1.35, py: 0.95, borderBottom: '1px solid', borderColor: 'divider' }}
-      >
-        <Box sx={{ minWidth: 0 }}>
-          <Typography variant="h6" noWrap sx={{ display: { xs: 'none', xl: 'block' }, fontSize: 15 }}>
-            Route map
-          </Typography>
-        </Box>
-        <Stack direction="row" spacing={0.8} alignItems="center" sx={{ flex: '0 0 auto' }}>
-          <Typography
-            data-testid="routing-map-mode-state"
-            variant="caption"
-            color="text.secondary"
-            sx={{ fontWeight: 850, whiteSpace: 'nowrap' }}
-          >
-            {`Map view: ${mapDisplayModeLabel[mapDisplayMode]}`}
-          </Typography>
-          <ToggleButtonGroup
-            size="small"
-            exclusive
-            value={mapDisplayMode}
-            onChange={(_, value) => value && setMapDisplayMode(value)}
-            aria-label="Map display mode"
-            data-testid="routing-map-mode-toggle"
-            sx={{
-              '& .MuiToggleButton-root': {
-                textTransform: 'none',
-                fontWeight: 800,
-                px: 0.8,
-                py: 0.45,
-              },
-            }}
-          >
-            <ToggleButton value="selected">Selected route</ToggleButton>
-            <ToggleButton value="all">All routes</ToggleButton>
-            <ToggleButton value="density">Route density</ToggleButton>
-            <ToggleButton value="exceptions">Exceptions only</ToggleButton>
-          </ToggleButtonGroup>
-          <StatusPill
-            label={selectedGroup ? selectedGroup.label : 'No lane selected'}
-            tone={selectedGroup ? 'accent' : 'default'}
-          />
-        </Stack>
-      </Stack>
       {selectedAreaJobs.length ? (
         <Paper
           variant="outlined"
@@ -4318,6 +4286,7 @@ export default function RoutingWorkspacePage() {
       <Box sx={{ flex: 1, minHeight: 0 }}>
         {displayedMapRoutes.length ? (
           <MultiRouteMap
+            defaultMapStyle="clean"
             routes={displayedMapRoutes}
             height="100%"
             showLegend={false}
@@ -4343,6 +4312,29 @@ export default function RoutingWorkspacePage() {
           </Box>
         )}
       </Box>
+      <Stack direction="row" alignItems="center" gap={1} useFlexGap flexWrap="wrap"
+        sx={{ px: 1, py: 0.75, borderTop: '1px solid', borderColor: 'divider' }}>
+        <Typography variant="subtitle2" noWrap sx={{ mr: 'auto', minWidth: 0 }}>
+          {selectedGroup ? selectedGroup.label : 'Route map'}
+        </Typography>
+        <Box
+          component="select"
+          aria-label="Map display mode"
+          data-testid="routing-map-mode-state"
+          value={mapDisplayMode}
+          onChange={(event) => setMapDisplayMode(event.target.value as MapDisplayMode)}
+          sx={{ bgcolor: 'background.paper', color: 'text.primary', border: '1px solid', borderColor: 'divider',
+            borderRadius: '6px', px: 1, minHeight: 36, fontSize: 13, fontFamily: 'inherit', maxWidth: '100%' }}
+        >
+          {Object.entries(mapDisplayModeLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </Box>
+        <FleetMapLink />
+      </Stack>
+      {displayedMapRoutes.some((route) => route.polyline?.kind === 'sequence' && (route.polyline.coordinates?.length || 0) >= 2) ? (
+        <Typography data-testid="routing-map-geometry-note" variant="caption" color="text.secondary" sx={{ px: 1.5, py: 0.75 }}>
+          Dashed lines connect stops in sequence, not along roads.
+        </Typography>
+      ) : null}
     </SurfacePanel>
   );
 
@@ -4468,7 +4460,16 @@ export default function RoutingWorkspacePage() {
       data-route-version={routingWorkspaceCapabilities.routeVersionApi ? routeVersion || undefined : undefined}
       sx={{
         display: 'grid',
-        gap: 1.5,
+        gridTemplateColumns: 'minmax(0, 1fr)',
+        gap: 1,
+        fontFamily: theme.typography.fontFamily,
+        '& .MuiTypography-root, & .MuiButtonBase-root, & .MuiInputBase-root, & .MuiInputLabel-root, & .MuiChip-root': { fontFamily: 'inherit' },
+        '& .MuiTypography-subtitle2': { textTransform: 'none', letterSpacing: 0, fontSize: 14, fontWeight: 600 },
+        '& .MuiTypography-caption': { textTransform: 'none', letterSpacing: 0 },
+        '& .MuiChip-root': { textTransform: 'none', letterSpacing: 0, fontWeight: 500 },
+        '& .MuiPaper-root': { boxShadow: 'none', borderRadius: '6px' },
+        '& .MuiButton-root': { fontWeight: 600, borderRadius: '6px' },
+        '& .MuiButton-containedPrimary': { boxShadow: 'none' },
         ...(isMarketingCapture
           ? {
               '& *': {
@@ -4497,66 +4498,10 @@ export default function RoutingWorkspacePage() {
         </Alert>
       ) : null}
 
-      {optimizerProvenance ? (
-        <SurfacePanel
-          variant="panel"
-          padding={1.15}
-          data-testid="optimizer-provenance"
-          sx={{
-            borderColor: optimizerProvenance.fallbackUsed ? 'warning.main' : 'divider',
-            bgcolor: optimizerProvenance.fallbackUsed
-              ? alpha(isDark ? '#352512' : '#FFF4E1', isDark ? 0.26 : 0.7)
-              : undefined,
-          }}
-        >
-          <Stack
-            direction={{ xs: 'column', md: 'row' }}
-            spacing={1}
-            justifyContent="space-between"
-            alignItems={{ xs: 'flex-start', md: 'center' }}
-          >
-            <Box>
-              <Typography variant="subtitle2" sx={{ fontWeight: 850 }}>
-                Optimizer evidence
-              </Typography>
-              <Typography variant="caption" color="text.secondary">
-                {optimizerProvenance.fallbackUsed
-                  ? 'Estimated travel inputs are visible for review and block production publish.'
-                  : 'This draft used provider-backed road travel times and distances.'}
-              </Typography>
-            </Box>
-            <Stack direction="row" spacing={0.65} useFlexGap flexWrap="wrap">
-              <StatusPill
-                label={`${optimizerProvenance.solver} ${optimizerProvenance.solverVersion}`}
-                tone="info"
-              />
-              <StatusPill
-                label={optimizerProvenance.matrixMode === 'road_network'
-                  ? `Road matrix · ${optimizerProvenance.matrixProvider}`
-                  : `Estimated matrix · ${optimizerProvenance.matrixProvider}`}
-                tone={optimizerProvenance.fallbackUsed ? 'warning' : 'success'}
-              />
-              <StatusPill label={`${optimizerProvenance.solveDurationMs} ms`} tone="default" />
-              <StatusPill
-                label={`${optimizerProvenance.coordinateCoveragePercent}% coordinates · ${optimizerProvenance.locationCount} points`}
-                tone={optimizerProvenance.coordinateCoveragePercent === 100 ? 'success' : 'warning'}
-              />
-            </Stack>
-          </Stack>
-        </SurfacePanel>
-      ) : null}
-
-      {!isDesktopWorkspace ||
-      isEmptyRouteDay ||
-      hasNoVehicles ||
-      hasNoDrivers ||
-      hasAddressGeocodeFailure ||
-      hasStaleRouteDataWarning ||
-      hasPublishReadinessBlockers
+      {isEmptyRouteDay || hasNoVehicles || hasNoDrivers || hasAddressGeocodeFailure ||
+       hasStaleRouteDataWarning || (requiresReview && !isRouteLanesReadOnly) || isOffline
         ? workspaceStateAlerts
         : null}
-
-      {planningKpiCards}
 
       {isPlanPublished && canShowDispatchHandoff ? (
         <SurfacePanel
@@ -4631,7 +4576,7 @@ export default function RoutingWorkspacePage() {
       ) : null}
 
       {isDesktopWorkspace ? (
-        <Stack spacing={1.2} sx={{ minWidth: 0 }}>
+        <Stack spacing={1.2} sx={{ minWidth: 0, '& > *': { flexShrink: 0 } }}>
           <Box
             data-testid="routing-reference-layout"
             sx={{
@@ -4644,33 +4589,58 @@ export default function RoutingWorkspacePage() {
                       md: '200px minmax(360px, 1fr) 280px',
                       xl: 'minmax(218px, 248px) minmax(0, 1fr) minmax(270px, 310px)',
                     }
-                  : {
-                      md: '190px minmax(360px, 1fr) 280px',
-                      xl: 'minmax(228px, 286px) minmax(0, 1fr) minmax(300px, 360px)',
-                    },
+                  : 'clamp(268px, 32%, 370px) minmax(0, 1fr)',
               alignItems: 'stretch',
               minHeight: 0,
               overflow: 'visible',
             }}
           >
-            {isHeroMarketingCapture ? null : planningUnassignedPanel}
+            {isMarketingCapture ? (isHeroMarketingCapture ? null : planningUnassignedPanel) : (
+              <Box component="section" aria-label="Planning board" sx={{
+                display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0,
+                height: boardHeight, bgcolor: 'background.paper', border: '1px solid', borderColor: 'divider',
+                borderRadius: '6px', overflow: 'hidden',
+              }}>
+                <ToggleButtonGroup
+                  exclusive
+                  fullWidth
+                  size="small"
+                  aria-label="Planning list"
+                  value={mobilePanel === 'jobs' ? 'jobs' : 'routes'}
+                  onChange={(_, value) => { if (value) setMobilePanel(value); }}
+                  sx={{
+                    '& .MuiToggleButton-root': {
+                      minHeight: 44, border: 0, borderBottom: '2px solid transparent', borderRadius: 0,
+                      textTransform: 'none', color: 'text.secondary', fontWeight: 600, fontSize: 14,
+                      '&.Mui-selected': { borderColor: 'primary.main', color: 'primary.main', bgcolor: 'transparent' },
+                    },
+                  }}
+                >
+                  <ToggleButton value="routes">Routes {groups.length}</ToggleButton>
+                  <ToggleButton value="jobs">Unassigned {unassignedJobCount}</ToggleButton>
+                </ToggleButtonGroup>
+                <Box sx={{ flex: 1, minHeight: 0 }}>
+                  {mobilePanel === 'jobs' ? planningUnassignedPanel : routeSummariesPanel}
+                </Box>
+              </Box>
+            )}
 
             <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
               <Box
                 sx={{
                   minHeight: 238,
-                  height: isMarketingCapture ? '41vh' : 'clamp(250px, 31vh, 380px)',
+                  height: isMarketingCapture ? '41vh' : boardHeight,
                   minWidth: 0,
                 }}
               >
                 {mapPanel}
               </Box>
-              {isHeroMarketingCapture ? null : (
+              {!isMarketingCapture || isHeroMarketingCapture ? null : (
                 <Box sx={{ minWidth: 0 }}>
                   {routeTimelinePanel}
                 </Box>
               )}
-              {isHeroMarketingCapture || laneEditorMode === 'fullscreen' ? null : (
+              {!isMarketingCapture || isHeroMarketingCapture || laneEditorMode === 'fullscreen' ? null : (
                 <Box
                   sx={{
                     minWidth: 0,
@@ -4694,23 +4664,32 @@ export default function RoutingWorkspacePage() {
               )}
             </Stack>
 
-            <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
+            {isMarketingCapture && <Stack spacing={1.2} sx={{ minHeight: 0, minWidth: 0, overflow: 'visible' }}>
               {routeSummariesPanel}
               {planningAlertsPanel}
               {inspectorPanel}
-            </Stack>
+            </Stack>}
           </Box>
-          <Box sx={{ display: { xs: 'none', xl: 'block' } }}>
-            {scenarioCardsPanel}
-          </Box>
+          {!isMarketingCapture && routeTimelinePanel}
+          {!isMarketingCapture && laneEditorMode !== 'fullscreen' && (
+            <Box sx={{ minWidth: 0, height: laneEditorMode === 'collapsed' ? 'auto' : 'clamp(300px, 42vh, 520px)' }}>
+              {renderRouteEditorPanel()}
+            </Box>
+          )}
+          {!isMarketingCapture && <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1.5fr)', gap: 1.2, alignItems: 'start' }}>
+            {planningAlertsPanel}
+            {inspectorPanel}
+          </Box>}
         </Stack>
       ) : (
-        <Box sx={{ display: 'grid', gap: 1.2 }}>
+        <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 1.2, minWidth: 0 }}>
           <ToggleButtonGroup
             fullWidth
             size="small"
             exclusive
             data-testid="routing-compact-panel-toggle"
+            aria-label="Planning view"
+            sx={{ '& .MuiToggleButton-root': { minHeight: 44, textTransform: 'none' } }}
             value={mobilePanel}
             onChange={(_, value) => {
               if (!value) return;
@@ -4729,7 +4708,7 @@ export default function RoutingWorkspacePage() {
             </Stack>
           ) : null}
           {mobilePanel === 'routes' ? (
-            <Stack spacing={1.2}>
+            <Stack spacing={1.2} sx={{ minWidth: 0 }}>
               {routeSummariesPanel}
               {draftRoutesPanel}
               {laneEditorMode === 'fullscreen' ? null : renderRouteEditorPanel()}
@@ -4737,12 +4716,43 @@ export default function RoutingWorkspacePage() {
             </Stack>
           ) : null}
           {mobilePanel === 'jobs' ? (
-            <Stack spacing={1.2}>
+            <Stack spacing={1.2} sx={{ minWidth: 0 }}>
               {leftPanelTabs}
             </Stack>
           ) : null}
         </Box>
       )}
+      <Box component="section" aria-label="Plan totals" ref={planTotals} tabIndex={-1}
+        sx={{ scrollMarginTop: 80, '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main' } }}>
+        <Typography variant="h6">Plan totals</Typography>
+        {planningKpiCards}
+      </Box>
+      {optimizerProvenance ? (
+        <SurfacePanel variant="panel" padding={1.5} data-testid="optimizer-provenance">
+          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
+            <Typography variant="subtitle2" sx={{ mr: 'auto' }}>Optimizer evidence</Typography>
+            <StatusPill label={`${optimizerProvenance.solver} ${optimizerProvenance.solverVersion}`} tone="info" />
+            <StatusPill
+              label={optimizerProvenance.matrixMode === 'road_network'
+                ? `Road matrix · ${optimizerProvenance.matrixProvider}`
+                : `Estimated matrix · ${optimizerProvenance.matrixProvider}`}
+              tone={estimatedTravel ? 'warning' : 'success'}
+            />
+            <StatusPill label={`${optimizerProvenance.solveDurationMs} ms`} tone="default" />
+            <StatusPill
+              label={`${optimizerProvenance.coordinateCoveragePercent}% coordinates · ${optimizerProvenance.locationCount} points`}
+              tone={optimizerProvenance.coordinateCoveragePercent === 100 ? 'success' : 'warning'}
+            />
+          </Stack>
+          <Typography variant="caption" color="text.secondary">
+            {estimatedTravel
+              ? 'Estimated travel inputs block production publishing.'
+              : 'This draft used provider-backed road travel times and distances.'}
+          </Typography>
+        </SurfacePanel>
+      ) : null}
+      {planningTools}
+      {scenarioCardsPanel}
       {laneEditorMode === 'fullscreen' ? (
         <Box
           sx={{
@@ -4759,6 +4769,17 @@ export default function RoutingWorkspacePage() {
           {renderRouteEditorPanel(true)}
         </Box>
       ) : null}
+      <Dialog
+        open={planningFiltersOpen}
+        onClose={() => setPlanningFiltersOpen(false)}
+        aria-labelledby="planner-filters-title"
+        maxWidth="sm"
+        fullWidth
+      >
+        <DialogTitle id="planner-filters-title">Planning filters and selection</DialogTitle>
+        <DialogContent>{leftPanelTabs}</DialogContent>
+        <DialogActions><Button onClick={() => setPlanningFiltersOpen(false)}>Done</Button></DialogActions>
+      </Dialog>
       <Dialog
         open={isRouteSummaryColumnsOpen}
         onClose={() => setIsRouteSummaryColumnsOpen(false)}

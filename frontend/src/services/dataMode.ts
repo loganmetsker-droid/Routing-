@@ -8,7 +8,7 @@ type DataModeEnv = Partial<{
   VITE_AUTH_BYPASS: string;
 }>;
 
-type DataModeLocation = Pick<Location, 'search'> | URL;
+type DataModeLocation = Pick<Location, 'search' | 'hostname'> | URL;
 
 type ResolveDataModeOptions = {
   env?: DataModeEnv;
@@ -18,6 +18,14 @@ type ResolveDataModeOptions = {
 
 const truthy = (value: unknown) =>
   ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
+
+const localPreviewHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+export const isLocalPreviewHost = (hostname: string) =>
+  localPreviewHosts.has(String(hostname).toLowerCase());
+
+const isLocalPreviewLocation = (location: DataModeLocation | null | undefined) =>
+  isLocalPreviewHost(String(location?.hostname ?? ''));
 
 const normalizeDataMode = (value: unknown): TrovanDataMode | null => {
   const normalized = String(value ?? '').trim().toLowerCase();
@@ -48,6 +56,12 @@ const getRuntimePreviewBootstrap = () =>
 export function resolveTrovanDataMode(
   options: ResolveDataModeOptions = {},
 ): TrovanDataMode {
+  // Preview and simulated data bypass client-side session checks. Keep every
+  // non-live mode local so hosted origins cannot select synthetic or degraded data.
+  if (!isLocalPreviewLocation(options.location)) {
+    return 'live';
+  }
+
   const env = options.env ?? import.meta.env;
   const params = searchParamsFor(options.location);
   const explicitMode =

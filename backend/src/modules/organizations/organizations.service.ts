@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { WorkosService } from '../../common/integrations/workos.service';
@@ -9,6 +9,8 @@ import { AppUser } from './entities/app-user.entity';
 import { OrganizationInvitation } from './entities/organization-invitation.entity';
 import { OrganizationMembership } from './entities/organization-membership.entity';
 import { Organization } from './entities/organization.entity';
+import { currentMembershipRoles } from '../auth/current-authority';
+import { assertOrganizationServiceActive } from './service-access';
 
 const DEFAULT_ORG_SLUG = 'default';
 
@@ -148,6 +150,9 @@ export class OrganizationsService {
     }
 
     let user = await this.users.findOne({ where: { email } });
+    if (user && user.authProvider !== 'local-config') {
+      throw new UnauthorizedException('Local sign-in cannot reuse a provider identity');
+    }
     if (!user) {
       user = await this.users.save(
         this.users.create({
@@ -186,104 +191,32 @@ export class OrganizationsService {
     providerOrganizationId?: string | null;
     requestedRoles?: string[];
   }) {
-    const normalizedEmail = options.email.trim().toLowerCase();
-    let user = await this.users.findOne({ where: { email: normalizedEmail } });
-
-    if (!user) {
-      user = await this.users.save(
-        this.users.create({
-          email: normalizedEmail,
-          displayName: options.displayName,
-          authProvider: options.authProvider,
-          externalId: options.externalUserId || null,
-          isActive: true,
-        }),
-      );
-    } else {
-      user.displayName = options.displayName || user.displayName;
-      user.authProvider = options.authProvider || user.authProvider;
-      user.externalId = options.externalUserId || user.externalId || null;
-      user.isActive = true;
-      user = await this.users.save(user);
+    if (options.authProvider !== 'workos' || !options.externalUserId || !options.providerOrganizationId) {
+      throw new BadRequestException('An approved WorkOS identity and organization are required');
     }
-
-    let organization: Organization | null = null;
-
-    if (options.providerOrganizationId) {
-      const allOrganizations = await this.organizations.find();
-      organization =
-        allOrganizations.find((candidate) => {
-          const identity = this.getIdentitySettings(candidate);
-          return (
-            typeof identity.workosOrganizationId === 'string' &&
-            identity.workosOrganizationId === options.providerOrganizationId
-          );
-        }) || null;
+    const users = await this.users.find({
+      where: { authProvider: 'workos', externalId: options.externalUserId },
+    });
+    if (users.length !== 1 || !users[0].isActive) {
+      throw new BadRequestException('Account is unavailable or requires approved onboarding');
     }
-
-    if (!organization) {
-      const existingMemberships = await this.memberships.find({
-        where: { userId: user.id },
-        order: { createdAt: 'ASC' },
-      });
-      if (existingMemberships.length > 0) {
-        organization =
-          (await this.organizations.findOne({
-            where: { id: existingMemberships[0].organizationId },
-          })) || null;
-      }
+    const user = users[0];
+    const organizations = (await this.organizations.find()).filter(
+      (candidate) => this.getIdentitySettings(candidate).workosOrganizationId === options.providerOrganizationId,
+    );
+    if (organizations.length !== 1) {
+      throw new BadRequestException('Organization requires approved onboarding');
     }
-
-    if (!organization) {
-      organization = await this.createOrganizationForIdentity(
-        normalizedEmail,
-        options.providerOrganizationId || undefined,
-      );
-    } else if (options.providerOrganizationId) {
-      const settings = this.getSettingsRecord(organization);
-      const identity = this.getIdentitySettings(organization);
-      if (identity.workosOrganizationId !== options.providerOrganizationId) {
-        organization.settings = {
-          ...settings,
-          identity: {
-            ...identity,
-            workosOrganizationId: options.providerOrganizationId,
-          },
-        };
-        organization = await this.organizations.save(organization);
-      }
-    }
-
-    let membership = await this.memberships.findOne({
+    const organization = organizations[0];
+    const membership = await this.memberships.findOne({
       where: { organizationId: organization.id, userId: user.id },
     });
-    if (!membership) {
-      const requestedRole =
-        options.requestedRoles?.[0] ||
-        ((await this.memberships.count({
-          where: { organizationId: organization.id },
-        })) === 0
-          ? 'OWNER'
-          : 'ADMIN');
-      membership = await this.memberships.save(
-        this.memberships.create({
-          organizationId: organization.id,
-          userId: user.id,
-          role: requestedRole as any,
-          roles:
-            options.requestedRoles?.length && options.requestedRoles.length > 0
-              ? options.requestedRoles
-              : this.getDefaultMembershipRoles(requestedRole),
-          isDefault: true,
-        }),
-      );
+    if (!membership || !currentMembershipRoles(membership).length) {
+      throw new BadRequestException('Approved organization membership is required');
     }
-
-    return {
-      organization,
-      user,
-      membership,
-    };
+    await assertOrganizationServiceActive(this.organizations.manager, organization.id);
+    // Authentication never creates, rebinds, reactivates, or grants local authority.
+    return { organization, user, membership };
   }
 
   async create(dto: CreateOrganizationDto, actorUserId?: string) {
@@ -550,6 +483,16 @@ export class OrganizationsService {
         ? (currentSettings.identity as Record<string, unknown>)
         : {};
 
+    if (
+      dto.workosOrganizationId !== undefined ||
+      dto.workosConnectionId !== undefined ||
+      dto.domainVerificationStatus !== undefined ||
+      dto.ssoEnforced !== undefined ||
+      dto.mfaEnforced !== undefined
+    ) {
+      throw new BadRequestException('Identity settings are managed by Trovan through WorkOS; approved operator onboarding is required and customer Settings cannot change them');
+    }
+
     organization.settings = {
       ...currentSettings,
       branding: {
@@ -625,24 +568,7 @@ export class OrganizationsService {
           ? { operationalDays: dto.operationalRetentionDays }
           : {}),
       },
-      identity: {
-        ...currentIdentity,
-        ...(dto.workosOrganizationId !== undefined
-          ? { workosOrganizationId: dto.workosOrganizationId.trim() }
-          : {}),
-        ...(dto.workosConnectionId !== undefined
-          ? { workosConnectionId: dto.workosConnectionId.trim() }
-          : {}),
-        ...(dto.domainVerificationStatus !== undefined
-          ? { domainVerificationStatus: dto.domainVerificationStatus }
-          : {}),
-        ...(dto.ssoEnforced !== undefined
-          ? { ssoEnforced: dto.ssoEnforced }
-          : {}),
-        ...(dto.mfaEnforced !== undefined
-          ? { mfaEnforced: dto.mfaEnforced }
-          : {}),
-      },
+      identity: { ...currentIdentity },
     };
 
     await this.organizations.save(organization);

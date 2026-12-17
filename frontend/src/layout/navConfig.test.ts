@@ -1,29 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import { getActiveNavItem, navSections } from './navConfig';
 
-describe('Trovan prototype navigation contract', () => {
-  it('uses the prototype operator module order', () => {
+describe('Trovan approved dashboard navigation contract', () => {
+  it('groups daily work first while preserving every existing module', () => {
     const labels = navSections.flatMap((section) => section.items.map((item) => item.label));
 
     expect(labels).toEqual([
-      'Dashboard',
+      'Today',
+      'Plan routes',
       'Dispatch',
-      'Routing',
       'Jobs',
       'Customers',
       'Drivers',
       'Vehicles',
+      'Reports',
       'Tracking',
       'Proof of Delivery',
       'Exceptions',
-      'Reports',
       'Settings',
       'Academy',
     ]);
   });
 
   it('keeps routing, reports, fleet, POD, and exceptions addressable from the shell', () => {
-    expect(getActiveNavItem('/routing').label).toBe('Routing');
+    expect(getActiveNavItem('/routing').label).toBe('Plan routes');
+    expect(getActiveNavItem('/planning').to).toBe('/routing');
+    expect(getActiveNavItem('/routes').to).toBe('/routing');
+    expect(getActiveNavItem('/route-runs/123').to).toBe('/dispatch');
+    expect(getActiveNavItem('/messages').to).toBe('/dispatch');
+    expect(getActiveNavItem('/billing').to).toBe('/settings');
+    expect(getActiveNavItem('/integrations').to).toBe('/settings');
     expect(getActiveNavItem('/analytics').label).toBe('Reports');
     expect(getActiveNavItem('/vehicles').label).toBe('Vehicles');
     expect(getActiveNavItem('/pod').label).toBe('Proof of Delivery');

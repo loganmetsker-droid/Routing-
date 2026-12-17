@@ -17,6 +17,10 @@ vi.mock('./api.session', () => ({ apiFetch }));
 import {
   batchMoveRoutePlanStops,
   buildPreviewDriverFamiliarityResponse,
+  freshlyCheckedPublishReadiness,
+  getPlanner,
+  getRoutePlanPublishReadiness,
+  publishRoutePlan,
   getRoutePlanDriverFamiliarity,
   insertJobIntoRoutePlan,
 } from './plannerApi';
@@ -24,6 +28,88 @@ import {
 describe('plannerApi planning mutation contracts', () => {
   beforeEach(() => {
     apiFetch.mockReset();
+  });
+
+  const clearReadiness = { ok: true, routePlanId: 'plan-1', ready: true, items: [],
+    total: 0, blockingBlockers: [], decisions: [], summary: { blockerCount: 0, blockingCount: 0, acceptedRiskCount: 0 } };
+  const blocker = { code: 'OPTIMIZER_PROVENANCE_UNVERIFIED', message: 'Road-network evidence is required.',
+    severity: 'blocking', canAcceptRisk: false };
+  const reply = (data: unknown) => apiFetch.mockResolvedValue(new Response(JSON.stringify({ data })));
+
+  it('keeps the complete backend blocker inventory including non-overridable and accepted decisions', async () => {
+    const acceptedDecision = { id: 'decision-1', decision: 'accepted_risk', blockerCode: 'ROUTE_GROUP_WARNING',
+      reason: 'Known synthetic condition.', actorId: 'operator-1', createdAt: '2026-12-10T00:00:00Z' };
+    const accepted = { code: 'ROUTE_GROUP_WARNING', message: 'Group warning.', severity: 'blocking', canAcceptRisk: true, acceptedDecision };
+    reply({ ...clearReadiness, ready: false, items: [blocker, accepted], total: 2, blockingBlockers: [blocker],
+      decisions: [acceptedDecision], summary: { blockerCount: 2, blockingCount: 1, acceptedRiskCount: 1 } });
+    const result = await getRoutePlanPublishReadiness('plan-1');
+    expect(result.blockers).toEqual([blocker, accepted]);
+    expect(result.blockingBlockers).toEqual([blocker]);
+    expect(result.ready).toBe(false);
+    reply({ ...clearReadiness, items: [accepted], total: 1, decisions: [acceptedDecision],
+      summary: { blockerCount: 1, blockingCount: 0, acceptedRiskCount: 1 } });
+    expect((await getRoutePlanPublishReadiness('plan-1')).ready).toBe(true);
+  });
+
+  it.each([
+    { ready: 'false' }, { items: undefined }, { ok: false }, { routePlanId: 'different-plan' },
+    { blockingBlockers: undefined }, { summary: null }, { items: [blocker] },
+    { ready: true, items: [blocker], blockingBlockers: [blocker], summary: { blockerCount: 1, blockingCount: 1, acceptedRiskCount: 0 } },
+  ])('rejects an incomplete, mismatched or contradictory assessment: %j', async (override) => {
+    reply({ ...clearReadiness, ...override });
+    await expect(getRoutePlanPublishReadiness('plan-1')).rejects.toThrow(/could not be verified/i);
+  });
+
+  it('requires a fresh successful refetch for the exact plan, even if cached data was ready', async () => {
+    reply(clearReadiness);
+    const data = await getRoutePlanPublishReadiness('plan-1');
+    expect(freshlyCheckedPublishReadiness('plan-1', { data, isError: false }).ready).toBe(true);
+    expect(() => freshlyCheckedPublishReadiness('plan-1', { data, isError: true })).toThrow(/could not be verified/i);
+    expect(() => freshlyCheckedPublishReadiness('plan-1', { isError: false })).toThrow(/could not be verified/i);
+    expect(() => freshlyCheckedPublishReadiness('different-plan', { data, isError: false })).toThrow(/could not be verified/i);
+  });
+
+  it('reads real driver-familiarity list envelopes without turning missing history into a recommendation', async () => {
+    const row = { groupId: 'group-1', locatedStopCount: 2, status: 'insufficient_driver_history',
+      recommendedDriverId: null, candidates: [] };
+    const metadata = { ok: true, source: 'completed_route_history', routePlanId: 'plan-1', serviceDate: '2030-01-02',
+      lookbackDays: 90, radiusKm: 2, thresholds: { minimumCompletedRoutes: 2, minimumServicedStops: 5 },
+      history: { completedRouteCount: 0, servicedLocatedStopCount: 0, routeLimitReached: false } };
+    reply({ ...metadata, items: [row], total: 1 });
+    expect((await getRoutePlanDriverFamiliarity('plan-1')).recommendations).toEqual([row]);
+    reply({ ...metadata, items: [], total: 0 });
+    expect((await getRoutePlanDriverFamiliarity('plan-1')).recommendations).toEqual([]);
+    reply(metadata);
+    await expect(getRoutePlanDriverFamiliarity('plan-1')).rejects.toThrow(/could not be verified/i);
+    reply({ ...metadata, items: [row], routePlanId: 'other' });
+    await expect(getRoutePlanDriverFamiliarity('plan-1')).rejects.toThrow(/could not be verified/i);
+  });
+
+  it('normalizes a backend-published plan for the workspace', async () => {
+    apiFetch.mockResolvedValue(new Response(JSON.stringify({
+      routePlan: { id: 'plan-1', serviceDate: '2026-08-04', status: 'PUBLISHED', objective: 'balanced' },
+      groups: [],
+      stops: [],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    const result = await getPlanner('2026-08-04');
+
+    expect(result.plan?.status).toBe('published');
+  });
+
+  it('reads a confirmed publish from the production API response envelope', async () => {
+    apiFetch.mockResolvedValue(new Response(JSON.stringify({
+      data: {
+        ok: true,
+        routePlan: { id: 'plan-1', serviceDate: '2026-08-04', status: 'PUBLISHED', objective: 'balanced' },
+        items: [{ id: 'route-1' }],
+        total: 1,
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    const result = await publishRoutePlan('plan-1');
+
+    expect(result).toMatchObject({ ok: true, routePlan: { id: 'plan-1', status: 'PUBLISHED' }, routeRuns: [{ id: 'route-1' }] });
   });
 
   it('posts a job insertion to the selected route-plan group', async () => {
@@ -56,7 +142,7 @@ describe('plannerApi planning mutation contracts', () => {
         body: JSON.stringify({ jobId: 'job-1', targetSequence: 4 }),
       },
     );
-    expect(result.plan).toMatchObject({ id: 'plan-1', status: 'DRAFT' });
+    expect(result.plan).toMatchObject({ id: 'plan-1', status: 'draft' });
     expect(result.groups).toHaveLength(1);
   });
 
@@ -95,7 +181,7 @@ describe('plannerApi planning mutation contracts', () => {
         }),
       },
     );
-    expect(result.plan).toMatchObject({ id: 'plan-1', status: 'DRAFT' });
+    expect(result.plan).toMatchObject({ id: 'plan-1', status: 'draft' });
     expect(result.groups[0]?.id).toBe('group-2');
   });
 

@@ -53,7 +53,7 @@ test.describe('Trovan self-service onboarding', () => {
   test('Owner completes a versioned Academy lesson and sees persisted progress', async ({ page }) => {
     await preparePreviewSession(page, { role: 'owner' });
     await page.goto('/academy');
-    await expect(page.getByRole('heading', { name: /Launch one route day at a time/i })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Academy', exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: /Download launch docket/i })).toHaveAttribute('href', /trovan-customer-launch-docket-v1\.zip/);
 
     await page.getByRole('link', { name: /^Watch video$/ }).first().click();
@@ -61,8 +61,8 @@ test.describe('Trovan self-service onboarding', () => {
     await expect(page.locator('video source')).toHaveAttribute('src', /start-here\.mp4/);
     await expect(page.locator('track[kind="captions"]')).toHaveAttribute('src', /start-here\.vtt/);
     await expect(page.getByRole('button', { name: /0:00 · How customer-led implementation works/i })).toBeVisible();
-    await page.getByRole('button', { name: /0:28 · Champion ownership and team roles/i }).click();
-    await expect.poll(() => page.locator('#training-video').evaluate((video: HTMLVideoElement) => video.currentTime)).toBeGreaterThanOrEqual(28);
+    await page.getByRole('button', { name: /0:22 · Champion ownership and team roles/i }).press('Enter');
+    await expect.poll(() => page.locator('#training-video').evaluate((video: HTMLVideoElement) => video.textTracks[0].activeCues?.[0] && (video.textTracks[0].activeCues[0] as VTTCue).text)).toMatch(/Champion must be an Owner or Admin/);
     await page.getByRole('radio', { name: 'The customer Champion' }).check();
     await page.getByRole('radio', { name: 'One 30-minute readiness review' }).check();
     await page.getByRole('button', { name: /Submit knowledge check/i }).click();
@@ -83,4 +83,39 @@ test.describe('Trovan self-service onboarding', () => {
     const metrics = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth }));
     expect(metrics.scroll).toBeLessThanOrEqual(metrics.client + 1);
   });
+
+  test('written team setup opens the matching video instruction without autoplay', async ({ page }) => {
+    await preparePreviewSession(page, { role: 'owner' });
+    await page.goto('/academy/guide');
+    const team = page.locator('#guide-configure-team');
+    await expect(team.getByText(/Check Invitation records/)).toBeVisible();
+    await team.getByRole('link', { name: 'Watch matching video' }).press('Enter');
+    await expect(page).toHaveURL(/workspace-setup\?procedure=configure-team#training-video/);
+    const video = page.locator('#training-video');
+    await expect.poll(() => video.evaluate((node: HTMLVideoElement) => [Math.floor(node.currentTime), node.paused])).toEqual([40, true]);
+    await expect(video).toBeInViewport();
+    await expect(page.getByRole('button', { name: /Invite users and assign roles/ })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  for (const [lesson, title, phrase, width] of [
+    ['workspace-setup', 'Invite users and assign roles', 'Invite users with the least privileged role', 820],
+    ['route-operations', 'Monitor execution, exceptions, and proof', 'During execution, monitor stop status', 1440],
+    ['driver-quick-start', 'Capture complete proof', 'capture every required proof item', 390],
+    ['go-live', 'Submit signoff and request review', 'submit the final knowledge check', 1440],
+    ['viewer-basics', 'Inspect proof of delivery', 'Use Proof of Delivery', 390],
+  ] as const) {
+    test(`${lesson}: chapter starts with its caption and follows native seeking`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await preparePreviewSession(page, { role: lesson === 'driver-quick-start' ? 'driver' : lesson === 'viewer-basics' ? 'viewer' : 'owner' });
+      await page.goto(lesson === 'driver-quick-start' ? '/driver/help' : `/academy/${lesson}`);
+      const chapter = page.getByRole('button', { name: new RegExp(title) });
+      await chapter.press('Enter');
+      const video = page.locator('#training-video');
+      await expect.poll(() => video.evaluate((node: HTMLVideoElement) =>
+        (node.textTracks[0].activeCues?.[0] as VTTCue | undefined)?.text ?? '')).toContain(phrase);
+      await expect(chapter).toHaveAttribute('aria-pressed', 'true');
+      await video.evaluate((node: HTMLVideoElement) => { node.pause(); node.currentTime = 2; });
+      await expect(page.getByRole('button', { name: /^0:00 ·/ })).toHaveAttribute('aria-pressed', 'true');
+    });
+  }
 });

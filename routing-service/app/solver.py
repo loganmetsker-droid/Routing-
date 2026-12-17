@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from datetime import datetime, timedelta
@@ -11,11 +12,15 @@ from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 from app.matrix import (
     LatLng,
+    MatrixProviderError,
     MatrixResult,
     build_estimated_matrices,
     calculate_distance_km,
     resolve_route_matrices,
 )
+
+MAX_OPTIMIZER_TOTAL_SECONDS = 20.0
+MAX_SOLVER_SEARCH_SECONDS = 10.0
 
 from app.schemas import (
     OptimizeRequest,
@@ -80,6 +85,7 @@ def disjunction_penalty(priority: int, objective: OptimizationObjective) -> int:
 
 def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     started_at = time.perf_counter()
+    deadline = started_at + MAX_OPTIMIZER_TOTAL_SECONDS
     objective = normalize_objective(request.objective)
     empty_matrix = build_estimated_matrices([])
 
@@ -128,7 +134,19 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     )
     routing = pywrapcp.RoutingModel(manager)
 
-    matrix_result = resolve_route_matrices(locations)
+    remaining_seconds = deadline - time.perf_counter()
+    if remaining_seconds <= 0:
+        raise TimeoutError("optimizer deadline exceeded")
+    try:
+        matrix_result = resolve_route_matrices(
+            locations, max_wait_seconds=remaining_seconds
+        )
+    except MatrixProviderError as exc:
+        if time.perf_counter() >= deadline:
+            raise TimeoutError("optimizer deadline exceeded") from exc
+        raise
+    if time.perf_counter() >= deadline:
+        raise TimeoutError("optimizer deadline exceeded")
     distance_matrix = matrix_result.distance_m
     time_matrix = matrix_result.duration_s
     service_seconds = [0] * len(locations)
@@ -158,11 +176,16 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     else:
         routing.SetArcCostEvaluatorOfAllVehicles(time_callback_index)
 
+    shift_ends = [
+        vehicle.start_offset_seconds + 60 * vehicle.max_route_minutes
+        for vehicle in request.vehicles
+    ]
+    horizon = max(shift_ends)
     routing.AddDimension(
         time_callback_index,
         3600,
-        max(vehicle.max_route_minutes for vehicle in request.vehicles) * 60,
-        True,
+        horizon,
+        False,  # fix each start to its own scheduled departure below
         "Time",
     )
     time_dimension = routing.GetDimensionOrDie("Time")
@@ -180,9 +203,10 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     distance_dimension = routing.GetDimensionOrDie("Distance")
 
     for vehicle_idx, vehicle in enumerate(request.vehicles):
-        time_dimension.CumulVar(routing.End(vehicle_idx)).SetMax(
-            max(0, vehicle.max_route_minutes * 60)
+        time_dimension.CumulVar(routing.Start(vehicle_idx)).SetValue(
+            vehicle.start_offset_seconds
         )
+        time_dimension.CumulVar(routing.End(vehicle_idx)).SetMax(shift_ends[vehicle_idx])
 
     if objective == "speed":
         time_dimension.SetGlobalSpanCostCoefficient(20)
@@ -255,18 +279,22 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     for stop_idx, stop in enumerate(request.stops):
         index = manager.NodeToIndex(num_vehicles + stop_idx)
         start_window = (
-            int((stop.tw_start - planning_epoch).total_seconds())
+            math.ceil((stop.tw_start - planning_epoch).total_seconds())
             if stop.tw_start
             else 0
         )
         end_window = (
-            int((stop.tw_end - planning_epoch).total_seconds())
+            math.floor((stop.tw_end - planning_epoch).total_seconds())
             if stop.tw_end
-            else 24 * 3600
+            else horizon
         )
-        if end_window < start_window:
-            end_window = start_window
-        time_dimension.CumulVar(index).SetRange(start_window, end_window)
+        lower, upper = max(0, start_window), min(horizon, end_window)
+        if lower > upper:
+            # A wholly missed/out-of-horizon window makes this optional stop
+            # unserviceable, not the entire constraint model unsatisfiable.
+            routing.solver().Add(routing.ActiveVar(index) == 0)
+        else:
+            time_dimension.CumulVar(index).SetRange(lower, upper)
 
         penalty = disjunction_penalty(stop.priority, objective)
         routing.AddDisjunction([index], penalty)
@@ -275,7 +303,12 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
         allowed_vehicle_ids = list(stop.allowed_vehicle_ids or [])
         if stop.locked_vehicle_id:
             has_explicit_vehicle_eligibility = True
-            allowed_vehicle_ids = [stop.locked_vehicle_id]
+            allowed_vehicle_ids = (
+                [stop.locked_vehicle_id]
+                if stop.allowed_vehicle_ids is None
+                or stop.locked_vehicle_id in stop.allowed_vehicle_ids
+                else []
+            )
         if has_explicit_vehicle_eligibility and not allowed_vehicle_ids:
             routing.solver().Add(routing.ActiveVar(index) == 0)
         elif allowed_vehicle_ids:
@@ -286,6 +319,8 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
             ]
             if allowed_vehicle_indexes:
                 routing.SetAllowedVehiclesForIndex(allowed_vehicle_indexes, index)
+            else:
+                routing.solver().Add(routing.ActiveVar(index) == 0)
         if stop.sequence_constraint == "first":
             stop_sequence_dimension.CumulVar(index).SetValue(1)
         elif stop.sequence_constraint == "last":
@@ -312,7 +347,12 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
     search_parameters.local_search_metaheuristic = (
         routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
     )
-    search_parameters.time_limit.seconds = 10
+    remaining_ms = int((deadline - time.perf_counter()) * 1000)
+    if remaining_ms <= 0:
+        raise TimeoutError("optimizer deadline exceeded")
+    search_parameters.time_limit.FromMilliseconds(
+        min(int(MAX_SOLVER_SEARCH_SECONDS * 1000), remaining_ms)
+    )
 
     solution = routing.SolveWithParameters(search_parameters)
     if not solution:
@@ -355,10 +395,12 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
             ]
             index = next_index
 
-        total_duration_s = solution.Value(time_dimension.CumulVar(routing.End(vehicle_idx)))
+        start_offset = solution.Value(time_dimension.CumulVar(routing.Start(vehicle_idx)))
+        total_duration_s = solution.Value(time_dimension.CumulVar(routing.End(vehicle_idx))) - start_offset
         routes.append(
             RouteOutput(
                 vehicle_id=vehicle.id,
+                start_offset_seconds=start_offset,
                 ordered_stops=ordered_stops,
                 total_distance_m=float(total_distance_m),
                 total_duration_s=float(total_duration_s),

@@ -185,18 +185,20 @@ select_backend_port() {
   LOCAL_BACKEND_URL="http://127.0.0.1:${BACKEND_PORT}"
   LAN_BACKEND_URL="http://${PUBLIC_HOST}:${BACKEND_PORT}"
   BACKEND_URL="$LAN_BACKEND_URL"
-  export HOST="${HOST:-0.0.0.0}"
+  if [[ "$LAN_EXPOSE" == "1" ]]; then
+    export HOST="${HOST:-0.0.0.0}"
+  else
+    export HOST="127.0.0.1"
+  fi
   export PORT="$BACKEND_PORT"
   export BACKEND_PORT
 }
 
 normalize_frontend_env() {
-  if [[ -z "$FRONTEND_BIND_HOST" ]]; then
-    if [[ "$LAN_EXPOSE" == "1" ]]; then
-      FRONTEND_BIND_HOST="0.0.0.0"
-    else
-      FRONTEND_BIND_HOST="127.0.0.1"
-    fi
+  if [[ "$LAN_EXPOSE" != "1" ]]; then
+    FRONTEND_BIND_HOST="127.0.0.1"
+  elif [[ -z "$FRONTEND_BIND_HOST" ]]; then
+    FRONTEND_BIND_HOST="0.0.0.0"
   fi
 
   LOCAL_FRONTEND_URL="http://127.0.0.1:${FRONTEND_PORT}"
@@ -221,34 +223,28 @@ normalize_frontend_env() {
 normalize_database_env() {
   local configured_host="${DATABASE_HOST:-${DB_HOST:-localhost}}"
   local configured_port="${DATABASE_PORT:-${DB_PORT:-5432}}"
+  local explicit_endpoint=0
 
   if [[ -n "${DATABASE_URL:-}" ]]; then
-    configured_host="$("$NODE_BIN" -e "const u=new URL(process.argv[1]);console.log(u.hostname)" "$DATABASE_URL" 2>/dev/null || echo "localhost")"
-    configured_port="$("$NODE_BIN" -e "const u=new URL(process.argv[1]);console.log(u.port||'5432')" "$DATABASE_URL" 2>/dev/null || echo "5432")"
+    explicit_endpoint=1
+    configured_host="$("$NODE_BIN" -e "const u=new URL(process.argv[1]);if(!['postgres:','postgresql:'].includes(u.protocol)||!u.hostname)process.exit(1);console.log(u.hostname)" "$DATABASE_URL" 2>/dev/null)" || return 1
+    configured_port="$("$NODE_BIN" -e "const u=new URL(process.argv[1]);console.log(u.port||'5432')" "$DATABASE_URL" 2>/dev/null)" || return 1
+  elif [[ -n "${DATABASE_HOST:-}" || -n "${DB_HOST:-}" || -n "${DATABASE_PORT:-}" || -n "${DB_PORT:-}" ]]; then
+    explicit_endpoint=1
   fi
 
   if tcp_check "$configured_host" "$configured_port"; then
     return 0
   fi
 
-  for fallback_host in 127.0.0.1 localhost; do
-    if tcp_check "$fallback_host" 5432; then
-      log "Configured database endpoint ${configured_host}:${configured_port} is unavailable; falling back to ${fallback_host}:5432."
-      if [[ -n "${DATABASE_URL:-}" ]]; then
-        DATABASE_URL="$("$NODE_BIN" -e "
-const url = new URL(process.argv[1]);
-url.hostname = process.argv[2];
-url.port = process.argv[3];
-console.log(url.toString());
-" "$DATABASE_URL" "$fallback_host" "5432")"
-        export DATABASE_URL
-      else
-        export DATABASE_HOST="$fallback_host"
-        export DATABASE_PORT="5432"
-      fi
-      return 0
-    fi
-  done
+  # Never send credentials for an explicitly selected database to another host.
+  if [[ "$explicit_endpoint" == "1" ]]; then return 1; fi
+  if tcp_check 127.0.0.1 5432; then
+    log "Default localhost database endpoint is unavailable; using 127.0.0.1:5432."
+    export DATABASE_HOST="127.0.0.1"
+    export DATABASE_PORT="5432"
+    return 0
+  fi
 
   return 1
 }
@@ -261,19 +257,20 @@ detect_public_host
 select_backend_port
 normalize_frontend_env
 log "Frontend bind host: ${FRONTEND_BIND_HOST}"
+log "Backend bind host: ${HOST}"
 log "Public frontend URL: ${LAN_FRONTEND_URL}"
 log "Public backend URL: ${LAN_BACKEND_URL}"
 
 DB_SOURCE="fallback-defaults"
 if [[ -n "${DATABASE_URL:-}" ]]; then
   DB_SOURCE="DATABASE_URL"
-elif [[ -n "${DATABASE_HOST:-}" || -n "${DB_HOST:-}" ]]; then
-  DB_SOURCE="DATABASE_HOST/DB_HOST"
+elif [[ -n "${DATABASE_HOST:-}" || -n "${DB_HOST:-}" || -n "${DATABASE_PORT:-}" || -n "${DB_PORT:-}" ]]; then
+  DB_SOURCE="DATABASE_HOST/DB_HOST/PORT"
 fi
 log "DB source: $DB_SOURCE"
 
 if ! normalize_database_env; then
-  msg="Database unavailable at configured endpoint and no reachable fallback was found."
+  msg="Database unavailable at the configured endpoint. Check PostgreSQL and the database configuration."
   log "$msg"
   write_error "db_unavailable" "$msg"
   exit 12

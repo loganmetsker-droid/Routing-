@@ -1,4 +1,4 @@
-import { validateRerouteOverride } from './reroute-override';
+import { resolveAuthenticatedOverrideIdentity, validateRerouteOverride } from './reroute-override';
 
 describe('reroute override validation', () => {
   it('allows non-override flow', () => {
@@ -27,6 +27,30 @@ describe('reroute override validation', () => {
         overrideActorRole: 'admin',
       }),
     ).not.toThrow();
+  });
+
+  it('gives OWNER the same hard-constraint override authority as ADMIN', () => {
+    expect(() => validateRerouteOverride({
+      overrideRequested: true,
+      overrideReason: 'Owner accepts the documented operational constraint',
+      overrideActorRole: 'owner',
+      blockedReasonCodes: ['CAPACITY_WEIGHT_EXCEEDED'],
+    })).not.toThrow();
+  });
+
+  it('derives override identity only from the authenticated principal', () => {
+    expect(resolveAuthenticatedOverrideIdentity({
+      userId: 'real-owner-id',
+      email: 'owner@example.test',
+      roles: ['OWNER'],
+    })).toEqual({
+      role: 'owner', actor: 'owner@example.test', actorUserId: 'real-owner-id',
+    });
+    expect(resolveAuthenticatedOverrideIdentity({
+      userId: 'real-dispatcher-id', roles: ['DISPATCHER'],
+    })).toEqual({
+      role: 'dispatcher', actor: 'real-dispatcher-id', actorUserId: 'real-dispatcher-id',
+    });
   });
 
   it('denies viewer override role', () => {

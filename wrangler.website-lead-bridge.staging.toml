@@ -1,0 +1,25 @@
+# Dedicated staging-only Worker. Cloudflare Access must be configured and
+# verified before assigning the custom domain. No deploy automation here.
+name = "trytrovan-lead-bridge-staging"
+main = "./workers/website-lead-bridge.mjs"
+compatibility_date = "2026-05-14"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "intake-bridge-stage.trytrovan.com"
+custom_domain = true
+
+[vars]
+WEBSITE_LEAD_BRIDGE_ENV = "staging"
+WEBSITE_LEAD_BRIDGE_INERT = "true"
+
+# WEBSITE_LEAD_BRIDGE_SECRET is provisioned separately as a staging secret.
+[[d1_databases]]
+binding = "LEADS_DB"
+database_name = "trovan-leads-staging"
+database_id = "5e4e4c7b-5782-429f-bd9e-d3f9fd2b5998"
+
+[version_metadata]
+binding = "WORKER_VERSION_METADATA"

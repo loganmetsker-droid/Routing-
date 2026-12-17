@@ -1,0 +1,109 @@
+name: I03 Protected Staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Approved staging-only operation (never sends email)
+        type: choice
+        required: true
+        options:
+          - verify-edge
+          - deploy-inert-bridge
+        default: verify-edge
+      release_sha:
+        description: Full reviewed main commit SHA
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  i03:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: staging
+    concurrency:
+      group: trovan-release-staging
+      cancel-in-progress: false
+    timeout-minutes: 10
+    env:
+      RELEASE_TARGET: staging
+      TROVAN_RELEASE_TARGET: staging
+      RELEASE_SHA: ${{ inputs.release_sha }}
+      I03_APPROVED_RELEASE_SHA: ${{ vars.I03_APPROVED_RELEASE_SHA }}
+
+    steps:
+      - name: Require approved I03 operation and SHA
+        env:
+          OPERATION: ${{ inputs.operation }}
+          APPROVED_OPERATION: ${{ vars.I03_APPROVED_OPERATION }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 1
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ && "$RELEASE_SHA" == "$I03_APPROVED_RELEASE_SHA" ]] || exit 1
+          [[ "$OPERATION" == "$APPROVED_OPERATION" ]] || exit 1
+          case "$OPERATION" in verify-edge|deploy-inert-bridge) ;; *) exit 1 ;; esac
+
+      - name: Checkout protected main for provenance
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify reviewed SHA and native staging approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/verify-release-sha-provenance.mjs || exit 1
+          node scripts/verify-release-approval.mjs
+
+      - name: Checkout exact approved SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_sha }}
+          persist-credentials: false
+
+      - name: Check exact checkout and workflow contracts
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA" || exit 1
+          node --test scripts/i03-staging-workflow.test.mjs scripts/i03-staging-check.test.mjs
+
+      - name: Deploy only the inert version of the approved staging bridge
+        if: inputs.operation == 'deploy-inert-bridge'
+        env:
+          I03_CLOUDFLARE_ACCOUNT_ID: ${{ vars.I03_CLOUDFLARE_ACCOUNT_ID }}
+          I03_BRIDGE_ZONE_ID: ${{ vars.I03_BRIDGE_ZONE_ID }}
+          I03_BRIDGE_ACCESS_APP_ID: ${{ vars.I03_BRIDGE_ACCESS_APP_ID }}
+          I03_BRIDGE_SERVICE_TOKEN_ID: ${{ vars.I03_BRIDGE_SERVICE_TOKEN_ID }}
+          I03_BRIDGE_BASELINE_VERSION_ID: ${{ vars.I03_BRIDGE_BASELINE_VERSION_ID }}
+          I03_CLOUDFLARE_READ_TOKEN: ${{ secrets.I03_CLOUDFLARE_READ_TOKEN }}
+          I03_CLOUDFLARE_BRIDGE_DEPLOY_TOKEN: ${{ secrets.I03_CLOUDFLARE_BRIDGE_DEPLOY_TOKEN }}
+        run: node scripts/i03-deploy-inert-bridge.mjs
+
+      - name: Retain sanitized bridge version and rollback evidence
+        if: always() && inputs.operation == 'deploy-inert-bridge'
+        uses: actions/upload-artifact@v4
+        with:
+          name: i03-staging-bridge-evidence
+          path: ${{ runner.temp }}/i03-bridge-evidence.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Verify staging edges with GET only
+        if: inputs.operation == 'verify-edge'
+        env:
+          STAGING_BACKEND_URL: ${{ vars.BACKEND_URL }}
+          I03_APPROVED_BACKEND_ORIGIN: ${{ vars.I03_APPROVED_BACKEND_ORIGIN }}
+          TROVAN_STAGING_ACCESS_ORIGINS: ${{ vars.TROVAN_STAGING_ACCESS_ORIGINS }}
+          TROVAN_STAGING_ACCESS_CLIENT_ID: ${{ secrets.TROVAN_STAGING_ACCESS_CLIENT_ID }}
+          TROVAN_STAGING_ACCESS_CLIENT_SECRET: ${{ secrets.TROVAN_STAGING_ACCESS_CLIENT_SECRET }}
+        run: node scripts/i03-staging-check.mjs --probe-edge

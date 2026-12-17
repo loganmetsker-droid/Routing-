@@ -125,9 +125,13 @@ def validate_matrix_config() -> None:
         raise MatrixProviderError(
             "The public OSRM demo service is not permitted for hosted optimization"
         )
+    if os.getenv("ROUTING_MATRIX_ALLOW_FALLBACK", "false").strip().lower() in {"1", "true", "yes"}:
+        raise MatrixProviderError("Estimated matrix fallback is not permitted in hosted environments")
 
 
-def fetch_osrm_matrix(locations: List[LatLng], *, session=requests) -> MatrixResult:
+def fetch_osrm_matrix(
+    locations: List[LatLng], *, session=requests, max_wait_seconds: float | None = None
+) -> MatrixResult:
     base_url = os.getenv("ROUTING_MATRIX_BASE_URL", "").strip().rstrip("/")
     if not base_url:
         raise MatrixProviderError("ROUTING_MATRIX_BASE_URL is not configured")
@@ -147,6 +151,10 @@ def fetch_osrm_matrix(locations: List[LatLng], *, session=requests) -> MatrixRes
     except ValueError as exc:
         raise MatrixProviderError("ROUTING_MATRIX_TIMEOUT_SECONDS is invalid") from exc
     timeout_seconds = max(1.0, min(configured_timeout, 30.0))
+    if max_wait_seconds is not None:
+        if not math.isfinite(max_wait_seconds) or max_wait_seconds <= 0:
+            raise MatrixProviderError("optimization deadline exceeded")
+        timeout_seconds = min(timeout_seconds, max_wait_seconds)
 
     try:
         response = session.get(
@@ -164,24 +172,63 @@ def fetch_osrm_matrix(locations: List[LatLng], *, session=requests) -> MatrixRes
         raise MatrixProviderError("Road-matrix provider returned an invalid response")
 
     size = len(locations)
+    distances = _validated_matrix(payload.get("distances"), size, "distance")
+    durations = _validated_matrix(payload.get("durations"), size, "duration")
+    for origin_index, origin in enumerate(locations):
+        for destination_index, destination in enumerate(locations):
+            if origin_index != destination_index and origin != destination and (
+                distances[origin_index][destination_index] <= 0
+                or durations[origin_index][destination_index] <= 0
+            ):
+                raise MatrixProviderError("Road-matrix provider returned zero travel between distinct points")
     return MatrixResult(
-        distance_m=_validated_matrix(payload.get("distances"), size, "distance"),
-        duration_s=_validated_matrix(payload.get("durations"), size, "duration"),
+        distance_m=distances,
+        duration_s=durations,
         provider=os.getenv("ROUTING_MATRIX_PROVIDER_LABEL", "osrm").strip() or "osrm",
         mode="road_network",
         fallback_used=False,
     )
 
 
-def resolve_route_matrices(locations: List[LatLng], *, session=requests) -> MatrixResult:
+def probe_road_matrix(*, session=requests) -> MatrixResult:
+    """Verify the configured OSRM service can return a real two-point table."""
+    if os.getenv("ROUTING_MATRIX_PROVIDER", "estimated").strip().lower() != "osrm":
+        raise MatrixProviderError("Road-matrix probe requires the OSRM provider")
+    raw = os.getenv("ROUTING_MATRIX_PROBE_COORDINATES", "").strip()
+    points = raw.split(";")
+    if len(points) != 2:
+        raise MatrixProviderError("Two road-matrix probe coordinates are required")
+    locations: List[LatLng] = []
+    for point in points:
+        pair = point.split(",")
+        try:
+            latitude, longitude = (float(value.strip()) for value in pair)
+        except (ValueError, TypeError) as exc:
+            raise MatrixProviderError("Road-matrix probe coordinates are invalid") from exc
+        if not (math.isfinite(latitude) and math.isfinite(longitude)
+                and -90 <= latitude <= 90 and -180 <= longitude <= 180):
+            raise MatrixProviderError("Road-matrix probe coordinates are invalid")
+        locations.append((latitude, longitude))
+    if locations[0] == locations[1]:
+        raise MatrixProviderError("Road-matrix probe points must be distinct")
+    result = fetch_osrm_matrix(locations, session=session)
+    if result.distance_m[0][1] <= 0 or result.duration_s[0][1] <= 0:
+        raise MatrixProviderError("Road-matrix probe returned no travel between points")
+    return result
+
+
+def resolve_route_matrices(
+    locations: List[LatLng], *, session=requests, max_wait_seconds: float | None = None
+) -> MatrixResult:
     provider = os.getenv("ROUTING_MATRIX_PROVIDER", "estimated").strip().lower()
     if provider == "osrm":
         try:
-            return fetch_osrm_matrix(locations, session=session)
+            return fetch_osrm_matrix(
+                locations, session=session, max_wait_seconds=max_wait_seconds
+            )
         except MatrixProviderError:
-            allow_fallback = os.getenv(
-                "ROUTING_MATRIX_ALLOW_FALLBACK",
-                "false" if is_hosted_environment() else "true",
+            allow_fallback = not is_hosted_environment() and os.getenv(
+                "ROUTING_MATRIX_ALLOW_FALLBACK", "true"
             ).strip().lower() in {"1", "true", "yes"}
             if not allow_fallback:
                 raise

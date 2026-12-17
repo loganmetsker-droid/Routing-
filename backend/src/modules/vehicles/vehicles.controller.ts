@@ -1,3 +1,4 @@
+import { Roles } from '../../common/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -34,11 +35,13 @@ type AuthenticatedRequest = {
 
 @ApiTags('vehicles')
 @ApiBearerAuth('JWT-auth')
+@Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
 @Controller('vehicles')
 export class VehiclesController {
   constructor(private readonly vehiclesService: VehiclesService) {}
 
   @Post()
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Create a new vehicle' })
   @ApiResponse({
     status: 201,
@@ -118,6 +121,7 @@ export class VehiclesController {
   }
 
   @Put(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Update a vehicle' })
   @ApiParam({ name: 'id', description: 'Vehicle UUID' })
   @ApiResponse({
@@ -140,6 +144,7 @@ export class VehiclesController {
   }
 
   @Patch(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @ApiOperation({ summary: 'Partially update a vehicle' })
   @ApiParam({ name: 'id', description: 'Vehicle UUID' })
   @ApiResponse({
@@ -162,6 +167,7 @@ export class VehiclesController {
   }
 
   @Delete(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Delete a vehicle' })
   @ApiParam({ name: 'id', description: 'Vehicle UUID' })

@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { getMissingProofStorageConfig, getProofStorageMode } from './proof-storage-config.util';
 
 type WorkerRunState = 'idle' | 'running' | 'failed';
 
@@ -77,20 +78,13 @@ export class RuntimeStatusService {
     const queueConfigured = Boolean(process.env.REDIS_URL || process.env.REDIS_HOST);
     const queueRequired = String(process.env.QUEUE_REQUIRED || 'false') === 'true';
     const schedulerEnabled = String(process.env.ENABLE_SCHEDULER || '0') === '1';
-    const storageMode = process.env.STORAGE_MODE || 'local';
+    const storageMode = getProofStorageMode() || 'unconfigured';
     const optimizationMode = process.env.OPTIMIZATION_MODE || (schedulerEnabled ? 'embedded' : 'manual');
     const authMode =
       process.env.AUTH_PROVIDER ||
       (process.env.NODE_ENV === 'development' ? 'local-admin-jwt' : 'jwt');
     const workerMode = schedulerEnabled ? 'embedded' : 'disabled';
-    const storageConfigured =
-      storageMode === 'local' ||
-      Boolean(
-        process.env.R2_BUCKET &&
-          process.env.R2_ACCESS_KEY_ID &&
-          process.env.R2_SECRET_ACCESS_KEY &&
-          process.env.R2_ENDPOINT,
-      );
+    const storageConfigured = getMissingProofStorageConfig().length === 0;
 
     return {
       startedAt: this.startedAt,

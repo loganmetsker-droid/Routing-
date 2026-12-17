@@ -12,6 +12,9 @@ import { OrganizationMembership } from '../organizations/entities/organization-m
 import { OrganizationsModule } from '../organizations/organizations.module';
 import { AuthSession } from './entities/auth-session.entity';
 import { WorkosModule } from '../../common/integrations/workos.module';
+import { WorkosRevocation } from './entities/workos-revocation.entity';
+import { WorkosWebhookController } from './workos-webhook.controller';
+import { PlatformOperatorGuard } from '../marketing-leads/platform-operator.guard';
 
 /**
  * Auth Module
@@ -25,6 +28,7 @@ import { WorkosModule } from '../../common/integrations/workos.module';
       AppUser,
       OrganizationMembership,
       AuthSession,
+      WorkosRevocation,
     ]),
     OrganizationsModule,
     WorkosModule,
@@ -46,8 +50,8 @@ import { WorkosModule } from '../../common/integrations/workos.module';
       },
     }),
   ],
-  controllers: [AuthController],
-  providers: [AuthService, JwtStrategy],
+  controllers: [AuthController, WorkosWebhookController],
+  providers: [AuthService, JwtStrategy, PlatformOperatorGuard],
   exports: [AuthService, JwtModule, PassportModule, TypeOrmModule],
 })
 export class AuthModule {}

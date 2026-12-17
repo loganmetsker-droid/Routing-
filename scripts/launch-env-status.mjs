@@ -5,10 +5,15 @@ const groups = {
   staging: {
     allOf: [
       'STAGING_FRONTEND_URL',
+      'STAFF_FRONTEND_URL',
       'STAGING_BACKEND_URL',
       'STAGING_ROUTING_SERVICE_URL',
       'STAGING_AUTH_TOKEN',
+      'STAGING_OPERATOR_AUTH_TOKEN',
       'STAGING_SECOND_ORG_AUTH_TOKEN',
+      'STAGING_FIXTURE_PRIMARY_ORG_ID',
+      'STAGING_FIXTURE_SECOND_ORG_ID',
+      'STAGING_FIXTURE_STAFF_ORG_ID',
       'STAGING_DRIVER_AUTH_TOKEN',
       'METRICS_TOKEN',
     ],
@@ -17,6 +22,10 @@ const groups = {
     allOf: [
       'WORKOS_TEST_EMAIL',
       'WORKOS_TEST_PASSWORD',
+      'WORKOS_TEST_AUTH_ORIGIN',
+      'STAFF_WORKOS_TEST_EMAIL',
+      'STAFF_WORKOS_TEST_PASSWORD',
+      'STAFF_WORKOS_TEST_AUTH_ORIGIN',
       'STAGING_EXPIRED_AUTH_TOKEN',
     ],
   },
@@ -26,6 +35,13 @@ const groups = {
       'WORKOS_API_KEY',
       'WORKOS_REDIRECT_URI',
       'WORKOS_LOGOUT_REDIRECT_URI',
+      'STAFF_WORKOS_CLIENT_ID',
+      'STAFF_WORKOS_API_KEY',
+      'STAFF_WORKOS_REDIRECT_URI',
+      'STAFF_WORKOS_LOGOUT_REDIRECT_URI',
+      'WORKOS_WEBHOOK_SECRET',
+      'TROVAN_OPERATOR_ORGANIZATION_ID',
+      'TROVAN_OPERATOR_WORKOS_USER_IDS',
     ],
   },
   routingProvider: {
@@ -38,7 +54,7 @@ const groups = {
     ],
   },
   geocodingProvider: {
-    allOf: ['GEOCODING_PROVIDER', 'GEOCODING_API_KEY'],
+    allOf: ['GEOCODING_PROVIDER', 'GEOCODING_API_KEY', 'GEOCODING_PERMANENT_ENABLED', 'GEOCODING_MONTHLY_REQUEST_LIMIT'],
   },
   errorMonitoring: {
     allOf: [
@@ -62,6 +78,9 @@ const groups = {
   },
   webhookSmoke: {
     allOf: ['STAGING_WEBHOOK_RECEIVER_URL'],
+  },
+  stageCallbackBoundary: {
+    allOf: ['TROVAN_STAGING_CALLBACK_ORIGIN'],
   },
   emailSmoke: {
     allOf: [

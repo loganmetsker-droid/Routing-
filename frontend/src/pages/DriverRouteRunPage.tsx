@@ -42,9 +42,11 @@ import {
 } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import { useParams } from '../router';
+import { useCurrentOrganizationQuery } from '../services/organizationsApi';
+import { resolvePodTimezone } from './podPresentation';
+import { isRouteClosed, isStopClosed, readableStatus, routeClock, routeHeading } from '../features/dispatch/utils/routeStopPresentation';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
-import { TopoShellBackground } from '../components/TopoShellBackground';
 import LoadingState from '../components/ui/LoadingState';
 import {
   getRouteRunsErrorMessage,
@@ -57,12 +59,13 @@ import {
   useRouteRunMessagesQuery,
   useRouteRunStopMutation,
 } from '../features/dispatch/api/routeRunsApi';
+import { appendSignaturePoint, isValidSignatureProofMetadata, parseSignatureStrokes, startSignatureStroke } from '../features/dispatch/signatureProof';
 import { sendDriverTelemetry } from '../services/trackingApi';
-import { trovanColors } from '../theme/designTokens';
+import { fleetDesk } from '../theme/operationalTheme';
 
 type SignaturePoint = { x: number; y: number };
 type SignatureStroke = SignaturePoint[];
-type ProofRequirement = 'required' | 'optional' | 'not_required';
+type ProofRequirement = 'required' | 'optional' | 'not_required' | 'unknown';
 
 function statusTone(status: string): 'default' | 'success' | 'warning' | 'danger' | 'info' {
   const normalized = String(status || '').toLowerCase();
@@ -78,25 +81,9 @@ function statusChipColor(status: string): 'default' | 'success' | 'warning' | 'e
   return tone === 'danger' ? 'error' : tone;
 }
 
-function isStopClosed(status: string) {
-  return ['SERVICED', 'FAILED', 'SKIPPED'].includes(String(status || '').toUpperCase());
-}
-
 function hasStopArrived(stop?: RouteRunStopRecord | null) {
   if (!stop) return false;
   return Boolean(stop.actualArrival) || String(stop.status).toUpperCase() === 'ARRIVED';
-}
-
-function formatWhen(value?: string | null) {
-  if (!value) return 'Pending';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString([], {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
 }
 
 function buildMapUrl(stop?: RouteRunStopRecord | null) {
@@ -111,10 +98,11 @@ function buildMapUrl(stop?: RouteRunStopRecord | null) {
 function getRequirementLabel(requirement: ProofRequirement) {
   if (requirement === 'required') return 'Required';
   if (requirement === 'optional') return 'Ask driver';
+  if (requirement === 'unknown') return 'Unknown';
   return 'Not needed';
 }
 
-function getSignaturePreview(proof: ProofArtifactRecord) {
+function getSignaturePreview(proof: ProofArtifactRecord, formatWhen: ReturnType<typeof routeClock>['when']) {
   const metadata = proof.metadata || {};
   const signerName = typeof metadata.signerName === 'string' ? metadata.signerName : 'Signature';
   const capturedAt = typeof metadata.capturedAt === 'string' ? metadata.capturedAt : proof.createdAt;
@@ -142,17 +130,19 @@ const driverSecondaryButtonSx = {
 const driverIconButtonSx = {
   width: 44,
   height: 44,
-  color: '#fff',
-  border: '1px solid rgba(255,255,255,0.12)',
-  bgcolor: 'rgba(255,255,255,0.035)',
+  color: 'text.primary',
+  border: '1px solid', borderColor: 'divider',
+  bgcolor: 'background.paper',
   '&:hover': {
-    bgcolor: 'rgba(255,255,255,0.08)',
+    bgcolor: 'action.hover',
   },
 } as const;
 
 function SignatureCapture({
   onAccept,
+  busy,
 }: {
+  busy: boolean;
   onAccept: (payload: {
     signerName: string;
     strokes: Array<Array<{ x: number; y: number }>>;
@@ -162,6 +152,7 @@ function SignatureCapture({
   const drawingRef = useRef(false);
   const [strokes, setStrokes] = useState<SignatureStroke[]>([]);
   const [signerName, setSignerName] = useState('');
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
 
   const getPoint = (event: PointerEvent<HTMLCanvasElement>): SignaturePoint => {
     const canvas = canvasRef.current;
@@ -190,13 +181,19 @@ function SignatureCapture({
     const canvas = canvasRef.current;
     canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
     setStrokes([]);
+    setCaptureNotice(null);
   };
 
   const start = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (strokes.length >= 64) {
+      setCaptureNotice('Maximum stroke count reached. Accept this signature or clear it and sign again.');
+      return;
+    }
     event.currentTarget.setPointerCapture(event.pointerId);
     drawingRef.current = true;
     const point = getPoint(event);
-    setStrokes((current) => [...current, [point]]);
+    setCaptureNotice(null);
+    setStrokes((current) => startSignatureStroke(current, point));
   };
 
   const move = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -207,8 +204,7 @@ function SignatureCapture({
       const active = next[next.length - 1] || [];
       const previous = active[active.length - 1];
       if (previous) drawLine(previous, point);
-      next[next.length - 1] = [...active, point];
-      return next;
+      return appendSignaturePoint(next, point);
     });
   };
 
@@ -216,15 +212,19 @@ function SignatureCapture({
     drawingRef.current = false;
   };
 
+  const normalizedStrokes = strokes.map((stroke) =>
+    stroke.map((point) => ({
+      x: Number(Math.min(1, Math.max(0, point.x / 600)).toFixed(4)),
+      y: Number(Math.min(1, Math.max(0, point.y / 220)).toFixed(4)),
+    })),
+  );
+  const validStrokes = parseSignatureStrokes(normalizedStrokes);
+
   const accept = () => {
+    if (!validStrokes) return;
     onAccept({
       signerName: signerName.trim(),
-      strokes: strokes.map((stroke) =>
-        stroke.map((point) => ({
-          x: Number((point.x / 600).toFixed(4)),
-          y: Number((point.y / 220).toFixed(4)),
-        })),
-      ),
+      strokes: validStrokes,
     });
   };
 
@@ -234,6 +234,7 @@ function SignatureCapture({
         label="Signer name"
         value={signerName}
         onChange={(event) => setSignerName(event.target.value)}
+        inputProps={{ maxLength: 200 }}
         fullWidth
         autoFocus
       />
@@ -256,15 +257,21 @@ function SignatureCapture({
           touchAction: 'none',
         }}
       />
+      {captureNotice && <Typography variant="caption" color="error">{captureNotice}</Typography>}
+      {strokes.length > 0 && !validStrokes && !captureNotice && (
+        <Typography variant="caption" color="text.secondary">
+          Draw a continuous signature before accepting it.
+        </Typography>
+      )}
       <Stack direction="row" spacing={1}>
-        <Button variant="outlined" onClick={clear} fullWidth sx={driverSecondaryButtonSx}>
+        <Button variant="outlined" onClick={clear} disabled={busy} fullWidth sx={driverSecondaryButtonSx}>
           Clear
         </Button>
         <Button
           variant="contained"
           onClick={accept}
           fullWidth
-          disabled={!signerName.trim() || strokes.length === 0}
+          disabled={busy || !signerName.trim() || signerName.trim().length > 200 || !validStrokes}
           sx={driverSecondaryButtonSx}
         >
           Accept signature
@@ -278,6 +285,9 @@ export default function DriverRouteRunPage() {
   const { id = '' } = useParams();
   const routeRunQuery = useRouteRunDetailQuery(id);
   const messagesQuery = useRouteRunMessagesQuery(id);
+  const organization = useCurrentOrganizationQuery();
+  const { timeZone } = resolvePodTimezone(organization.data?.serviceTimezone);
+  const { when: formatWhen } = useMemo(() => routeClock(timeZone), [timeZone]);
   const stopMutation = useRouteRunStopMutation();
   const createMessageMutation = useCreateRouteRunMessageMutation();
   const markMessagesReadMutation = useMarkRouteRunMessagesReadMutation();
@@ -302,7 +312,20 @@ export default function DriverRouteRunPage() {
     [detail?.stops],
   );
   const completedStops = orderedStops.filter((stop) => isStopClosed(stop.status)).length;
-  const nextStop = orderedStops.find((stop) => !isStopClosed(stop.status)) || null;
+  const routeStatus = routeRun?.status.toLowerCase();
+  const terminalRoute = isRouteClosed(routeStatus || '');
+  const started = routeStatus === 'in_progress';
+  const paused = stopMutation.isPaused || createMessageMutation.isPaused;
+  const syncing = stopMutation.isPending || createMessageMutation.isPending;
+  const syncNotice = syncing && (
+    <Alert role="status" severity={paused ? 'warning' : 'info'}>
+      {paused ? 'Waiting for a connection. Keep this screen open. Your update is not confirmed yet.' : 'Saving… Wait for confirmation before continuing.'}
+    </Alert>
+  );
+  const nextStop = terminalRoute ? null : orderedStops.find((stop) => !isStopClosed(stop.status)) || null;
+  const noNextStopTitle = routeStatus === 'completed' ? 'Route complete'
+    : terminalRoute ? 'Route closed'
+    : orderedStops.length ? 'No remaining stops' : 'No stops assigned';
   const progress = orderedStops.length ? Math.round((completedStops / orderedStops.length) * 100) : 0;
   const mapUrl = buildMapUrl(nextStop);
   const vehicleOperatingRules = detail?.vehicleOperatingRules || [];
@@ -320,13 +343,14 @@ export default function DriverRouteRunPage() {
   const unreadCount = messagesQuery.data?.unreadCount || 0;
   const nextStopProofs = nextStop ? proofsByStop[nextStop.id] || [] : [];
   const proofRequirements = nextStop?.proofRequirements || {
-    signature: nextStop?.proofRequired ? 'required' : 'not_required',
-    bol: 'optional',
-    documents: 'optional',
+    signature: nextStop?.proofRequired === true ? 'required' : nextStop?.proofRequired === false ? 'not_required' : 'unknown',
+    bol: 'unknown',
+    documents: 'unknown',
   };
   const signatureCaptured =
     Boolean(nextStop?.proofStatus?.signatureCaptured) ||
-    nextStopProofs.some((proof) => String(proof.type).toUpperCase() === 'SIGNATURE');
+    nextStopProofs.some((proof) => String(proof.type).toUpperCase() === 'SIGNATURE' &&
+      isValidSignatureProofMetadata(proof.metadata));
   const bolCaptured =
     Boolean(nextStop?.proofStatus?.bolCaptured) ||
     nextStopProofs.some((proof) => String(proof.type).toUpperCase() === 'BOL');
@@ -341,15 +365,18 @@ export default function DriverRouteRunPage() {
     nextStopProofs.some((proof) => String(proof.type).toUpperCase() === 'DOCUMENTS_DECISION');
   const arrived = hasStopArrived(nextStop);
   const signatureComplete =
-    proofRequirements.signature !== 'required' || signatureCaptured;
+    proofRequirements.signature !== 'unknown' &&
+    (proofRequirements.signature !== 'required' || signatureCaptured);
   const bolComplete =
-    proofRequirements.bol === 'not_required' || bolCaptured || bolSkipped;
+    proofRequirements.bol !== 'unknown' &&
+    (proofRequirements.bol === 'not_required' || bolCaptured || (proofRequirements.bol === 'optional' && bolSkipped));
   const documentsComplete =
-    proofRequirements.documents === 'not_required' ||
-    documentsCaptured ||
-    documentsSkipped;
+    proofRequirements.documents !== 'unknown' &&
+    (proofRequirements.documents === 'not_required' ||
+      documentsCaptured ||
+      (proofRequirements.documents === 'optional' && documentsSkipped));
   const proofPromptsComplete = signatureComplete && bolComplete && documentsComplete;
-  const canDepart = Boolean(nextStop && arrived && proofPromptsComplete);
+  const canDepart = Boolean(started && nextStop && arrived && proofPromptsComplete);
 
   const currentStage = !nextStop
     ? 'complete'
@@ -376,6 +403,7 @@ export default function DriverRouteRunPage() {
   }, [nextStop?.id]);
 
   const runStopAction = async (stopId: string, action: 'arrived' | 'serviced') => {
+    if (!started || stopMutation.isPending || nextStop?.id !== stopId || (action === 'arrived' && arrived)) return;
     if (action === 'serviced' && !canDepart) {
       setError('Finish the required stop steps before departing.');
       return;
@@ -388,7 +416,7 @@ export default function DriverRouteRunPage() {
         stopId,
         kind: action,
       });
-      setNotice(action === 'arrived' ? 'Arrival recorded.' : 'Departed. Next stop loaded.');
+      setNotice(action === 'arrived' ? 'Arrival recorded.' : 'Departure recorded.');
     } catch (err: unknown) {
       setError(getRouteRunsErrorMessage(err));
     }
@@ -415,7 +443,7 @@ export default function DriverRouteRunPage() {
     signerName: string;
     strokes: Array<Array<{ x: number; y: number }>>;
   }) => {
-    if (!signatureStop) return;
+    if (!signatureStop || !started || stopMutation.isPending || signatureStop.id !== nextStop?.id) return;
     setError(null);
     try {
       await stopMutation.mutateAsync({
@@ -525,13 +553,16 @@ export default function DriverRouteRunPage() {
         vehicleId: routeRun.vehicleId,
         lat: position.coords.latitude,
         lng: position.coords.longitude,
+        timestamp: new Date(position.timestamp).toISOString(),
         speed: position.coords.speed,
         heading: position.coords.heading,
         metadata: { source: 'driver-pwa', routeRunId: id },
       });
       setNotice('Location shared with dispatch.');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to share location.');
+      setError(err && typeof err === 'object' && 'code' in err && err.code === 1
+        ? 'Location permission denied. Allow location for this site in browser settings, then try again.'
+        : err instanceof Error ? err.message : 'Unable to share location.');
     }
   };
 
@@ -543,14 +574,48 @@ export default function DriverRouteRunPage() {
     };
 
   const renderStep = () => {
+    const refresh = (
+      <Button variant="outlined" onClick={() => void routeRunQuery.refetch()}
+        disabled={routeRunQuery.isFetching || syncing} sx={driverSecondaryButtonSx}>
+        {routeRunQuery.isFetching ? 'Checking route…' : 'Refresh route'}
+      </Button>
+    );
     if (!nextStop) {
+      const allRecorded = orderedStops.length > 0 && completedStops === orderedStops.length;
       return (
-        <Stack spacing={1.2} alignItems="stretch">
-          <CheckCircle color="success" sx={{ fontSize: 42 }} />
-          <Typography variant="h5">Route complete</Typography>
-          <Typography variant="body2" color="text.secondary">
-            All stops are closed for this route run.
+        <Stack spacing={1.2} alignItems="stretch" role="status">
+          {routeStatus === 'completed' && <CheckCircle color="primary" sx={{ fontSize: 42 }} />}
+          <Typography component="h2" variant="h5">
+            {terminalRoute ? 'Route closed' : allRecorded ? 'All stops recorded' : 'Waiting for assignment'}
           </Typography>
+          <Typography variant="body2" color="text.secondary">
+            {terminalRoute
+              ? completedStops < orderedStops.length ? 'Contact dispatch about remaining work.'
+                : 'Check with dispatch for your next assignment.'
+              : allRecorded ? 'The route is still open. Dispatch will review the outcomes and close the route. No need to repeat proof.'
+                : 'Check with dispatch for your next assignment.'}
+          </Typography>
+          {!terminalRoute && refresh}
+        </Stack>
+      );
+    }
+    if (!started) {
+      return (
+        <Stack spacing={1.2}>
+          <Typography component="h2" variant="h5">Waiting for dispatch</Typography>
+          <Typography variant="body2" color="text.secondary">
+            Dispatch must start this route before you can record an arrival. Refresh to check its status.
+          </Typography>
+          {refresh}
+        </Stack>
+      );
+    }
+    if (arrived && Object.values(proofRequirements).includes('unknown')) {
+      return (
+        <Stack spacing={1.2}>
+          <Typography component="h2" variant="h5">Proof requirements unavailable</Typography>
+          <Typography variant="body2">Refresh or contact dispatch before departing. Keep any proof already recorded.</Typography>
+          {refresh}
         </Stack>
       );
     }
@@ -583,7 +648,7 @@ export default function DriverRouteRunPage() {
       return (
         <Stack spacing={1.2}>
           <Stack direction="row" alignItems="center" spacing={1}>
-            <Draw sx={{ color: trovanColors.copper[500] }} />
+            <Draw sx={{ color: 'primary.main' }} />
             <Typography variant="h5">Capture signature</Typography>
           </Stack>
           <Typography variant="body2" color="text.secondary">
@@ -594,6 +659,7 @@ export default function DriverRouteRunPage() {
             size="large"
             startIcon={<Draw />}
             onClick={() => setSignatureStop(nextStop)}
+            disabled={stopMutation.isPending}
             fullWidth
             sx={driverPrimaryButtonSx}
           >
@@ -607,7 +673,7 @@ export default function DriverRouteRunPage() {
       return (
         <Stack spacing={1.2}>
           <Stack direction="row" alignItems="center" spacing={1}>
-            <Description sx={{ color: trovanColors.copper[500] }} />
+            <Description sx={{ color: 'primary.main' }} />
             <Typography variant="h5">BOL</Typography>
           </Stack>
           <Typography variant="body2" color="text.secondary">
@@ -652,7 +718,7 @@ export default function DriverRouteRunPage() {
       return (
         <Stack spacing={1.2}>
           <Stack direction="row" alignItems="center" spacing={1}>
-            <FactCheck sx={{ color: trovanColors.copper[500] }} />
+            <FactCheck sx={{ color: 'primary.main' }} />
             <Typography variant="h5">Extra documents</Typography>
           </Stack>
           <Typography variant="body2" color="text.secondary">
@@ -723,13 +789,16 @@ export default function DriverRouteRunPage() {
     return <LoadingState label="Loading route run..." minHeight="50vh" />;
   }
 
-  if (!routeRun) {
+  if (!routeRun || routeRunQuery.isError) {
     return (
       <SurfacePanel>
         <Typography variant="h5">Route run unavailable</Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
           The requested route run could not be loaded for this driver.
         </Typography>
+        <Button variant="outlined" onClick={() => void routeRunQuery.refetch()} disabled={routeRunQuery.isFetching}>
+          Refresh route
+        </Button>
       </SurfacePanel>
     );
   }
@@ -744,33 +813,31 @@ export default function DriverRouteRunPage() {
         px: { xs: 1.1, sm: 2 },
         pt: { xs: 'max(10px, env(safe-area-inset-top))', sm: 2 },
         pb: { xs: 'max(10px, env(safe-area-inset-bottom))', sm: 2 },
-        bgcolor: '#050403',
-        background: 'linear-gradient(180deg, #050403 0%, #0B0908 100%)',
+        bgcolor: 'background.default',
         position: 'relative',
         overflowX: 'hidden',
       }}
     >
-      <TopoShellBackground active tone="black" quiet />
       <Stack spacing={1.05} sx={{ position: 'relative', zIndex: 1, maxWidth: 460, mx: 'auto', minWidth: 0 }}>
         <SurfacePanel
           variant="command"
           padding={1.15}
           sx={{
-            bgcolor: 'rgba(31, 26, 23, 0.96)',
-            color: '#fff',
-            borderTop: `4px solid ${trovanColors.copper[500]}`,
+            bgcolor: 'background.paper',
+            color: 'text.primary',
+            borderTop: '2px solid', borderTopColor: 'primary.main',
           }}
         >
           <Stack spacing={0.95}>
             <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between">
               <Box sx={{ minWidth: 0 }}>
-                <Typography variant="caption" color="text.secondary">
-                  Today route
+                <Typography variant="caption" color="text.secondary" title={routeRun.id} sx={{ overflowWrap: 'anywhere' }}>
+                  {routeHeading(routeRun.id, routeRun.routeData)}
                 </Typography>
                 <Typography variant="subtitle1" component="h1" sx={{ fontWeight: 800, lineHeight: 1.15 }}>
                   {nextStop
                     ? `Stop ${nextStop.stopSequence} of ${orderedStops.length}`
-                    : 'Route complete'}
+                    : noNextStopTitle}
                 </Typography>
               </Box>
               <Stack direction="row" spacing={0.5} sx={{ flex: '0 0 auto' }}>
@@ -795,18 +862,20 @@ export default function DriverRouteRunPage() {
             <Box>
               <Stack direction="row" justifyContent="space-between" sx={{ mb: 0.45 }}>
                 <Typography variant="caption" color="text.secondary">
-                  {completedStops}/{orderedStops.length} complete
+                  {completedStops}/{orderedStops.length} {terminalRoute && routeStatus === 'completed' ? 'complete' : 'recorded'}
                 </Typography>
-                <StatusPill label={routeRun.status.replace(/_/g, ' ')} tone={statusTone(routeRun.status)} />
+                <StatusPill label={readableStatus(routeRun.status)} tone={statusTone(routeRun.status)} />
               </Stack>
               <LinearProgress
+                aria-label="Route stop completion"
+                aria-valuetext={`${completedStops} of ${orderedStops.length} stops recorded`}
                 variant="determinate"
                 value={progress}
                 sx={{
                   height: 7,
                   borderRadius: 999,
-                  bgcolor: 'rgba(255,255,255,0.12)',
-                  '& .MuiLinearProgress-bar': { bgcolor: trovanColors.copper[500] },
+                  bgcolor: 'action.hover',
+                  '& .MuiLinearProgress-bar': { bgcolor: 'primary.main' },
                 }}
               />
             </Box>
@@ -817,7 +886,7 @@ export default function DriverRouteRunPage() {
                   {nextStop.presentation?.customerName || 'Customer pending'}
                 </Typography>
                 <Stack direction="row" spacing={0.75} alignItems="flex-start">
-                  <Place fontSize="small" sx={{ mt: 0.1, color: trovanColors.copper[500] }} />
+                  <Place fontSize="small" sx={{ mt: 0.1, color: 'primary.main' }} />
                   <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
                     {nextStop.presentation?.address || 'Address pending'}
                   </Typography>
@@ -926,6 +995,7 @@ export default function DriverRouteRunPage() {
         </SurfacePanel>
 
         {error ? <Alert severity="error">{error}</Alert> : null}
+        {!detailsDrawerOpen && !messageDrawerOpen && !signatureStop && syncNotice}
         {notice && !detailsDrawerOpen && !messageDrawerOpen ? (
           <Alert severity="success">{notice}</Alert>
         ) : null}
@@ -934,7 +1004,7 @@ export default function DriverRouteRunPage() {
           {renderStep()}
         </SurfacePanel>
 
-        {nextStop && currentStage !== 'arrive' ? (
+        {nextStop && (!started || currentStage !== 'arrive') ? (
           <Stack direction="row" spacing={0.75}>
             <Button
               variant="outlined"
@@ -976,6 +1046,8 @@ export default function DriverRouteRunPage() {
               <Close />
             </IconButton>
           </Stack>
+          {syncNotice}
+          {error && <Alert severity="error">{error}</Alert>}
           <Stack spacing={1} sx={{ overflowY: 'auto', maxHeight: '52dvh', pr: 0.3 }}>
             {messages.map((message) => {
               const fromDriver = String(message.senderRole).toUpperCase() === 'DRIVER';
@@ -987,9 +1059,9 @@ export default function DriverRouteRunPage() {
                     maxWidth: '88%',
                     p: 1,
                     borderRadius: 1,
-                    bgcolor: fromDriver ? alpha(trovanColors.copper[500], 0.22) : 'background.paper',
+                    bgcolor: fromDriver ? alpha(fleetDesk.accent, 0.22) : 'background.paper',
                     border: '1px solid',
-                    borderColor: fromDriver ? alpha(trovanColors.copper[500], 0.3) : 'divider',
+                    borderColor: fromDriver ? alpha(fleetDesk.accent, 0.3) : 'divider',
                   }}
                 >
                   <Typography variant="caption" color="text.secondary">
@@ -1050,7 +1122,9 @@ export default function DriverRouteRunPage() {
             </IconButton>
           </Stack>
 
-          {notice ? <Alert severity="success">{notice}</Alert> : null}
+          {syncNotice}
+          {error && <Alert severity="error">{error}</Alert>}
+          {notice && !syncing ? <Alert severity="success">{notice}</Alert> : null}
 
           {nextStop ? (
             <SurfacePanel variant="subtle" padding={1.2}>
@@ -1098,7 +1172,7 @@ export default function DriverRouteRunPage() {
               {nextStopProofs.map((proof) => (
                 <Typography key={proof.id} variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
                   {String(proof.type).toUpperCase() === 'SIGNATURE'
-                    ? getSignaturePreview(proof)
+                    ? getSignaturePreview(proof, formatWhen)
                     : `${proof.type} • ${
                         typeof proof.metadata?.originalName === 'string'
                           ? proof.metadata.originalName
@@ -1112,6 +1186,7 @@ export default function DriverRouteRunPage() {
           <SurfacePanel variant="subtle" padding={1.2}>
             <Stack spacing={0.8}>
               <Typography variant="subtitle2">Route stops</Typography>
+              <Typography variant="caption" sx={{ overflowWrap: 'anywhere' }}>Route ID: {routeRun.id}</Typography>
               {orderedStops.map((stop) => (
                 <Stack
                   key={stop.id}
@@ -1124,7 +1199,7 @@ export default function DriverRouteRunPage() {
                     border: '1px solid',
                     borderColor:
                       stop.id === nextStop?.id
-                        ? alpha(trovanColors.copper[500], 0.4)
+                        ? alpha(fleetDesk.accent, 0.4)
                         : 'divider',
                   }}
                 >
@@ -1163,7 +1238,9 @@ export default function DriverRouteRunPage() {
           Capture signature
         </DialogTitle>
         <DialogContent sx={{ px: { xs: 2, sm: 3 }, py: 1 }}>
-          <SignatureCapture onAccept={(payload) => void saveSignature(payload)} />
+          {syncNotice}
+          {error && <Alert severity="error">{error}</Alert>}
+          <SignatureCapture busy={stopMutation.isPending} onAccept={(payload) => void saveSignature(payload)} />
         </DialogContent>
         <DialogActions sx={{ px: { xs: 2, sm: 3 }, pb: { xs: 2, sm: 2.4 } }}>
           <Button onClick={() => setSignatureStop(null)} sx={{ minHeight: 44 }}>

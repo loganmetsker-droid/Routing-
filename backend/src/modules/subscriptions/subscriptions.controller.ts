@@ -9,6 +9,7 @@ import {
   Req,
   BadRequestException,
   Logger,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
@@ -147,22 +148,17 @@ export class SubscriptionsController {
         signature,
         this.webhookSecret,
       );
-    } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`Webhook signature verification failed: ${errorMessage}`);
+    } catch {
+      this.logger.warn('Webhook signature verification failed');
       throw new BadRequestException('Webhook signature verification failed');
     }
 
     try {
       await this.subscriptionsService.handleWebhookEvent(event);
       return { received: true };
-    } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      this.logger.error(
-        `Error processing webhook: ${errorMessage}`,
-        err instanceof Error ? err.stack : undefined,
-      );
-      throw err;
+    } catch {
+      this.logger.error('Stripe webhook reconciliation failed');
+      throw new ServiceUnavailableException('Stripe reconciliation requires retry or operator review');
     }
   }
 }

@@ -5,7 +5,7 @@ import type {
   RouteRecord,
   VehicleRecord,
 } from '../../../services/api.types';
-import { trovanRoutePalette } from '../../../components/maps/mapPresentation';
+import { operationalRouteColors, routeIdentityColors, vehicleFix, type FleetMapVehicle } from '../../../components/maps/fleetIdentity';
 
 type OpsJobRecord = {
   id: string;
@@ -21,15 +21,9 @@ type OpsJobRecord = {
 export type OpsMapRoute = {
   id: string;
   color: string;
-  polyline?: { coordinates?: [number, number][] } | null;
+  polyline?: { coordinates?: [number, number][]; kind?: 'road' | 'sequence' } | null;
   hasException?: boolean;
-  vehicle?: {
-    id: string;
-    make: string;
-    model: string;
-    licensePlate: string;
-    currentLocation?: { lat: number; lng: number };
-  };
+  vehicle?: FleetMapVehicle;
   driver?: {
     firstName: string;
     lastName: string;
@@ -65,23 +59,8 @@ const jobIsLateRisk = (job?: OpsJobRecord | null) => {
 
 const extractJobLocation = (job?: OpsJobRecord | null) => {
   const raw = job?.deliveryLocation || job?.pickupLocation;
-  if (!raw) return null;
-  if (typeof raw.lat !== 'number' || typeof raw.lng !== 'number') {
-    return null;
-  }
-  return raw;
+  return vehicleFix(raw);
 };
-
-const extractVehicleLocation = (vehicle?: VehicleRecord | null) => {
-  const raw = vehicle?.currentLocation;
-  if (!raw || typeof raw.lat !== 'number' || typeof raw.lng !== 'number') {
-    return null;
-  }
-  return { lat: raw.lat, lng: raw.lng };
-};
-
-const routeColor = (index: number) =>
-  trovanRoutePalette[index % trovanRoutePalette.length];
 
 const extractRoutePolyline = (route: RouteRecord) => {
   const routeData =
@@ -98,14 +77,12 @@ const extractRoutePolyline = (route: RouteRecord) => {
   ) {
     return [];
   }
-  return (rawPolyline as { coordinates: unknown[] }).coordinates
-    .map((point) => {
-      if (!Array.isArray(point) || point.length < 2) return null;
-      const [lng, lat] = point;
-      if (typeof lat !== 'number' || typeof lng !== 'number') return null;
-      return [lng, lat] as [number, number];
-    })
-    .filter(Boolean) as [number, number][];
+  const coordinates: [number, number][] = [];
+  for (const point of (rawPolyline as { coordinates: unknown[] }).coordinates) {
+    if (!Array.isArray(point) || point.length < 2 || !vehicleFix({ lng: point[0], lat: point[1] })) return [];
+    coordinates.push([point[0], point[1]]);
+  }
+  return coordinates.length >= 2 ? coordinates : [];
 };
 
 export const buildDispatchMapRoutes = ({
@@ -123,7 +100,8 @@ export const buildDispatchMapRoutes = ({
   const driverById = new Map(drivers.map((driver) => [driver.id, driver]));
   const vehicleById = new Map(vehicles.map((vehicle) => [vehicle.id, vehicle]));
 
-  return routes.map((route, index) => {
+  const palette = operationalRouteColors(routes);
+  return routes.map((route) => {
     const polyline = extractRoutePolyline(route);
     const stops = (
       route.jobIds?.map((jobId) => {
@@ -145,11 +123,11 @@ export const buildDispatchMapRoutes = ({
     ) as OpsMapRoute['stops'];
     const vehicle = route.vehicleId ? vehicleById.get(route.vehicleId) : null;
     const driver = route.driverId ? driverById.get(route.driverId) : null;
-    const currentLocation = extractVehicleLocation(vehicle) || undefined;
+    const currentLocation = vehicleFix(vehicle?.currentLocation);
 
     return {
       id: route.id,
-      color: route.color || routeColor(index),
+      color: palette.get(route.id)!,
       polyline: polyline.length ? { coordinates: polyline } : null,
       vehicle: vehicle
         ? {
@@ -195,7 +173,8 @@ export const buildPlannerMapRoutes = ({
   const driverById = new Map(drivers.map((driver) => [driver.id, driver]));
   const vehicleById = new Map(vehicles.map((vehicle) => [vehicle.id, vehicle]));
 
-  return groups.map((group, index) => {
+  const palette = routeIdentityColors(groups.map(g => g.id));
+  return groups.map((group) => {
     const groupStops = stops
       .filter((stop) => stop.routePlanGroupId === group.id)
       .sort((left, right) => left.stopSequence - right.stopSequence);
@@ -204,15 +183,16 @@ export const buildPlannerMapRoutes = ({
       .filter(Boolean) as Array<{ lat: number; lng: number }>;
     const vehicle = group.vehicleId ? vehicleById.get(group.vehicleId) : null;
     const driver = group.driverId ? driverById.get(group.driverId) : null;
-    const vehicleStart = extractVehicleLocation(vehicle);
+    const vehicleStart = vehicleFix(vehicle?.currentLocation);
     const pathPoints = vehicleStart ? [vehicleStart, ...points] : points;
 
     return {
       id: group.id,
-      color: routeColor(index),
+      color: palette.get(group.id)!,
       polyline: pathPoints.length
         ? {
             coordinates: pathPoints.map((point) => [point.lng, point.lat] as [number, number]),
+            kind: 'sequence',
           }
         : null,
       vehicle: vehicle
@@ -221,11 +201,7 @@ export const buildPlannerMapRoutes = ({
             make: vehicle.make || 'Vehicle',
             model: vehicle.model || '',
             licensePlate: vehicle.licensePlate || vehicle.id,
-            currentLocation: vehicleStart
-              ? { lat: vehicleStart.lat, lng: vehicleStart.lng }
-              : points[0]
-                ? { lat: points[0].lat, lng: points[0].lng }
-              : undefined,
+            currentLocation: vehicleStart,
           }
         : undefined,
       driver: driver

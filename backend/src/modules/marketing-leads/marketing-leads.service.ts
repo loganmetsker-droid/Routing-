@@ -1,15 +1,25 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
+import { Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { MoreThan, Repository } from 'typeorm';
+import { IsNull, MoreThan, Repository } from 'typeorm';
 import { CreateMarketingLeadDto } from './dto/create-marketing-lead.dto';
 import {
   MarketingLead,
   MarketingLeadStatus,
 } from './entities/marketing-lead.entity';
 import { AuditService } from '../../common/audit/audit.service';
+import { AuditLog } from '../../common/audit/audit-log.entity';
 
 const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
+const SAFE_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+type LeadStatusActor = {
+  actorId: string;
+  actorSessionId: string;
+  operatorOrganizationId: string;
+  requestId?: string;
+};
 
 @Injectable()
 export class MarketingLeadsService {
@@ -27,37 +37,55 @@ export class MarketingLeadsService {
       return { id: 'accepted', duplicate: false, notificationStatus: 'skipped' as const };
     }
 
-    const existing = await this.leads.findOne({
-      where: {
-        workEmail: dto.workEmail,
-        createdAt: MoreThan(new Date(Date.now() - DUPLICATE_WINDOW_MS)),
-      },
-      order: { createdAt: 'DESC' },
+    const leadInput = {
+      name: dto.name,
+      workEmail: dto.workEmail,
+      company: dto.company,
+      fleetSize: dto.fleetSize,
+      exactFleetSize: dto.exactFleetSize ?? null,
+      requestType: dto.requestType,
+      notes: dto.notes || null,
+      source: dto.source || 'trytrovan.com',
+      pagePath: dto.pagePath || null,
+    };
+    // Email is public, unverified input. Serialize only its short database
+    // dedup check; never treat a different request from that email as a repeat.
+    const emailLock = createHash('sha256').update(dto.workEmail).digest();
+    const outcome = await this.leads.manager.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock($1::integer, $2::integer)', [
+        emailLock.readInt32BE(0), emailLock.readInt32BE(4),
+      ]);
+      const leads = manager.getRepository(MarketingLead);
+      const existing = await leads.findOne({
+        where: {
+          ...leadInput,
+          exactFleetSize: leadInput.exactFleetSize ?? IsNull(),
+          notes: leadInput.notes ?? IsNull(),
+          pagePath: leadInput.pagePath ?? IsNull(),
+          status: 'new',
+          createdAt: MoreThan(new Date(Date.now() - DUPLICATE_WINDOW_MS)),
+        },
+        order: { createdAt: 'DESC' },
+      });
+      if (existing && existing.notificationStatus !== 'failed') {
+        return { kind: 'duplicate' as const, lead: existing };
+      }
+      const lead = await leads.save(leads.create({
+        ...leadInput,
+        status: 'new',
+        notificationStatus: 'pending',
+      }));
+      return { kind: 'created' as const, lead };
     });
-    if (existing) {
+    if (outcome.kind === 'duplicate') {
       return {
-        id: existing.id,
+        id: outcome.lead.id,
         duplicate: true,
-        notificationStatus: existing.notificationStatus,
+        notificationStatus: outcome.lead.notificationStatus,
       };
     }
 
-    const lead = await this.leads.save(
-      this.leads.create({
-        name: dto.name,
-        workEmail: dto.workEmail,
-        company: dto.company,
-        fleetSize: dto.fleetSize,
-        exactFleetSize: dto.exactFleetSize ?? null,
-        requestType: dto.requestType,
-        notes: dto.notes || null,
-        source: dto.source || 'trytrovan.com',
-        pagePath: dto.pagePath || null,
-        status: 'new',
-        notificationStatus: 'pending',
-      }),
-    );
-
+    const lead = outcome.lead;
     await this.notifyOperator(lead);
     this.audit?.record({
       actorId: 'public-site',
@@ -87,11 +115,36 @@ export class MarketingLeadsService {
     });
   }
 
-  async updateStatus(id: string, status: MarketingLeadStatus) {
-    const lead = await this.leads.findOne({ where: { id } });
-    if (!lead) throw new NotFoundException('Lead not found');
-    lead.status = status;
-    return this.leads.save(lead);
+  async updateStatus(id: string, status: MarketingLeadStatus, actor: LeadStatusActor) {
+    if (!actor?.actorId || !actor.actorSessionId || !actor.operatorOrganizationId) {
+      throw new UnauthorizedException('Verified staff login required');
+    }
+    return this.leads.manager.transaction(async (manager) => {
+      const leads = manager.getRepository(MarketingLead);
+      const lead = await leads.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!lead) throw new NotFoundException('Lead not found');
+      if (lead.status === status) return lead;
+
+      const previousStatus = lead.status;
+      lead.status = status;
+      const saved = await leads.save(lead);
+      await manager.getRepository(AuditLog).save({
+        organizationId: actor.operatorOrganizationId,
+        actorId: actor.actorId,
+        actorType: 'trovan_operator',
+        entityType: 'marketing_lead',
+        entityId: id,
+        action: 'marketing_lead.status_changed',
+        source: 'marketing_leads',
+        previousValue: { status: previousStatus },
+        newValue: {
+          status,
+          actorSessionId: actor.actorSessionId,
+          requestId: actor.requestId && SAFE_REQUEST_ID.test(actor.requestId) ? actor.requestId : randomUUID(),
+        },
+      });
+      return saved;
+    });
   }
 
   private async notifyOperator(lead: MarketingLead) {

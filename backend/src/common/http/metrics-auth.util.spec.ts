@@ -6,11 +6,15 @@ import {
 } from './metrics-auth.util';
 
 describe('metrics auth util', () => {
-  it('treats metrics as public when METRICS_TOKEN is unset', () => {
+  it('denies metrics even with a presented token when METRICS_TOKEN is unset', () => {
     expect(isMetricsTokenConfigured({})).toBe(false);
     expect(isMetricsRequestAuthorized({}, {})).toEqual({
-      authorized: true,
-      tokenRequired: false,
+      authorized: false,
+      tokenRequired: true,
+    });
+    expect(isMetricsRequestAuthorized({ 'x-metrics-token': 'attacker-token' }, {})).toEqual({
+      authorized: false,
+      tokenRequired: true,
     });
   });
 

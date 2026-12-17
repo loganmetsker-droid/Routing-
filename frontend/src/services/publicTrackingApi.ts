@@ -38,8 +38,11 @@ const normalizePublicTracking = (value: unknown): PublicTrackingRecord => {
   const latestTelemetry = isRecord(record.latestTelemetry)
     ? record.latestTelemetry
     : null;
+  const sharing = isRecord(record.locationSharing) ? record.locationSharing : {};
+  const state = sharing.state === 'active' || sharing.state === 'pending' ? sharing.state : 'summary';
 
   return {
+    locationSharing: { state, reason: typeof sharing.reason === 'string' ? sharing.reason : 'unavailable' },
     organization: {
       id:
         typeof organization.id === 'string'
@@ -98,8 +101,8 @@ const normalizePublicTracking = (value: unknown): PublicTrackingRecord => {
       vehicleId:
         typeof routeRun.vehicleId === 'string' ? routeRun.vehicleId : null,
     },
-    stops: Array.isArray(record.stops) ? record.stops.map(normalizeStop) : [],
-    vehicle: vehicle
+    stops: state !== 'summary' && Array.isArray(record.stops) ? record.stops.map(normalizeStop) : [],
+    vehicle: state !== 'summary' && vehicle
       ? {
           id: typeof vehicle.id === 'string' ? vehicle.id : 'vehicle-public',
           make: typeof vehicle.make === 'string' ? vehicle.make : 'Vehicle',
@@ -111,7 +114,7 @@ const normalizePublicTracking = (value: unknown): PublicTrackingRecord => {
           status: typeof vehicle.status === 'string' ? vehicle.status : undefined,
         }
       : null,
-    latestTelemetry: latestTelemetry
+    latestTelemetry: state === 'active' && latestTelemetry
       ? {
           latitude: Number(latestTelemetry.latitude || 0),
           longitude: Number(latestTelemetry.longitude || 0),
@@ -146,6 +149,10 @@ const getPreviewPublicTracking = (token: string): PublicTrackingRecord => {
   const coordinate = route ? getPreviewTrackingCoordinate(route) : null;
 
   return {
+    locationSharing: {
+      state: ['completed', 'cancelled'].includes(route?.status || '') ? 'summary' : route?.status === 'in_progress' ? 'active' : 'pending',
+      reason: ['completed', 'cancelled'].includes(route?.status || '') ? route?.status || null : null,
+    },
     organization: {
       id: 'preview-org',
       name: 'Trovan Local Preview',
@@ -211,13 +218,16 @@ export const getPublicTracking = async (
   token: string,
 ): Promise<PublicTrackingRecord> => {
   if (isPreview()) {
-    return getPreviewPublicTracking(token);
+    return normalizePublicTracking(getPreviewPublicTracking(token));
   }
 
   const response = await fetch(
     `${getApiBaseUrl()}/api/public/tracking/${encodeURIComponent(token)}`,
     {
       credentials: 'include',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      signal: AbortSignal.timeout(10_000),
       headers: {
         Accept: 'application/json',
       },
@@ -237,4 +247,9 @@ export const usePublicTrackingQuery = (token: string) =>
     queryKey: queryKeys.publicTracking(token),
     queryFn: () => getPublicTracking(token),
     enabled: Boolean(token),
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+    refetchInterval: 15_000,
+    refetchOnWindowFocus: 'always',
   });

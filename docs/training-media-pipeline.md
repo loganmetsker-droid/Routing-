@@ -18,6 +18,8 @@ Run the compiled preview server on `http://127.0.0.1:5197` before recording. The
 
 The written implementation guide uses a separate Playwright capture pass. It writes 1280x720 sanitized screenshots to `frontend/public/training/guides/`, outlines the exact control in copper, and adds a numbered click label and visible cursor. These images are used by Academy lessons, the searchable `/academy/guide` index, and the versioned launch docket. Re-run the capture whenever a documented control or page layout changes.
 
+For a focused guide correction, start the synthetic loopback preview, then run `TRAINING_CAPTURE_BASE_URL=http://127.0.0.1:5185 node scripts/capture-training-guide-screenshots.mjs jobs-import jobs-review` (substitute its actual loopback port). Only the named screenshots are refreshed. Run `npm run training:build:docket -- --guide-only` to rebuild the guide PDF and its ZIP without regenerating unchanged templates or the Driver quick-start PDF. Inspect the rendered affected pages and confirm the ZIP contains the same images and PDF.
+
 The builder fails if the server model or Kokoro is unavailable. It does not fall back to macOS `say`, cloud TTS, stock footage, or a motion-graphics placeholder. Server endpoints and model/voice choices can be overridden with `TROVAN_LOCAL_AI_BASE_URL`, `TROVAN_LOCAL_TTS_BASE_URL`, `TROVAN_LOCAL_AI_MODEL`, and `TROVAN_LOCAL_TTS_VOICE`.
 
 The brand name is intentionally omitted from synthesized narration and video captions because local voices do not pronounce it reliably. Before Kokoro synthesis, narration replaces brand references with neutral phrases such as `the platform` and `the training academy`. The underlying product interface keeps its normal visual branding.

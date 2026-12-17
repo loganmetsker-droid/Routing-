@@ -1,5 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { preparePreviewSession } from './helpers/preview-session';
+import { loadStartedPreviewRoute } from './helpers/started-preview-route';
+import { readFileSync } from 'node:fs';
 
 const authToken =
   process.env.STAGING_DRIVER_AUTH_TOKEN ||
@@ -12,6 +14,7 @@ async function gotoReady(page: Page, routePath: string) {
   await preparePreviewSession(page, {
     role: 'driver',
     authToken,
+    resetPreviewState: false,
   });
   await page.goto(routePath, { waitUntil: 'domcontentloaded', timeout: 20_000 });
   await page.locator('#root').waitFor({ state: 'visible', timeout: 10_000 });
@@ -45,6 +48,47 @@ async function expectNoHorizontalOverflow(page: Page) {
   expect(metrics.bodyScrollWidth).toBeLessThanOrEqual(metrics.bodyClientWidth + 1);
 }
 
+test.describe('driver document location policy', () => {
+  test.use({ serviceWorkers: 'block', geolocation: { latitude: 39.1, longitude: -94.6 } });
+  for (const granted of [true, false]) {
+    test(`explicit location sharing with browser permission ${granted ? 'allowed' : 'denied'}`, async ({ page, context, baseURL }) => {
+      test.skip(!baseURL || !['127.0.0.1', 'localhost'].includes(new URL(baseURL).hostname) || !!authToken,
+        'Synthetic permissions are local only');
+      await page.setViewportSize(granted ? { width: 390, height: 844 } : { width: 1280, height: 850 });
+      await context.grantPermissions(granted ? ['geolocation'] : [], { origin: baseURL });
+      const { default: worker } = await import('../workers/customer.mjs');
+      const policy = readFileSync('frontend/public/_headers', 'utf8').match(/^  Permissions-Policy: (.+)$/m)![1];
+      // Pass the compiled local HTML through the real edge handler, never contact a hosted Worker.
+      await page.route('**/driver**', async route => {
+        if (!route.request().isNavigationRequest()) return route.continue();
+        const local = await route.fetch();
+        const url = new URL(route.request().url());
+        const result = await worker.fetch(new Request('https://customer-stage.trytrovan.com' + url.pathname), {
+          ASSETS: { fetch: () => new Response(null, { status: local.status(), headers: {
+            'Content-Type': local.headers()['content-type'], 'Permissions-Policy': policy,
+          } }) },
+        });
+        await route.fulfill({ response: local, headers: { ...local.headers(), ...Object.fromEntries(result.headers) } });
+      });
+      const permitted = () => page.evaluate(() => (document as Document & {
+        featurePolicy: { allowsFeature(feature: string): boolean };
+      }).featurePolicy.allowsFeature('geolocation'));
+      await gotoReady(page, '/driver');
+      expect(await permitted()).toBe(false);
+      await page.getByRole('link', { name: /start stop flow/i }).first().click();
+      const share = page.getByRole('button', { name: 'Location', exact: true });
+      await expect(share).toBeVisible();
+      expect(await permitted()).toBe(true);
+      await share.click();
+      await expect(page.getByText(granted ? /Location shared with dispatch/i : /Location permission denied/i)).toBeVisible();
+      if (!granted) await expect(page.getByText(/Location shared with dispatch/i)).toHaveCount(0);
+      await page.goBack();
+      await expect(page.getByRole('link', { name: /start stop flow/i }).first()).toBeVisible();
+      expect(await permitted()).toBe(false);
+    });
+  }
+});
+
 test.describe('driver mobile execution flow', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
@@ -56,7 +100,7 @@ test.describe('driver mobile execution flow', () => {
     await expectNoHorizontalOverflow(page);
   });
 
-  test('driver can complete the guided arrive, proof, message, and depart flow', async ({ page }) => {
+  test('driver waits for dispatch, then completes proof, message, and departure', async ({ page }) => {
     const failedResponses: string[] = [];
     page.on('response', (response) => {
       if (response.status() >= 500) {
@@ -74,8 +118,14 @@ test.describe('driver mobile execution flow', () => {
     await expectNoHorizontalOverflow(page);
     await expect(page.getByRole('button', { name: /^Depart$/i })).toHaveCount(0);
 
-    await page.getByRole('button', { name: /^Arrive$/i }).click();
-    await expect(page.getByText(/Arrival recorded/i)).toBeVisible();
+    if (!authToken) {
+      await expect(page.getByText('Waiting for dispatch', { exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: /^Arrive$/i })).toHaveCount(0);
+      expect(await loadStartedPreviewRoute(page, 'route-beta-002')).toBe(true);
+    } else {
+      await page.getByRole('button', { name: /^Arrive$/i }).click();
+      await expect(page.getByText(/Arrival recorded/i)).toBeVisible();
+    }
     await expect(page.getByRole('button', { name: /capture signature/i })).toBeVisible();
 
     await page.getByRole('button', { name: 'Stop details', exact: true }).click();
@@ -116,8 +166,10 @@ test.describe('driver mobile execution flow', () => {
     await expect(page.getByRole('button', { name: /^Depart$/i })).toBeEnabled();
     await page.getByRole('button', { name: /^Depart$/i }).click();
 
-    await expect(page.getByText(/Departed. Next stop loaded/i)).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Route complete' }).first()).toBeVisible();
+    await expect(page.getByText('Departure recorded.', { exact: true })).toBeVisible();
+    // Preview explicitly closes this route. Real dispatch may still have
+    // follow-up work; its distinct state is covered by the live local rehearsal.
+    await expect(page.getByRole('heading', { level: 1, name: 'Route complete' })).toBeVisible();
     await expectNoHorizontalOverflow(page);
     expect(failedResponses).toEqual([]);
   });

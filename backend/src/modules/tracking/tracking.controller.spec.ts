@@ -1,7 +1,17 @@
+import 'reflect-metadata';
 import { describe, expect, it, vi } from 'vitest';
 import { TrackingController } from './tracking.controller';
+import { ForbiddenException } from '@nestjs/common';
+import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 
 describe('TrackingController history contract', () => {
+  it('applies fleet-read RBAC to every REST tracking read', () => {
+    for (const method of ['overview', 'history', 'readiness'] as const) {
+      expect(Reflect.getMetadata(ROLES_KEY, TrackingController.prototype[method]))
+        .toEqual(['OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER']);
+    }
+  });
+
   it('returns a bounded, chronological, organization-scoped replay contract', async () => {
     const points = [
       {
@@ -18,17 +28,17 @@ describe('TrackingController history contract', () => {
       },
     ];
     const trackingService = {
-      getVehicleLocationHistory: vi.fn(async () => points),
+      getActiveVehicleLocationHistory: vi.fn(async () => points),
     };
     const controller = new TrackingController(trackingService as never);
 
     const response = await controller.history(
-      { user: { organizationId: 'org-1' } },
+      { user: { organizationId: 'org-1', roles: ['DISPATCHER'] } },
       'vehicle-1',
       999,
     );
 
-    expect(trackingService.getVehicleLocationHistory).toHaveBeenCalledWith(
+    expect(trackingService.getActiveVehicleLocationHistory).toHaveBeenCalledWith(
       'vehicle-1',
       168,
       'org-1',
@@ -45,5 +55,19 @@ describe('TrackingController history contract', () => {
       oldestAt: '2026-08-04T12:00:00.000Z',
       newestAt: '2026-08-04T12:05:00.000Z',
     });
+  });
+
+  it('denies a driver tenant-wide overview and another vehicle history', async () => {
+    const trackingService = {
+      getActiveOverview: vi.fn(),
+      getActiveVehicleLocationHistory: vi.fn(),
+    };
+    const controller = new TrackingController(trackingService as never);
+    const driver = { user: { organizationId: 'org-1', roles: ['DRIVER'] } };
+
+    await expect(controller.overview(driver)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(controller.history(driver, 'other-vehicle')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(trackingService.getActiveOverview).not.toHaveBeenCalled();
+    expect(trackingService.getActiveVehicleLocationHistory).not.toHaveBeenCalled();
   });
 });

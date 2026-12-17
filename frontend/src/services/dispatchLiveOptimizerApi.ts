@@ -1,24 +1,21 @@
 import { apiFetch } from './api.session';
+import { unwrapApiData } from '@shared/contracts';
+import { ApiError } from './apiClient';
 import type {
   DispatchTimelineEvent,
   OptimizerEvent,
   OptimizerHealth,
 } from './api.types';
-import { getLatestOptimizerHealth, setLatestOptimizerHealth } from './dispatchShared';
+import { setLatestOptimizerHealth } from './dispatchShared';
 
 export const getDispatchOptimizerHealthLive = async (): Promise<OptimizerHealth | null> => {
-  try {
-    const response = await apiFetch('/api/dispatch/optimizer/health');
-    const data = (await response.json()) as OptimizerHealth;
-    if (data?.status) {
-      setLatestOptimizerHealth(data);
-      return data;
-    }
-    return getLatestOptimizerHealth();
-  } catch (error) {
-    console.error('Error fetching optimizer health:', error);
-    return getLatestOptimizerHealth();
+  const response = await apiFetch('/api/dispatch/optimizer/health');
+  const data = unwrapApiData<OptimizerHealth | null>(await response.json());
+  if (!data || !['healthy', 'degraded', 'unavailable'].includes(data.status)) {
+    throw new ApiError('Optimizer health response is unavailable or invalid.', 502);
   }
+  setLatestOptimizerHealth(data);
+  return data;
 };
 
 export const getDispatchOptimizerEventsLive = async (

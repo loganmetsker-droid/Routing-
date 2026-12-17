@@ -143,16 +143,16 @@ const normalizeAuthConfig = (value: unknown): AuthConfigurationRecord => {
   const record = isRecord(value) ? value : {};
   const workos = isRecord(record.workos) ? record.workos : {};
   return {
-    enabled: Boolean(record.enabled),
-    configured: Boolean(record.configured),
-    localLoginAllowed: Boolean(record.localLoginAllowed),
+    enabled: record.enabled === true,
+    configured: record.configured === true,
+    localLoginAllowed: record.localLoginAllowed === true,
     preferredProvider:
       record.preferredProvider === 'workos' ? 'workos' : 'local-config',
     workos: {
-      apiKeyConfigured: Boolean(workos.apiKeyConfigured),
+      apiKeyConfigured: workos.apiKeyConfigured === true,
       authkitDomain:
         typeof workos.authkitDomain === 'string' ? workos.authkitDomain : null,
-      clientIdConfigured: Boolean(workos.clientIdConfigured),
+      clientIdConfigured: workos.clientIdConfigured === true,
       connectionIdConfigured: Boolean(workos.connectionIdConfigured),
       mfaManagedByProvider: Boolean(workos.mfaManagedByProvider),
       redirectUri:
@@ -260,6 +260,13 @@ export const getWorkosAuthorizeUrl = async (
   organizationId?: string,
 ): Promise<string | null> => {
   const searchParams = new URLSearchParams();
+  const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const state = encode(crypto.getRandomValues(new Uint8Array(32)));
+  const verifier = encode(crypto.getRandomValues(new Uint8Array(32)));
+  const challenge = encode(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+  sessionStorage.setItem('trovan.workos.transaction', JSON.stringify({ state, verifier, expiresAt: Date.now() + 600_000 }));
+  searchParams.set('state', state);
+  searchParams.set('codeChallenge', challenge);
   if (organizationId) {
     searchParams.set('organizationId', organizationId);
   }
@@ -316,11 +323,19 @@ export const login = async (
 export const completeWorkosCallback = async (
   code: string,
   invitationToken?: string,
+  state?: string | null,
 ): Promise<LoginResponse> => {
+  const raw = sessionStorage.getItem('trovan.workos.transaction');
+  sessionStorage.removeItem('trovan.workos.transaction');
+  let transaction: { state?: string; verifier?: string; expiresAt?: number } = {};
+  try { transaction = raw ? JSON.parse(raw) : {}; } catch { /* Invalid transactions fail closed. */ }
+  if (!state || state !== transaction.state || !transaction.verifier || !transaction.expiresAt || transaction.expiresAt <= Date.now()) {
+    throw new Error('Sign-in request expired or does not match this browser. Please start sign-in again.');
+  }
   const response = await apiFetch('/api/auth/workos/callback', {
     method: 'POST',
     skipAuth: true,
-    body: JSON.stringify({ code, invitationToken }),
+    body: JSON.stringify({ code, invitationToken, state, codeVerifier: transaction.verifier }),
   });
   const payload = await response.json();
   const data = unwrapApiData<LoginResponse>(payload);
@@ -343,10 +358,16 @@ export const getSession = async (): Promise<{ user: AuthUser }> => {
 
 export const getAuthSessions = async (): Promise<AuthSessionRecord[]> => {
   const response = await apiFetch('/api/auth/sessions');
-  const payload = unwrapApiData<{ sessions?: unknown[] }>(await response.json());
-  return Array.isArray(payload.sessions)
-    ? payload.sessions.map(normalizeAuthSession)
-    : [];
+  const raw: unknown = await response.json();
+  const payload = unwrapApiData<unknown>(raw);
+  const items = Array.isArray(payload) ? payload
+    : isRecord(payload) ? ('items' in payload ? payload.items : payload.sessions) : undefined;
+  if ((isRecord(raw) && raw.error) || !Array.isArray(items) || items.some(
+    (item) => !isRecord(item) || typeof item.id !== 'string' || !item.id.trim(),
+  )) {
+    throw new Error('Session list could not be verified. Please retry.');
+  }
+  return items.map(normalizeAuthSession);
 };
 
 export const revokeAuthSession = async (sessionId: string) => {
@@ -357,19 +378,23 @@ export const revokeAuthSession = async (sessionId: string) => {
 };
 
 export const getLogoutUrl = async (): Promise<string | null> => {
-  const response = await apiFetch('/api/auth/logout-url');
+  const response = await apiFetch('/api/auth/logout', { method: 'POST' });
   const payload = unwrapApiData<{ url?: unknown }>(await response.json());
   return typeof payload.url === 'string' ? payload.url : null;
 };
 
 export const logout = async (): Promise<void> => {
+  const startingToken = getAuthToken();
   let redirectUrl: string | null = null;
   try {
     redirectUrl = await getLogoutUrl();
   } catch {
-    redirectUrl = null;
+    if (getAuthToken() !== startingToken && getAuthToken() !== null) return;
+    clearAuthSession();
+    throw new Error('This browser was signed out, but server session revocation could not be confirmed. Sign in again to review and revoke your sessions.');
   }
 
+  if (getAuthToken() !== startingToken) return;
   clearAuthSession();
 
   if (redirectUrl && typeof window !== 'undefined') {
@@ -386,10 +411,13 @@ export const validateSessionState = async (): Promise<SessionValidationState> =>
   if (isAuthBypassed()) return { status: 'valid' };
   if (!isAuthenticated()) return { status: 'invalid' };
 
+  const startingToken = getAuthToken();
   try {
     await getSession();
+    if (startingToken !== getAuthToken()) return { status: 'invalid' };
     return { status: 'valid' };
   } catch (error) {
+    if (startingToken !== getAuthToken()) return { status: 'invalid', error };
     if (error instanceof ApiError) {
       if (error.status === 401 || error.status === 403) {
         clearAuthSession();

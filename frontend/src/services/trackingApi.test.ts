@@ -36,6 +36,16 @@ describe('normalizeTrackingReadiness', () => {
 });
 
 describe('normalizeTrackingHistoryResponse', () => {
+  it('rejects blank/boolean coordinates and never assumes the accuracy of valid reports', () => {
+    const sample = { vehicleId: 'test', latitude: 30, longitude: -104, timestamp: '2026-01-05T10:00:00Z' };
+    const response = normalizeTrackingHistoryResponse({ history: [
+      { ...sample, latitude: '  ' }, { ...sample, latitude: true }, { ...sample, longitude: null },
+      { ...sample, accuracyMeters: null }, { ...sample, accuracyMeters: -1 },
+      { ...sample, latitude: 0, longitude: 0, accuracyMeters: 12.5 },
+    ] }, 'test', 4);
+    expect(response.history.map(report => report.accuracyMeters)).toEqual([undefined, undefined, 12.5]);
+    expect(response.history.at(-1)).toMatchObject({ latitude: 0, longitude: 0 });
+  });
   it('unwraps, sorts, and describes a bounded telemetry history response', () => {
     const history = normalizeTrackingHistoryResponse(
       {

@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { WorkOS } from '@workos-inc/node';
 
 type WorkosAuthorizationOptions = {
+  audience?: 'customer' | 'staff';
   connectionId?: string;
   invitationToken?: string;
   organizationId?: string;
@@ -13,10 +14,13 @@ type WorkosAuthorizationOptions = {
     | 'GoogleOAuth'
     | 'MicrosoftOAuth';
   state?: string;
+  codeChallenge?: string;
 };
 
 type WorkosAuthenticateWithCodeOptions = {
+  audience?: 'customer' | 'staff';
   code: string;
+  codeVerifier?: string;
   invitationToken?: string;
   ipAddress?: string | null;
   userAgent?: string | null;
@@ -51,16 +55,23 @@ const truthy = new Set(['1', 'true', 'yes', 'on']);
 @Injectable()
 export class WorkosService {
   private readonly workos: WorkOS | null;
+  private readonly staffWorkos: WorkOS | null;
 
   constructor(private readonly configService: ConfigService) {
     const apiKey = this.configService.get<string>('WORKOS_API_KEY');
     const clientId = this.configService.get<string>('WORKOS_CLIENT_ID');
+    const staffApiKey = this.configService.get<string>('STAFF_WORKOS_API_KEY');
+    const staffClientId = this.configService.get<string>('STAFF_WORKOS_CLIENT_ID');
 
     this.workos =
       apiKey && clientId
         ? new WorkOS(apiKey, {
             clientId,
           })
+        : null;
+    this.staffWorkos =
+      staffApiKey && staffClientId && staffClientId !== clientId
+        ? new WorkOS(staffApiKey, { clientId: staffClientId })
         : null;
   }
 
@@ -77,6 +88,20 @@ export class WorkosService {
       'WORKOS_REDIRECT_URI',
       `${this.getFrontendUrl().replace(/\/+$/, '')}/auth/callback`,
     );
+  }
+
+  isStaffAuthConfigured() {
+    return Boolean(
+      this.staffWorkos &&
+      this.configService.get<string>('STAFF_WORKOS_REDIRECT_URI')?.trim() &&
+      this.configService.get<string>('STAFF_WORKOS_LOGOUT_REDIRECT_URI')?.trim(),
+    );
+  }
+
+  private getStaffRedirectUri() {
+    const uri = this.configService.get<string>('STAFF_WORKOS_REDIRECT_URI')?.trim();
+    if (!uri) throw new Error('STAFF_WORKOS_REDIRECT_URI is required for staff sign-in');
+    return uri;
   }
 
   private getLogoutReturnTo() {
@@ -113,7 +138,7 @@ export class WorkosService {
       enabled: this.isEnabled(),
       configured: this.isConfigured(),
       localLoginAllowed: this.getLocalLoginAllowed(),
-      preferredProvider: this.isEnabled() ? 'workos' : 'local-config',
+      preferredProvider: this.getAuthProvider() === 'workos' ? 'workos' : 'local-config',
       workos: {
         apiKeyConfigured: Boolean(this.configService.get<string>('WORKOS_API_KEY')),
         authkitDomain:
@@ -132,31 +157,35 @@ export class WorkosService {
   }
 
   getAuthorizationUrl(options: WorkosAuthorizationOptions = {}) {
-    if (!this.workos) {
+    const workos = options.audience === 'staff' ? this.staffWorkos : this.workos;
+    if (!workos || (options.audience === 'staff' && !this.isStaffAuthConfigured())) {
       throw new Error('WorkOS is not configured');
     }
 
-    return this.workos.userManagement.getAuthorizationUrl({
-      clientId: this.configService.getOrThrow<string>('WORKOS_CLIENT_ID'),
-      connectionId:
-        options.connectionId ||
-        this.configService.get<string>('WORKOS_CONNECTION_ID') ||
-        undefined,
+    return workos.userManagement.getAuthorizationUrl({
+      clientId: this.configService.getOrThrow<string>(options.audience === 'staff' ? 'STAFF_WORKOS_CLIENT_ID' : 'WORKOS_CLIENT_ID'),
+      connectionId: options.audience === 'staff'
+        ? undefined
+        : options.connectionId || this.configService.get<string>('WORKOS_CONNECTION_ID') || undefined,
       organizationId: options.organizationId,
       provider: options.provider || 'authkit',
-      redirectUri: this.getWorkosRedirectUri(),
+      redirectUri: options.audience === 'staff' ? this.getStaffRedirectUri() : this.getWorkosRedirectUri(),
       state: options.state,
+      codeChallenge: options.codeChallenge,
+      codeChallengeMethod: 'S256',
     });
   }
 
   async authenticateWithCode(options: WorkosAuthenticateWithCodeOptions) {
-    if (!this.workos) {
+    const workos = options.audience === 'staff' ? this.staffWorkos : this.workos;
+    if (!workos || (options.audience === 'staff' && !this.isStaffAuthConfigured())) {
       throw new Error('WorkOS is not configured');
     }
 
-    return this.workos.userManagement.authenticateWithCode({
-      clientId: this.configService.getOrThrow<string>('WORKOS_CLIENT_ID'),
+    return workos.userManagement.authenticateWithCode({
+      clientId: this.configService.getOrThrow<string>(options.audience === 'staff' ? 'STAFF_WORKOS_CLIENT_ID' : 'WORKOS_CLIENT_ID'),
       code: options.code,
+      codeVerifier: options.codeVerifier,
       invitationToken: options.invitationToken,
       ipAddress: options.ipAddress || undefined,
       userAgent: options.userAgent || undefined,
@@ -177,19 +206,24 @@ export class WorkosService {
     });
   }
 
-  getLogoutUrl(sessionId: string) {
-    if (!this.workos) {
+  getLogoutUrl(sessionId: string, audience: 'customer' | 'staff' = 'customer') {
+    const workos = audience === 'staff' ? this.staffWorkos : this.workos;
+    if (!workos) {
       throw new Error('WorkOS is not configured');
     }
 
-    return this.workos.userManagement.getLogoutUrl({
+    return workos.userManagement.getLogoutUrl({
       sessionId,
-      returnTo: this.getLogoutReturnTo(),
+      returnTo: audience === 'staff'
+        ? this.configService.getOrThrow<string>('STAFF_WORKOS_LOGOUT_REDIRECT_URI')
+        : this.getLogoutReturnTo(),
     });
   }
 
   async checkAvailability(timeoutMs = 3_000) {
     if (!this.workos) return false;
+    const local = ['development', 'test'].includes(this.configService.get<string>('NODE_ENV', 'development'));
+    if (!local && !this.configService.get<string>('WORKOS_WEBHOOK_SECRET')) return false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([

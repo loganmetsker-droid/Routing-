@@ -1,5 +1,6 @@
 import { AccessTime, LocalShipping, SupportAgent } from '@mui/icons-material';
-import { Box, Divider, Grid, Stack, Typography } from '@mui/material';
+import { Box, Button, Divider, Stack, Typography } from '@mui/material';
+import { useEffect, useState } from 'react';
 import { alpha } from '@mui/material/styles';
 import { useParams } from '../router';
 import { StatusPill, type StatusPillTone } from '../components/StatusPill';
@@ -21,7 +22,13 @@ function statusColor(status: string): StatusPillTone {
 export default function PublicTrackingPage() {
   const { token = '' } = useParams();
   const trackingQuery = usePublicTrackingQuery(token);
-  const tracking = trackingQuery.data ?? null;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const data = trackingQuery.data;
+  const tracking = !trackingQuery.isError && data && Date.parse(data.expiresAt) > now ? data : null;
 
   if (trackingQuery.isLoading) {
     return <LoadingState label="Loading tracking link..." minHeight="100vh" />;
@@ -42,10 +49,13 @@ export default function PublicTrackingPage() {
             '& .MuiTypography-body1': { color: alpha('#FFF8ED', 0.74) },
           }}
         >
-          <Typography variant="h2" sx={{ color: '#FFF8ED' }}>Tracking link unavailable</Typography>
+          <Typography variant="h2" component="h1" sx={{ color: '#FFF8ED' }}>Tracking link unavailable</Typography>
           <Typography variant="body1" sx={{ mt: 1, color: alpha('#FFF8ED', 0.74) }}>
             This tracking link could not be loaded. It may have expired or the route run is no longer available.
           </Typography>
+          <Button sx={{ mt: 2 }} variant="contained" disabled={trackingQuery.isFetching} onClick={() => void trackingQuery.refetch()}>
+            Try again
+          </Button>
         </SurfacePanel>
       </Box>
     );
@@ -53,6 +63,13 @@ export default function PublicTrackingPage() {
 
   const accent = tracking.organization.branding.accentColor || '#B97129';
   const brandName = tracking.organization.branding.brandName || tracking.organization.name;
+  const summaryOnly = !tracking.locationSharing || tracking.locationSharing.state === 'summary';
+  const latestTelemetry = !summaryOnly && tracking.locationSharing?.state === 'active'
+    && now - trackingQuery.dataUpdatedAt < 20_000 ? tracking.latestTelemetry : null;
+  const status = tracking.routeRun.status.toLowerCase();
+  const headline = summaryOnly
+    ? status === 'completed' ? 'Delivery completed' : status === 'cancelled' ? 'Delivery canceled' : 'Location sharing ended'
+    : tracking.organization.branding.trackingHeadline || 'Delivery tracking';
 
   return (
     <Box
@@ -67,7 +84,7 @@ export default function PublicTrackingPage() {
       }}
     >
       <TopoShellBackground active tone="black" />
-      <Box sx={{ maxWidth: 1280, mx: 'auto', position: 'relative', zIndex: 1 }}>
+      <Box sx={{ maxWidth: summaryOnly ? 760 : 1280, mx: 'auto', position: 'relative', zIndex: 1 }}>
         <Stack spacing={2.5}>
           <SurfacePanel
             variant="command"
@@ -85,41 +102,40 @@ export default function PublicTrackingPage() {
                 {brandName}
               </Typography>
               <Typography variant="h2" component="h1" sx={{ maxWidth: '14ch', color: '#FFF8ED' }}>
-                {tracking.organization.branding.trackingHeadline || 'Your delivery is on the way'}
+                {headline}
               </Typography>
               <Typography variant="body1" component="p" sx={{ maxWidth: 720, color: alpha('#FFF8ED', 0.74) }}>
-                {tracking.organization.branding.trackingSubtitle ||
-                  'Live route visibility, current delivery status, and proof-ready completion details.'}
+                {summaryOnly ? 'Live location is no longer shared. This status summary remains available until the link expires.' :
+                  'View the current delivery status. Location is shared only during the original active journey.'}
               </Typography>
               <Stack direction="row" spacing={1} flexWrap="wrap">
                 <StatusPill
                   label={tracking.routeRun.status.replace(/_/g, ' ')}
                   tone={statusColor(tracking.routeRun.status)}
                 />
-                <StatusPill label={`Route ${tracking.routeRun.id.slice(0, 8)}`} tone="accent" />
-                <StatusPill label={`${tracking.stops.length} stops`} tone="default" />
+                {!summaryOnly && <StatusPill label={`${tracking.stops.length} stops`} tone="default" />}
               </Stack>
             </Stack>
           </SurfacePanel>
 
-          <Grid container spacing={2.5}>
-            <Grid item xs={12} lg={4}>
+          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', lg: summaryOnly ? 'minmax(0, 1fr)' : 'minmax(0, 1fr) minmax(0, 2fr)' }, gap: 2.5, overflowWrap: 'anywhere' }}>
+            <Box sx={{ minWidth: 0 }}>
               <Stack spacing={2.5}>
                 <SurfacePanel variant="subtle">
                   <Stack spacing={1.5}>
                     <Stack direction="row" spacing={1} alignItems="center">
                       <AccessTime fontSize="small" />
-                      <Typography variant="h4">Delivery status</Typography>
+                      <Typography variant="h4" component="h2">Delivery status</Typography>
                     </Stack>
-                    <Typography variant="body2" color="text.secondary">
+                    {!summaryOnly && <Typography variant="body2" color="text.secondary">
                       Planned start: {tracking.routeRun.plannedStart || 'Pending'}
-                    </Typography>
-                    <Typography variant="body2" color="text.secondary">
+                    </Typography>}
+                    {!summaryOnly && <Typography variant="body2" color="text.secondary">
                       Started: {tracking.routeRun.actualStart || 'Not yet'}
-                    </Typography>
-                    <Typography variant="body2" color="text.secondary">
-                      Completed: {tracking.routeRun.completedAt || 'In progress'}
-                    </Typography>
+                    </Typography>}
+                    {tracking.routeRun.completedAt && <Typography variant="body2" color="text.secondary">
+                      Completed: {new Date(tracking.routeRun.completedAt).toLocaleString()}
+                    </Typography>}
                     <Divider />
                     <Typography variant="body2" color="text.secondary">
                       Link expires: {new Date(tracking.expiresAt).toLocaleString()}
@@ -127,11 +143,11 @@ export default function PublicTrackingPage() {
                   </Stack>
                 </SurfacePanel>
 
-                <SurfacePanel variant="subtle">
+                {!summaryOnly && <SurfacePanel variant="subtle">
                   <Stack spacing={1.5}>
                     <Stack direction="row" spacing={1} alignItems="center">
                       <LocalShipping fontSize="small" />
-                      <Typography variant="h4">Vehicle</Typography>
+                      <Typography variant="h4" component="h2">Vehicle</Typography>
                     </Stack>
                     <Typography variant="body2" color="text.secondary">
                       {tracking.vehicle
@@ -144,36 +160,36 @@ export default function PublicTrackingPage() {
                     <Divider />
                     <Typography variant="subtitle2">Latest telemetry</Typography>
                     <Typography variant="body2" color="text.secondary">
-                      {tracking.latestTelemetry
-                        ? `${tracking.latestTelemetry.latitude.toFixed(3)}, ${tracking.latestTelemetry.longitude.toFixed(3)} at ${new Date(tracking.latestTelemetry.timestamp).toLocaleTimeString()}`
-                        : 'Live vehicle telemetry is not available yet.'}
+                      {latestTelemetry
+                        ? `${latestTelemetry.latitude.toFixed(3)}, ${latestTelemetry.longitude.toFixed(3)} at ${new Date(latestTelemetry.timestamp).toLocaleTimeString()}`
+                        : 'Live location is not currently available.'}
                     </Typography>
                   </Stack>
-                </SurfacePanel>
+                </SurfacePanel>}
 
                 <SurfacePanel variant="subtle">
                   <Stack spacing={1.5}>
                     <Stack direction="row" spacing={1} alignItems="center">
                       <SupportAgent fontSize="small" />
-                      <Typography variant="h4">Support</Typography>
+                      <Typography variant="h4" component="h2">Support</Typography>
                     </Stack>
                     <Typography variant="body2" color="text.secondary">
-                      {tracking.organization.branding.supportEmail || 'dispatch@trovan.app'}
+                      {tracking.organization.branding.supportEmail || 'Contact the sender of your tracking link for assistance.'}
                     </Typography>
                     <Typography variant="body2" color="text.secondary">
-                      {tracking.organization.branding.supportPhone || '(555) 010-0000'}
+                      {tracking.organization.branding.supportPhone || ''}
                     </Typography>
                   </Stack>
                 </SurfacePanel>
               </Stack>
-            </Grid>
+            </Box>
 
-            <Grid item xs={12} lg={8}>
+            {!summaryOnly && <Box sx={{ minWidth: 0 }}>
               <SurfacePanel variant="command">
                 <Stack spacing={1.5}>
-                  <Typography variant="h3">Stop progress</Typography>
+                  <Typography variant="h3" component="h2">Stop progress</Typography>
                   <Typography variant="body2" color="text.secondary">
-                    A clear delivery timeline built for trust and readability, not marketing gradients.
+                    Confirmed progress for this journey.
                   </Typography>
                   <Stack spacing={1.25}>
                     {tracking.stops.map((stop) => (
@@ -209,8 +225,8 @@ export default function PublicTrackingPage() {
                   </Stack>
                 </Stack>
               </SurfacePanel>
-            </Grid>
-          </Grid>
+            </Box>}
+          </Box>
         </Stack>
       </Box>
     </Box>

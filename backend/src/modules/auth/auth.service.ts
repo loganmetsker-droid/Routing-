@@ -8,6 +8,10 @@ import { OrganizationsService } from '../organizations/organizations.service';
 import { AuthSession } from './entities/auth-session.entity';
 import { sanitizeSessionContext, SessionContext } from './session-context.util';
 import { AuditService } from '../../common/audit/audit.service';
+import { readCurrentAuthority } from './current-authority';
+import { assertWorkosSessionAllowed } from './workos-revocation.util';
+import { assertOrganizationServiceActive } from '../organizations/service-access';
+import { Organization } from '../organizations/entities/organization.entity';
 
 type AuthUser = {
   id: string;
@@ -26,7 +30,7 @@ function normalizeRoles(...values: Array<string | undefined | null>) {
     .map((role) => role.trim().toUpperCase())
     .filter(Boolean);
 
-  return Array.from(new Set(roles.length > 0 ? roles : ['ADMIN']));
+  return Array.from(new Set(roles));
 }
 
 @Injectable()
@@ -64,12 +68,22 @@ export class AuthService {
     authProvider: string,
     sessionContext?: SessionContext,
     providerSessionId?: string | null,
+    authAudience: 'customer' | 'staff' = 'customer',
   ) {
     const sanitizedContext = sanitizeSessionContext(sessionContext);
-    const session = await this.authSessions.save(
-      this.authSessions.create({
+    // Serialize session issuance with suspend/reactivate on the same organization
+    // row. Otherwise a callback can insert after the suspension revocation sweep.
+    const session = await this.authSessions.manager.transaction(async (manager) => {
+      if (!user.organizationId) throw new UnauthorizedException('Organization is required');
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: user.organizationId }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!organization) throw new UnauthorizedException('Organization is unavailable');
+      await assertOrganizationServiceActive(manager, user.organizationId);
+      const repository = manager.getRepository(AuthSession);
+      const created = await repository.save(repository.create({
         userId: user.id,
-        organizationId: user.organizationId || null,
+        organizationId: user.organizationId,
         email: user.email,
         authProvider,
         providerSessionId: providerSessionId || null,
@@ -77,8 +91,13 @@ export class AuthService {
         userAgent: sanitizedContext.userAgent,
         ipAddress: sanitizedContext.ipAddress,
         lastSeenAt: new Date(),
-      }),
-    );
+      }));
+      if (authProvider === 'workos') {
+        const authority = await readCurrentAuthority(manager, user.id, user.organizationId);
+        await assertWorkosSessionAllowed(manager, created, authority.user);
+      }
+      return created;
+    });
 
     const payload = {
       sub: user.id,
@@ -87,6 +106,7 @@ export class AuthService {
       role: user.role,
       roles: user.roles,
       authProvider,
+      authAudience,
       organizationId: user.organizationId,
       organizationSlug: user.organizationSlug,
       membershipId: user.membershipId,
@@ -101,7 +121,7 @@ export class AuthService {
       action: 'pilot.activation.login',
       source: authProvider === 'workos' ? 'integration' : 'user',
       newValue: { authProvider, roles: user.roles },
-      metadata: { organizationId: user.organizationId },
+      metadata: { organizationId: user.organizationId, authAudience },
     });
 
     return {
@@ -119,23 +139,28 @@ export class AuthService {
     return this.workosService.getConfiguration();
   }
 
-  async getWorkosAuthorizeUrl(organizationId?: string, state?: string) {
+  async getWorkosAuthorizeUrl(organizationId?: string, state?: string, codeChallenge?: string, audience: 'customer' | 'staff' = 'customer') {
+    if (!state || !/^[a-zA-Z0-9_-]{43}$/.test(state) || !codeChallenge || !/^[a-zA-Z0-9_-]{43}$/.test(codeChallenge)) {
+      throw new UnauthorizedException('A browser login transaction is required');
+    }
     if (!this.workosService.isConfigured()) {
+      return null;
+    }
+    if (audience === 'staff' && !this.workosService.isStaffAuthConfigured()) {
       return null;
     }
 
     return this.workosService.getAuthorizationUrl({
-      organizationId,
+      organizationId: audience === 'staff' ? undefined : organizationId,
+      audience,
       state,
+      codeChallenge,
     });
   }
 
   async login(email: string, password: string, sessionContext?: SessionContext) {
     const config = this.workosService.getConfiguration();
-    if (
-      config.preferredProvider === 'workos' &&
-      !config.localLoginAllowed
-    ) {
+    if (!config.localLoginAllowed) {
       throw new UnauthorizedException(
         'Password sign-in is disabled in this environment. Use WorkOS AuthKit.',
       );
@@ -154,19 +179,38 @@ export class AuthService {
     code: string,
     sessionContext?: SessionContext,
     invitationToken?: string,
+    codeVerifier?: string,
+    audience: 'customer' | 'staff' = 'customer',
   ) {
-    if (!this.workosService.isConfigured()) {
+    if (!codeVerifier || !/^[a-zA-Z0-9_-]{43}$/.test(codeVerifier)) throw new UnauthorizedException('Login verifier is required');
+    if (!this.workosService.isConfigured() || (audience === 'staff' && !this.workosService.isStaffAuthConfigured())) {
       throw new UnauthorizedException('WorkOS is not configured');
     }
 
     const response = await this.workosService.authenticateWithCode({
+      audience,
       code,
+      codeVerifier,
       invitationToken,
       ipAddress: sessionContext?.ipAddress || null,
       userAgent: sessionContext?.userAgent || null,
     });
 
     const claims = this.decodeJwtClaims(response.accessToken);
+    const expectedClientId = this.configService.get<string>(
+      audience === 'staff' ? 'STAFF_WORKOS_CLIENT_ID' : 'WORKOS_CLIENT_ID',
+    )?.trim();
+    if (!expectedClientId || claims.client_id !== expectedClientId) {
+      throw new UnauthorizedException('WorkOS application mismatch');
+    }
+    const approvedIds = (this.configService.get<string>('TROVAN_OPERATOR_WORKOS_USER_IDS') || '')
+      .split(',').map((id) => id.trim()).filter(Boolean);
+    if (audience === 'staff') {
+      if (!approvedIds.includes(response.user.id) || !this.configService.get<string>('TROVAN_OPERATOR_ORGANIZATION_ID')) {
+        throw new UnauthorizedException('Trovan staff identity required');
+      }
+    }
+
     const providerRoles = normalizeRoles(
       typeof claims.role === 'string' ? claims.role : undefined,
     );
@@ -187,6 +231,13 @@ export class AuthService {
       requestedRoles: providerRoles,
     });
 
+    if (audience === 'staff' && provisioned.organization.id !== this.configService.get<string>('TROVAN_OPERATOR_ORGANIZATION_ID')) {
+      throw new UnauthorizedException('Trovan staff organization required');
+    }
+    if (audience === 'customer' && provisioned.organization.id === this.configService.get<string>('TROVAN_OPERATOR_ORGANIZATION_ID')) {
+      throw new UnauthorizedException('Trovan operator organization requires staff sign-in');
+    }
+
     return this.createApplicationSession(
       {
         id: provisioned.user.id,
@@ -201,6 +252,7 @@ export class AuthService {
       'workos',
       sessionContext,
       typeof claims.sid === 'string' ? claims.sid : null,
+      audience,
     );
   }
 
@@ -277,7 +329,7 @@ export class AuthService {
     };
   }
 
-  async getLogoutUrl(sessionId: string, userId: string) {
+  async getLogoutUrl(sessionId: string, userId: string, audience: 'customer' | 'staff' = 'customer') {
     if (!sessionId) {
       return null;
     }
@@ -288,8 +340,10 @@ export class AuthService {
       return null;
     }
 
+    await this.authSessions.update({ id: session.id, userId }, { revokedAt: new Date() });
+
     if (session.authProvider === 'workos' && session.providerSessionId) {
-      return this.workosService.getLogoutUrl(session.providerSessionId);
+      return this.workosService.getLogoutUrl(session.providerSessionId, audience);
     }
 
     return null;

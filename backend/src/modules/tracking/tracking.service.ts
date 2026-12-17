@@ -6,10 +6,14 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, LessThanOrEqual, Repository } from 'typeorm';
 import { Telemetry } from './entities/telemetry.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Driver } from '../drivers/entities/driver.entity';
+import { Organization } from '../organizations/entities/organization.entity';
+import { assertOrganizationServiceActive } from '../organizations/service-access';
+import { latestPlausibleTelemetryTimestamp, TELEMETRY_FUTURE_SKEW_MS } from './tracking.constants';
+import { TelemetryAdmissionService } from './telemetry-admission.service';
 
 export type TrackingActorContext = {
   userId?: string;
@@ -89,6 +93,7 @@ export class TrackingService {
     private readonly vehicleRepository: Repository<Vehicle>,
     @InjectRepository(Driver)
     private readonly driverRepository: Repository<Driver>,
+    private readonly telemetryAdmission: TelemetryAdmissionService = new TelemetryAdmissionService(),
   ) {}
 
   private mapLocationRow(row: any): VehicleLocation {
@@ -141,6 +146,7 @@ export class TrackingService {
   private async assertTelemetryIngestAllowed(
     vehicle: Vehicle,
     actor?: TrackingActorContext,
+    manager?: EntityManager,
   ) {
     const roles = this.actorRoles(actor);
     const isDriver = roles.includes('DRIVER');
@@ -158,16 +164,45 @@ export class TrackingService {
       throw new ForbiddenException('Driver assignment is required to ingest location');
     }
 
-    const driver = await this.driverRepository.findOne({
+    const driver = await (manager?.getRepository(Driver) ?? this.driverRepository).findOne({
       where: {
         email: actor.email,
         organizationId: actor.organizationId,
       },
+      ...(manager ? { lock: { mode: 'pessimistic_write' as const } } : {}),
     });
 
     if (!driver || driver.currentVehicleId !== vehicle.id) {
       throw new ForbiddenException('Driver is not assigned to this vehicle');
     }
+  }
+
+  private withActiveLocationRead<T>(organizationId: string, read: () => Promise<T>): Promise<T> {
+    if (!organizationId) {
+      throw new ForbiddenException('Organization scope required');
+    }
+    return this.telemetryRepository.manager.transaction(async (manager) => {
+      // Hold the same organization row that suspension takes for writing until
+      // all coordinates have been read. Guard admission alone is not atomic.
+      const organization = await manager.getRepository(Organization).findOne({
+        where: { id: organizationId },
+        lock: { mode: 'pessimistic_read' },
+      });
+      if (!organization) {
+        throw new ForbiddenException('Organization service unavailable');
+      }
+      await assertOrganizationServiceActive(manager, organizationId);
+      return read();
+    });
+  }
+
+  getActiveOverview(options: { organizationId: string; freshnessMinutes?: number }) {
+    return this.withActiveLocationRead(options.organizationId, () => this.getOverview(options));
+  }
+
+  getActiveVehicleLocationHistory(vehicleId: string, hours: number, organizationId: string) {
+    return this.withActiveLocationRead(organizationId,
+      () => this.getVehicleLocationHistory(vehicleId, hours, organizationId));
   }
 
   /**
@@ -178,6 +213,10 @@ export class TrackingService {
     freshnessMinutes?: number;
   }): Promise<VehicleLocation[]> {
     const freshnessMinutes = Math.max(1, Math.min(24 * 60, options?.freshnessMinutes ?? 60));
+    const telemetryTablePath = (this.telemetryRepository.metadata?.tablePath || 'telemetry')
+      .split('.')
+      .map((part) => `"${part.replaceAll('"', '""')}"`)
+      .join('.');
     this.logger.debug(
       `Fetching latest vehicle locations from telemetry (org=${options?.organizationId ?? 'all'}, freshnessMinutes=${freshnessMinutes})`,
     );
@@ -200,10 +239,14 @@ export class TrackingService {
       .andWhere(
         `telemetry.id IN (
           SELECT DISTINCT ON (inner_telemetry.vehicle_id) inner_telemetry.id
-          FROM telemetry inner_telemetry
+          FROM ${telemetryTablePath} inner_telemetry
+          WHERE inner_telemetry.timestamp <= NOW() + (:futureSkewMinutes * INTERVAL '1 minute')
           ORDER BY inner_telemetry.vehicle_id, inner_telemetry.timestamp DESC
         )`,
       )
+      .andWhere('telemetry.timestamp <= NOW() + (:futureSkewMinutes * INTERVAL \'1 minute\')', {
+        futureSkewMinutes: TELEMETRY_FUTURE_SKEW_MS / 60_000,
+      })
       .andWhere('telemetry.timestamp >= NOW() - (:freshnessMinutes * INTERVAL \'1 minute\')', {
         freshnessMinutes,
       })
@@ -241,6 +284,9 @@ export class TrackingService {
       .where('telemetry.vehicle_id = :vehicleId', { vehicleId })
       .andWhere('telemetry.timestamp >= NOW() - (:hours * INTERVAL \'1 hour\')', {
         hours: boundedHours,
+      })
+      .andWhere('telemetry.timestamp <= NOW() + (:futureSkewMinutes * INTERVAL \'1 minute\')', {
+        futureSkewMinutes: TELEMETRY_FUTURE_SKEW_MS / 60_000,
       })
       .orderBy('telemetry.timestamp', 'DESC')
       .limit(TRACKING_HISTORY_POINT_LIMIT)
@@ -313,6 +359,9 @@ export class TrackingService {
       baseQuery
         .clone()
         .select('telemetry.timestamp', 'timestamp')
+        .andWhere('telemetry.timestamp <= NOW() + (:futureSkewMinutes * INTERVAL \'1 minute\')', {
+          futureSkewMinutes: TELEMETRY_FUTURE_SKEW_MS / 60_000,
+        })
         .orderBy('telemetry.timestamp', 'DESC')
         .limit(1)
         .getRawOne(),
@@ -349,31 +398,40 @@ export class TrackingService {
     if (!input.vehicleId) {
       throw new BadRequestException('vehicleId is required');
     }
-    if (typeof input.lat !== 'number' || Number.isNaN(input.lat)) {
-      throw new BadRequestException('lat must be a valid number');
+    if (typeof input.lat !== 'number' || !Number.isFinite(input.lat) || input.lat < -90 || input.lat > 90) {
+      throw new BadRequestException('lat must be between -90 and 90');
     }
-    if (typeof input.lng !== 'number' || Number.isNaN(input.lng)) {
-      throw new BadRequestException('lng must be a valid number');
+    if (typeof input.lng !== 'number' || !Number.isFinite(input.lng) || input.lng < -180 || input.lng > 180) {
+      throw new BadRequestException('lng must be between -180 and 180');
     }
-
-    const vehicle = await this.findVehicleForOrganization(
-      input.vehicleId,
-      input.organizationId,
-    );
-    await this.assertTelemetryIngestAllowed(vehicle, actor);
+    if (actor?.organizationId && input.organizationId && actor.organizationId !== input.organizationId) {
+      throw new NotFoundException(`Vehicle not found: ${input.vehicleId}`);
+    }
     const timestamp = input.timestamp ? new Date(input.timestamp) : new Date();
 
     if (Number.isNaN(timestamp.getTime())) {
       throw new BadRequestException('timestamp must be a valid ISO-8601 date');
     }
+    if (timestamp.getTime() > Date.now() + TELEMETRY_FUTURE_SKEW_MS) {
+      throw new BadRequestException('timestamp cannot be more than five minutes in the future');
+    }
 
-    await this.vehicleRepository.update(vehicle.id, {
-      currentLocation: { lat: input.lat, lng: input.lng } as any,
-      ...(typeof input.odometer === 'number'
-        ? { currentOdometerKm: input.odometer }
-        : {}),
-    });
+    // Both the socket and REST paths share this actor-wide gate before any
+    // vehicle lookup or write transaction. A vehicle ID chosen by a caller
+    // cannot create a fresh rate-limit bucket.
+    await this.telemetryAdmission.admit(
+      actor?.organizationId || input.organizationId,
+      actor?.userId || actor?.email,
+    );
 
+    const vehicle = await this.findVehicleForOrganization(
+      input.vehicleId,
+      input.organizationId,
+    );
+    if (actor?.organizationId && vehicle.organizationId !== actor.organizationId) {
+      throw new NotFoundException(`Vehicle not found: ${input.vehicleId}`);
+    }
+    await this.assertTelemetryIngestAllowed(vehicle, actor);
     const telemetry = this.telemetryRepository.create({
       vehicleId: vehicle.id,
       location: { lat: input.lat, lng: input.lng },
@@ -386,19 +444,87 @@ export class TrackingService {
       metadata: input.metadata ?? null,
     });
 
-    await this.telemetryRepository.save(telemetry);
+    return this.telemetryRepository.manager.transaction(async (manager) => {
+      // Serialize the write with manual service suspension. Authorization at the
+      // socket boundary may have happened before the suspension committed.
+      const organization = vehicle.organizationId && await manager.getRepository(Organization).findOne({
+        where: { id: vehicle.organizationId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!organization) {
+        throw new NotFoundException(`Vehicle not found: ${input.vehicleId}`);
+      }
+      await assertOrganizationServiceActive(manager, organization.id);
+      const transactionVehicleRepository = manager.getRepository(Vehicle);
+      const transactionTelemetryRepository = manager.getRepository(Telemetry);
+      const lockedVehicle = await transactionVehicleRepository.findOne({
+        where: { id: vehicle.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedVehicle ||
+        (input.organizationId && lockedVehicle.organizationId !== input.organizationId) ||
+        (actor?.organizationId && lockedVehicle.organizationId !== actor.organizationId)) {
+        throw new NotFoundException(`Vehicle not found: ${input.vehicleId}`);
+      }
+      // The assignment is mutable. Check it under a row lock in the same
+      // transaction that commits the GPS point, so reassignment cannot race it.
+      await this.assertTelemetryIngestAllowed(lockedVehicle, actor, manager);
 
-    return {
-      vehicleId: vehicle.id,
-      organizationId: vehicle.organizationId,
-      location: {
-        lat: input.lat,
-        lng: input.lng,
-      },
-      speed: input.speed,
-      heading: input.heading,
-      timestamp: telemetry.timestamp.toISOString(),
-      persisted: true,
-    };
+      // The vehicle row lock serializes concurrent reports from multiple
+      // sockets/replicas, so two copies of the same fix cannot both insert.
+      const duplicate = await transactionTelemetryRepository.findOne({
+        where: {
+          vehicleId: lockedVehicle.id,
+          timestamp,
+          location: { lat: input.lat, lng: input.lng },
+        },
+      });
+      if (duplicate) {
+        return {
+          vehicleId: lockedVehicle.id,
+          organizationId: lockedVehicle.organizationId,
+          location: { lat: input.lat, lng: input.lng },
+          speed: input.speed,
+          heading: input.heading,
+          timestamp: duplicate.timestamp.toISOString(),
+          persisted: false,
+          duplicate: true,
+          currentPositionUpdated: false,
+        };
+      }
+
+      const latest = await transactionTelemetryRepository.findOne({
+        where: {
+          vehicleId: lockedVehicle.id,
+          timestamp: LessThanOrEqual(latestPlausibleTelemetryTimestamp()),
+        },
+        order: { timestamp: 'DESC' },
+      });
+      const savedTelemetry = await transactionTelemetryRepository.save(telemetry);
+      const currentPositionUpdated = !latest || timestamp.getTime() >= new Date(latest.timestamp).getTime();
+
+      if (currentPositionUpdated) {
+        await transactionVehicleRepository.update(lockedVehicle.id, {
+          currentLocation: { lat: input.lat, lng: input.lng } as any,
+          ...(typeof input.odometer === 'number'
+            ? { currentOdometerKm: input.odometer }
+            : {}),
+        });
+      }
+
+      return {
+        vehicleId: lockedVehicle.id,
+        organizationId: lockedVehicle.organizationId,
+        location: {
+          lat: input.lat,
+          lng: input.lng,
+        },
+        speed: input.speed,
+        heading: input.heading,
+        timestamp: savedTelemetry.timestamp.toISOString(),
+        persisted: true,
+        currentPositionUpdated,
+      };
+    });
   }
 }

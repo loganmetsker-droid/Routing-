@@ -6,6 +6,10 @@ NODE_HOME="${HOME}/.local/node-v20.20.1-linux-x64"
 NODE_BIN="${NODE_HOME}/bin"
 PID_DIR="${ROOT_DIR}/.tmp"
 FRONTEND_HOST="${FRONTEND_HOST:-127.0.0.1}"
+case "$FRONTEND_HOST" in
+  127.0.0.1|localhost) FRONTEND_HOST=127.0.0.1 ;;
+  *) echo 'Synthetic UI preview requires a loopback host: 127.0.0.1 or localhost.' >&2; exit 1 ;;
+esac
 FRONTEND_PORT="${FRONTEND_PORT:-5184}"
 MOCK_API_PORT="${MOCK_API_PORT:-3001}"
 FRONTEND_URL="http://${FRONTEND_HOST}:${FRONTEND_PORT}"

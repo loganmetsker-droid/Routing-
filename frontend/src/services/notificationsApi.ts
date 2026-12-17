@@ -9,6 +9,7 @@ type NotificationsOverviewRecord = {
   smsProvider: string;
   sentLast24Hours: number;
   failedLast24Hours: number;
+  unconfirmedLast24Hours: number;
   controls: {
     emailReady: boolean;
     smsReady: boolean;
@@ -44,6 +45,10 @@ const normalizeNotificationsOverview = (
       typeof record.failedLast24Hours === 'number'
         ? record.failedLast24Hours
         : 0,
+    unconfirmedLast24Hours:
+      typeof record.unconfirmedLast24Hours === 'number'
+        ? record.unconfirmedLast24Hours
+        : 0,
     controls: {
       emailReady: Boolean(controls.emailReady),
       smsReady: Boolean(controls.smsReady),
@@ -59,6 +64,7 @@ export async function getNotificationsOverview(): Promise<NotificationsOverviewR
       smsProvider: 'disabled',
       sentLast24Hours: 18,
       failedLast24Hours: 2,
+      unconfirmedLast24Hours: 1,
       controls: {
         emailReady: true,
         smsReady: false,
@@ -75,9 +81,10 @@ export async function getNotificationsOverview(): Promise<NotificationsOverviewR
   return normalizeNotificationsOverview(data.overview);
 }
 
-export function useNotificationsOverviewQuery() {
+export function useNotificationsOverviewQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.notificationsOverview,
     queryFn: getNotificationsOverview,
+    enabled,
   });
 }

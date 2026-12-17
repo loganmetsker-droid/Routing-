@@ -1,6 +1,7 @@
 import { Box, Divider, Typography } from '@mui/material';
 import { alpha } from '@mui/material/styles';
-import { MapContainer, TileLayer, Polyline, Marker, Popup, Tooltip as LeafletTooltip } from 'react-leaflet';
+import { MapContainer, Polyline, Marker, Popup, Tooltip as LeafletTooltip } from 'react-leaflet';
+import { FleetBasemap } from '../maps/FleetBasemap';
 import StatusPill from '../ui/StatusPill';
 import { MapFilmOverlay, trovanMapLayer } from '../maps/mapPresentation';
 import 'leaflet/dist/leaflet.css';
@@ -73,13 +74,11 @@ export default function MapPanel({
           border: '1px solid',
           borderColor: 'divider',
           boxShadow: 'inset 0 0 0 1px rgba(148,163,184,0.08)',
+          '& .leaflet-tile-pane': { filter: trovanMapLayer.tileFilter },
         }}
       >
-        <MapContainer attributionControl={false} center={mapCenter} zoom={mapZoom} style={{ height: '100%', width: '100%' }} scrollWheelZoom className="trovan-map">
-          <TileLayer
-            attribution={trovanMapLayer.attribution}
-            url={trovanMapLayer.url}
-          />
+        <MapContainer attributionControl center={mapCenter} zoom={mapZoom} style={{ height: '100%', width: '100%' }} scrollWheelZoom className="trovan-map">
+          <FleetBasemap />
           {mapRoutes.map((route: any) => {
             if (!route.positions || route.positions.length === 0) return null;
             const positions = route.positions.map((pos: any) => [pos.lat, pos.lng]);

@@ -1,3 +1,4 @@
+import { Roles } from '../../common/decorators/roles.decorator';
 import {
   Controller,
   Get,
@@ -23,11 +24,13 @@ type AuthenticatedRequest = {
 
 @ApiTags('customers')
 @ApiBearerAuth()
+@Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
 @Controller('customers')
 export class CustomersController {
   constructor(private readonly customersService: CustomersService) {}
 
   @Post()
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async create(
     @Req() req: AuthenticatedRequest,
     @Body() createCustomerDto: CreateCustomerDto,
@@ -56,6 +59,7 @@ export class CustomersController {
   }
 
   @Patch(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async update(
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
@@ -70,6 +74,7 @@ export class CustomersController {
   }
 
   @Delete(':id')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async remove(
     @Req() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,

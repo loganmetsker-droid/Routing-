@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { assertProtectedProductionBuild, assertProtectedStagingBuild } from './staging-build-env.mjs';
 
 const frontendHost = '127.0.0.1';
 
@@ -8,12 +9,15 @@ const isTruthy = (value: string | undefined) =>
   ['1', 'true', 'yes', 'on'].includes(String(value || '').trim().toLowerCase());
 
 export default defineConfig(({ mode }) => {
-  const env = {
+  const staging = mode === 'staging';
+  const releaseProduction = mode === 'release-production';
+  const protectedBuild = staging || releaseProduction;
+  const env = protectedBuild ? process.env : {
     ...loadEnv(mode, process.cwd(), ''),
     ...process.env,
   };
-  const releaseSha =
-    env.VITE_RELEASE_SHA || env.VERCEL_GIT_COMMIT_SHA || 'unknown';
+  if (staging) assertProtectedStagingBuild(env);
+  if (releaseProduction) assertProtectedProductionBuild(env);
 
   if (!['development', 'test', 'local'].includes(mode)) {
     if (isTruthy(env.VITE_AUTH_BYPASS) || isTruthy(env.VITE_MOCK_PREVIEW)) {
@@ -29,15 +33,8 @@ export default defineConfig(({ mode }) => {
   const productionSourcemaps = isTruthy(env.VITE_ENABLE_PRODUCTION_SOURCEMAPS);
 
   return {
-    plugins: [
-      {
-        name: 'release-identity-meta',
-        transformIndexHtml(html) {
-          return html.replace('__TROVAN_RELEASE_SHA__', releaseSha);
-        },
-      },
-      react(),
-    ],
+    ...(protectedBuild ? { envDir: false as const } : {}),
+    plugins: [react()],
     test: {
       include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
       exclude: [],
@@ -71,7 +68,7 @@ export default defineConfig(({ mode }) => {
       strictPort: true,
     },
     build: {
-      sourcemap: mode === 'production' ? productionSourcemaps : true,
+      sourcemap: protectedBuild ? false : mode === 'production' ? productionSourcemaps : true,
       chunkSizeWarningLimit: 650,
       rollupOptions: {
         output: {

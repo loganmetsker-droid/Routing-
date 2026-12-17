@@ -2,6 +2,7 @@ export const DomainEvents = {
   route: {
     created: 'route.created',
     updated: 'route.updated',
+    draftUpdated: 'route.draft_updated',
     deleted: 'route.deleted',
     optimizationRequested: 'route.optimization_requested',
     optimizationCompleted: 'route.optimization_completed',

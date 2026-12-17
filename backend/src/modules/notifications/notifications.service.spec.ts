@@ -1,4 +1,7 @@
 import { NotificationsService } from './notifications.service';
+import { NotificationDelivery } from './entities/notification-delivery.entity';
+import { Organization } from '../organizations/entities/organization.entity';
+import { OrganizationServiceAccess } from '../organizations/entities/organization-service-access.entity';
 
 describe('NotificationsService', () => {
   const createRepository = <T extends Record<string, unknown>>(initial: T[] = []) => {
@@ -17,13 +20,59 @@ describe('NotificationsService', () => {
           Object.entries(where).every(([key, value]) => item[key] === value),
         ) || null,
       ),
-      save: jest.fn(async (value: T) => value),
+      save: jest.fn(async (value: T) => {
+        const index = items.findIndex((item) => item.id === value.id);
+        if (index >= 0) items[index] = value;
+        else items.push(value);
+        return value;
+      }),
     } as any;
+  };
+
+  const bindTransaction = (deliveries: any, organizations: any, access = createRepository()) => {
+    deliveries.manager = { transaction: (work: (manager: unknown) => Promise<unknown>) => work({
+      getRepository: (entity: unknown) => entity === Organization ? organizations
+        : entity === OrganizationServiceAccess ? access
+          : entity === NotificationDelivery ? deliveries : null,
+    }) };
   };
 
   const createConfig = (values: Record<string, string> = {}) => ({
     get: jest.fn((key: string, fallback?: string) => values[key] ?? fallback),
   }) as any;
+
+  it('requires organization scope before querying notification diagnostics', async () => {
+    const deliveries = createRepository();
+    const service = new NotificationsService(deliveries, createRepository(), createRepository(), createRepository(), createConfig());
+    await expect(service.getOverview(undefined as never)).rejects.toThrow('Organization scope is required');
+    await expect(service.getOverview(' ')).rejects.toThrow('Organization scope is required');
+    expect(deliveries.find).not.toHaveBeenCalled();
+    expect(deliveries.count).not.toHaveBeenCalled();
+    await service.getOverview('org-a');
+    expect(deliveries.find).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-a' } }));
+  });
+
+  it('reads route deliveries on the supplied transaction connection', async () => {
+    const fallback = createRepository();
+    const transactionDeliveries = createRepository([{
+      id: 'delivery-1', organizationId: 'org-1', routeId: 'route-1',
+    }]);
+    const service = new NotificationsService(
+      fallback, createRepository(), createRepository(), createRepository(), createConfig(),
+    );
+    const manager = { getRepository: (entity: unknown) => {
+      if (entity !== NotificationDelivery) throw new Error('Unexpected transaction repository');
+      return transactionDeliveries;
+    } };
+
+    await expect(service.list('org-1', 'route-1', manager as any)).resolves.toHaveLength(1);
+    expect(transactionDeliveries.find).toHaveBeenCalledWith({
+      where: { organizationId: 'org-1', routeId: 'route-1' },
+      order: { createdAt: 'DESC' },
+      take: 100,
+    });
+    expect(fallback.find).not.toHaveBeenCalled();
+  });
 
   it('returns bounded pilot-safe notification defaults with SMS disabled', async () => {
     const organizations = createRepository([{
@@ -93,6 +142,7 @@ describe('NotificationsService', () => {
       name: 'Acme Fleet',
       settings: { notifications: { emailEnabled: true } },
     }]);
+    bindTransaction(deliveries, organizations);
     const service = new NotificationsService(
       deliveries,
       jobs,
@@ -121,6 +171,11 @@ describe('NotificationsService', () => {
 
   it('records disabled event types as skipped without contacting providers', async () => {
     const deliveries = createRepository();
+    const organizations = createRepository([{
+      id: 'org-1', name: 'Acme Fleet',
+      settings: { notifications: { scheduledEnabled: false } },
+    }]);
+    bindTransaction(deliveries, organizations);
     const service = new NotificationsService(
       deliveries,
       createRepository([{
@@ -129,11 +184,7 @@ describe('NotificationsService', () => {
         customerEmail: 'customer@example.com',
       }]),
       createRepository(),
-      createRepository([{
-        id: 'org-1',
-        name: 'Acme Fleet',
-        settings: { notifications: { scheduledEnabled: false } },
-      }]),
+      organizations,
       createConfig({ POSTMARK_SERVER_TOKEN: 'configured-for-test' }),
     );
 
@@ -158,5 +209,64 @@ describe('NotificationsService', () => {
       }),
     ]));
     expect(deliveries.save).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not contact Postmark for a suspended customer', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ MessageID: 'should-not-send' }) }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const deliveries = createRepository();
+      const organizations = createRepository([{ id: 'org-1', name: 'Acme Fleet', settings: {} }]);
+      const access = createRepository([{ organizationId: 'org-1', status: 'suspended' }]);
+      bindTransaction(deliveries, organizations, access);
+      const service = new NotificationsService(deliveries,
+        createRepository([{ id: 'job-1', organizationId: 'org-1', customerEmail: 'customer@example.test' }]),
+        createRepository(), organizations,
+        createConfig({ POSTMARK_SERVER_TOKEN: 'synthetic-only', POSTMARK_FROM_EMAIL: 'sender@example.test' }));
+      const result = await service.notifyCustomer({ organizationId: 'org-1', routeId: 'route-1',
+        jobId: 'job-1', eventType: 'en_route' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(result.every((delivery) => delivery.status === 'SKIPPED')).toBe(true);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('records an uncertain provider result without marking it as a confirmed failure', async () => {
+    const fetchMock = vi.fn(async () => { throw new Error('synthetic connection lost after request'); });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const deliveries = createRepository();
+      const organizations = createRepository([{ id: 'org-1', name: 'Acme Fleet', settings: {} }]);
+      bindTransaction(deliveries, organizations);
+      const service = new NotificationsService(deliveries,
+        createRepository([{ id: 'job-1', organizationId: 'org-1', customerEmail: 'customer@example.test' }]),
+        createRepository(), organizations,
+        createConfig({ POSTMARK_SERVER_TOKEN: 'synthetic-only', POSTMARK_FROM_EMAIL: 'sender@example.test' }));
+      const result = await service.notifyCustomer({ organizationId: 'org-1', routeId: 'route-1',
+        jobId: 'job-1', eventType: 'en_route' });
+      expect(result.find((delivery) => delivery.channel === 'EMAIL')).toMatchObject({ status: 'UNKNOWN' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each([
+    [503, {}, 'UNKNOWN'],
+    [400, { Message: 'Synthetic request rejected' }, 'FAILED'],
+    [200, {}, 'UNKNOWN'],
+  ])('classifies Postmark HTTP %s with receipt %j as %s', async (status, payload, expected) => {
+    const fetchMock = vi.fn(async () => ({ ok: status === 200, status, json: async () => payload }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const deliveries = createRepository();
+      const organizations = createRepository([{ id: 'org-1', name: 'Acme Fleet', settings: {} }]);
+      bindTransaction(deliveries, organizations);
+      const service = new NotificationsService(deliveries,
+        createRepository([{ id: 'job-1', organizationId: 'org-1', customerEmail: 'customer@example.test' }]),
+        createRepository(), organizations,
+        createConfig({ POSTMARK_SERVER_TOKEN: 'synthetic-only', POSTMARK_FROM_EMAIL: 'sender@example.test' }));
+      const result = await service.notifyCustomer({ organizationId: 'org-1', routeId: 'route-1',
+        jobId: 'job-1', eventType: 'en_route' });
+      expect(result[0].status).toBe(expected);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
   });
 });

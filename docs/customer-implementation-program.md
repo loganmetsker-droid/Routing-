@@ -1,12 +1,14 @@
 # Customer Implementation Program
 
-Version 1.2 - reviewed 2026-08-19
+Curriculum version 1.2. The Jobs procedures and companion guide were updated 2026-12-10; the lesson recertification version is unchanged.
 
 ## Purpose
 
 This is the acceptance map for the customer-led implementation and training program. A customer may use video, written procedures, or both. The required workspace task, knowledge check, and saved readiness evidence are the same in either format.
 
 The searchable Academy guide is canonical. The versioned Customer Launch Docket is the printable handoff companion.
+
+For an assisted first-fleet session, use the [operator-led script and two-stop rehearsal file](runbooks/operator-first-fleet-onboarding.md). It separates a successful preview from a verified save and names the stop conditions before dispatch.
 
 ## Start-to-finish curriculum
 
@@ -33,7 +35,7 @@ Total: 8 stages and 21 written procedures.
 - Customer Launch Docket PDF: `/downloads/trovan-customer-launch-docket-v1.pdf`
 - Driver Quick Start PDF: `/downloads/trovan-driver-quick-start-v1.pdf`
 - Six captioned local-AI lessons: `frontend/public/training/*.mp4`
-- Seventeen Playwright-captured annotated screenshots: `frontend/public/training/guides/*.png`
+- Eighteen Playwright-captured annotated screenshots: `frontend/public/training/guides/*.png`
 
 ## Training-media acceptance
 
@@ -55,8 +57,10 @@ The guide contains common implementation Q&A and symptom-first troubleshooting. 
 
 - Catalog unit tests validate role filtering, media fields, content versions, 8 stages, 21 unique procedures, chapter-to-procedure mappings, screenshots, Q&A, and troubleshooting.
 - Playwright tests validate public support search and downloads, Owner access to all stages and procedures, image responses, video chapter seeking, persisted lesson completion, and the mobile Driver guide.
+- The preview browser cases use synthetic browser storage, not the production API. For a **real local** progress check, build the backend, then run `PLAYWRIGHT_CHANNEL=chrome node scripts/rehearse-first-fleet-academy.mjs` from an isolated checkout. The harness requires installed PostgreSQL with PostGIS (set `FLEET_PG_BIN` to its binary directory if needed), Redis and a local browser. It provisions its own empty local database, leaves email unconfigured, rejects one submission, retries against the real API, and signs in again in a new browser context to compare the saved lesson to PostgreSQL. It never takes an existing database URL. This is not evidence of hosted WorkOS, actual email delivery or a customer's signoff.
+- The same real-local rehearsal also checks the signed-in owner's team membership, a genuinely empty invitation list, and keyboard recovery when invitation or readiness evidence is unavailable. It never creates an invitation.
 - Media scripts validate minimum duration, caption coverage, 30 fps video, H.264/AAC codecs, and zero spoken brand-name detections.
-- The docket builder fails when a required screenshot is missing. Every generated PDF page is rendered to PNG and reviewed for layout, clipping, and legibility.
+- The docket builder fails when a required screenshot is missing. For a full release, render every PDF page and review layout, clipping, and legibility. For a targeted guide correction, verify that only the intended package entries changed and inspect the rendered pages affected by the correction.
 
 ## Readiness rule
 

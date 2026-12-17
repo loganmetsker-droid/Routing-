@@ -5,6 +5,8 @@ import {
   publicMarketingRoutes,
   resourceCards,
   securityControlCopy,
+  securityControls,
+  supportFaqs,
   testimonialProofItems,
 } from './publicSiteData';
 
@@ -53,6 +55,19 @@ describe('public site content guardrails', () => {
     expect(proofText).not.toMatch(/Acme|Globex|Initech|customer quote|five stars/i);
   });
 
+  it('separates recovery evidence on request from implemented application controls', () => {
+    const controls = [...securityControlCopy, ...securityControls.map((item) => item.body)].join(' ');
+    expect(controls).toMatch(/request[^.]*recovery evidence/i);
+    expect(controls).not.toMatch(/verified baseline|backup\/restore posture/i);
+  });
+
+  it('directs tracking incidents to support without sharing the access link', () => {
+    const answer = supportFaqs.find((faq) => faq.category === 'Tracking')?.answer;
+    expect(answer).toMatch(/do not (share|send)[^.]*tracking link/i);
+    expect(answer).toMatch(/request ID/i);
+    expect(answer).not.toMatch(/include the link/i);
+  });
+
   it('keeps analytics and marketing cookie preferences disabled until configured', () => {
     expect(cookiePreferenceDefaults).toEqual({
       essential: true,
@@ -71,7 +86,7 @@ describe('public site content guardrails', () => {
       .join(' ');
     const resourceText = resourceCards.map((card) => `${card.title} ${card.body}`).join(' ');
 
-    expect(`${legalText} ${resourceText}`).not.toMatch(/draft|should be reviewed|formal legal publication|launch review/i);
+    expect(`${legalText} ${resourceText}`).not.toMatch(/draft|should be reviewed|formal legal publication|launch review|in this pass|counsel review is recommended/i);
   });
 
   it('publishes an accessibility target without claiming certification', () => {

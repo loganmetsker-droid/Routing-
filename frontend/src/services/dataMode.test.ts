@@ -34,6 +34,52 @@ describe('resolveTrovanDataMode', () => {
     expect(usesPreviewDataMode(simulated)).toBe(true);
   });
 
+  it('keeps the injected and environment preview paths available on loopback', () => {
+    expect(
+      resolveTrovanDataMode({
+        env: { DEV: false },
+        location: new URL('http://localhost:5186/dashboard'),
+        hasPreviewBootstrap: true,
+      }),
+    ).toBe('preview');
+    expect(
+      resolveTrovanDataMode({
+        env: { DEV: true, VITE_MOCK_PREVIEW: 'true' },
+        location: new URL('http://[::1]:5186/dashboard'),
+        hasPreviewBootstrap: false,
+      }),
+    ).toBe('preview');
+  });
+
+  it.each([
+    'https://trytrovan.com/dashboard?workspaceMode=preview',
+    'https://trytrovan.com/dashboard?dataMode=simulated',
+    'https://trytrovan.com/dashboard?dataMode=degraded',
+  ])('does not let a production link select non-live data: %s', (url) => {
+    const mode = resolveTrovanDataMode({
+      env: { DEV: false },
+      location: new URL(url),
+      hasPreviewBootstrap: false,
+    });
+
+    expect(mode).toBe('live');
+    expect(usesPreviewDataMode(mode)).toBe(false);
+  });
+
+  it('ignores preview bootstrap and build-time preview flags on a production origin', () => {
+    expect(
+      resolveTrovanDataMode({
+        env: {
+          DEV: false,
+          VITE_TROVAN_DATA_MODE: 'simulated',
+          VITE_MOCK_PREVIEW: 'true',
+        },
+        location: new URL('https://trytrovan.com/dashboard'),
+        hasPreviewBootstrap: true,
+      }),
+    ).toBe('live');
+  });
+
   it('maps production workspace and legacy live auth overrides to live mode', () => {
     expect(
       resolveTrovanDataMode({

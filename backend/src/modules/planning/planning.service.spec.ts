@@ -1,4 +1,6 @@
 import { PlanningService } from './planning.service';
+import { confirmedTestJob } from '../../../test/fixtures/confirmed-cargo';
+import { solvedCargoInputs } from '../dispatch/operational-cargo';
 import { BadRequestException } from '@nestjs/common';
 
 describe('PlanningService', () => {
@@ -59,6 +61,7 @@ describe('PlanningService', () => {
         update: jest.fn().mockReturnThis(),
         set: jest.fn().mockReturnThis(),
         whereInIds: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
         execute: jest.fn().mockResolvedValue({ affected: 1 }),
       })),
     } as any;
@@ -67,6 +70,16 @@ describe('PlanningService', () => {
   const audit = { record: jest.fn() } as any;
   const httpService = { post: jest.fn(), get: jest.fn() } as any;
   const configService = { get: jest.fn(() => undefined) } as any;
+  const verifiedRoadNetworkWarning = {
+    type: 'OPTIMIZER_PROVENANCE',
+    matrixMode: 'road_network',
+    fallbackUsed: false,
+  };
+
+  function testedShift(vehicleId = 'veh-1', driverId = 'drv-1', date = '2026-04-10') {
+    return {[vehicleId]: {vehicleId, driverId, shiftId: null, serviceTimezone: 'UTC', durationSeconds: 3600,
+      start: date + 'T08:00:00.000Z', end: date + 'T16:00:00.000Z'}};
+  }
 
   function createPlanningService(
     routePlans: any,
@@ -80,6 +93,7 @@ describe('PlanningService', () => {
     routes: any,
     routeRunStops: any,
     routeAssignments: any,
+    serviceStatus: 'active' | 'suspended' = 'active',
   ) {
     const repositoriesByEntityName: Record<string, any> = {
       RoutePlan: routePlans,
@@ -89,8 +103,16 @@ describe('PlanningService', () => {
       JobStop: jobStops,
       Vehicle: vehicles,
       Driver: drivers,
+      Route: routes,
+      RouteRunStop: routeRunStops,
+      RouteAssignment: routeAssignments,
+      Organization: createRepo([{ id: 'org-1', serviceTimezone: 'UTC' }]),
+      Shift: createRepo(),
+      OrganizationServiceAccess: createRepo(serviceStatus === 'suspended'
+        ? [{ organizationId: 'org-1', status: 'suspended' }] : []),
     };
     const dataSource = {
+      manager: {getRepository: (entity: {name: string}) => repositoriesByEntityName[entity.name]},
       transaction: jest.fn(async (callback: (manager: any) => unknown) =>
         callback({
           getRepository: (entity: { name: string }) =>
@@ -212,10 +234,13 @@ describe('PlanningService', () => {
   });
 
   it('publishes a route plan into live route runs', async () => {
-    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [], metrics: {}, depotId: 'dep-1' }]);
+    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [verifiedRoadNetworkWarning], metrics: {}, depotId: 'dep-1' }]);
     const routePlanGroups = createRepo([{ id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1', vehicleId: 'veh-1', driverId: 'drv-1', totalDistanceKm: 12, totalDurationMinutes: 60 }]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
+    jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
+    routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
@@ -229,15 +254,181 @@ describe('PlanningService', () => {
 
     expect(result.routePlan.status).toBe('PUBLISHED');
     expect(result.routeRuns).toHaveLength(1);
+    expect(result.routeRuns[0].routeData.optimizer_provenance).toEqual(verifiedRoadNetworkWarning);
+    expect(result.routeRuns[0].plannedStart.toISOString()).toBe('2026-04-10T08:00:00.000Z');
     expect(routeRunStops.save).toHaveBeenCalled();
     expect(routeAssignments.save).toHaveBeenCalled();
   });
 
+  it('requires a fresh solve for a legacy or changed shift, even if risk was accepted', async () => {
+    const repo = createRepo([{id:'plan',organizationId:'org-1',serviceDate:'2026-04-10',status:'READY',
+      warnings:[verifiedRoadNetworkWarning], metrics:{}, publishDecisions:[{decision:'accepted_risk',blockerCode:'SHIFT_REOPTIMIZATION_REQUIRED',groupId:'lane'}]}]);
+    const service = createPlanningService(repo, createRepo([{id:'lane',routePlanId:'plan',driverId:'drv-1',vehicleId:'veh-1',totalDurationMinutes:60}]),
+      createRepo([{id:'stop',routePlanId:'plan',routePlanGroupId:'lane',jobId:'job'}]),createRepo(),createRepo(),
+      createRepo([{id:'veh-1',organizationId:'org-1'}]),createRepo(),createRepo(),createRepo(),createRepo(),createRepo());
+    const changes = [undefined, {...testedShift()['veh-1'],durationSeconds:90}, {...testedShift()['veh-1'],end:'2026-04-10T18:00:00.000Z'},
+      {...testedShift()['veh-1'],serviceTimezone:'America/Chicago'}, {...testedShift()['veh-1'],driverId:'old-driver'}];
+    for (const before of changes) {
+      repo.items[0].metrics.vehicleShifts = before ? {'veh-1':before} : undefined;
+      const result = await service.getPublishReadiness('plan',{organizationId:'org-1'});
+      expect(result.blockingBlockers).toContainEqual(expect.objectContaining({groupId:'lane',code:'SHIFT_REOPTIMIZATION_REQUIRED',canAcceptRisk:false}));
+    }
+  });
+
+  it('rejects unconfirmed cargo without a risk override and rechecks the current job under the publication lock', async () => {
+    const job = confirmedTestJob('job-1', 'org-1', {customerName: 'Synthetic shipment', deliveryAddress: 'Test dock',
+      estimatedDuration: 30, timeWindowStart: new Date('2030-01-01T09:00Z'), timeWindowEnd: new Date('2030-01-01T10:00Z')});
+    const plan = { id: 'plan-cargo', organizationId: 'org-1', serviceDate: '2030-01-01', status: 'READY', warnings: [verifiedRoadNetworkWarning],
+      metrics: {cargoInputs: solvedCargoInputs([job]), vehicleShifts: testedShift('van', 'driver', '2030-01-01')}, publishDecisions: [{blockerCode: 'CARGO_CONFIRMATION_REQUIRED',
+        decision: 'accepted_risk', jobId: job.id}] };
+    const jobs = createRepo([{...job, cargoConfirmation: null}]);
+    const routes = createRepo();
+    const service = createPlanningService(createRepo([plan]), createRepo([{id: 'lane', routePlanId: plan.id,
+      driverId: 'driver', vehicleId: 'van', totalDurationMinutes:60}]), createRepo([{id: 'stop', routePlanId: plan.id, jobId: job.id,
+      routePlanGroupId: 'lane', jobStopId: 'js', stopSequence: 1}]), jobs, createRepo(), createRepo([{id:'van',organizationId:'org-1'}]),
+      createRepo(), createRepo(), routes, createRepo(), createRepo());
+    const actor = { organizationId: 'org-1' };
+    await expect(service.publish(plan.id, actor)).rejects.toMatchObject({ response: { blockers: expect.arrayContaining([
+      expect.objectContaining({ code: 'CARGO_CONFIRMATION_REQUIRED', canAcceptRisk: false, jobId: job.id }),
+    ]) } });
+    jobs.items[0] = job;
+    expect((await service.getPublishReadiness(plan.id, actor)).ready).toBe(true);
+    const read = jobs.find.getMockImplementation();
+    jobs.find.mockImplementation(async (options: any) => options.lock
+      ? [confirmedTestJob(job.id, 'org-1', {...job, quantity: 2})] : read(options));
+    await expect(service.publish(plan.id, actor)).rejects.toMatchObject({ response: { code: 'CARGO_REOPTIMIZATION_REQUIRED' } });
+    expect(routes.save).not.toHaveBeenCalled();
+  });
+
+  it('does not publish or persist operational records after customer suspension', async () => {
+    const routePlan = { id: 'plan-suspended', organizationId: 'org-1',
+      serviceDate: '2026-04-10', status: 'READY', warnings: [verifiedRoadNetworkWarning] };
+    const group = { id: 'group-1', routePlanId: routePlan.id, vehicleId: 'veh-1' };
+    const routePlans = createRepo([routePlan]);
+    const routes = createRepo();
+    const routeRunStops = createRepo();
+    const routeAssignments = createRepo();
+    const service = createPlanningService(routePlans, createRepo([group]), createRepo(),
+      createRepo(), createRepo(), createRepo(), createRepo(), createRepo(),
+      routes, routeRunStops, routeAssignments, 'suspended');
+    jest.spyOn(service, 'getRoutePlan').mockResolvedValue({ routePlan, groups: [group], stops: [] } as any);
+    jest.spyOn(service, 'buildPublishReadiness').mockResolvedValue({ ready: true } as any);
+
+    await expect(service.publish(routePlan.id, { userId: 'user-1', organizationId: 'org-1' }))
+      .rejects.toThrow('Customer service is unavailable');
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(routeRunStops.save).not.toHaveBeenCalled();
+    expect(routeAssignments.save).not.toHaveBeenCalled();
+    expect(routePlans.save).not.toHaveBeenCalled();
+  });
+
+  it('keeps estimated/fallback plans draft-only and writes no routes or assignments', async () => {
+    const routePlans = createRepo([{
+      id: 'plan-degraded',
+      organizationId: 'org-1',
+      serviceDate: '2026-04-10',
+      status: 'READY',
+      objective: 'distance',
+      warnings: [{ type: 'OPTIMIZER_DEGRADED_MATRIX', matrixMode: 'estimated', fallbackUsed: true }],
+      metrics: {},
+    }]);
+    const routes = createRepo();
+    const routeRunStops = createRepo();
+    const routeAssignments = createRepo();
+    const service = createPlanningService(
+      routePlans,
+      createRepo(),
+      createRepo(),
+      createRepo(),
+      createRepo(),
+      createRepo(),
+      createRepo(),
+      createRepo(),
+      routes,
+      routeRunStops,
+      routeAssignments,
+    );
+
+    await expect(service.publish('plan-degraded', {
+      userId: 'user-1',
+      organizationId: 'org-1',
+    })).rejects.toMatchObject({
+      response: expect.objectContaining({
+        blockers: expect.arrayContaining([
+          expect.objectContaining({ code: 'OPTIMIZER_INPUT_DEGRADED', canAcceptRisk: false }),
+          expect.objectContaining({ code: 'OPTIMIZER_PROVENANCE_UNVERIFIED', canAcceptRisk: false }),
+        ]),
+      }),
+    });
+
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(routeRunStops.save).not.toHaveBeenCalled();
+    expect(routeAssignments.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects conflicting optimizer provenance before writing a route run', async () => {
+    const routePlans = createRepo([{
+      id: 'plan-conflicting', organizationId: 'org-1', serviceDate: '2026-04-10',
+      status: 'READY', objective: 'distance', depotId: 'dep-1', metrics: {},
+      warnings: [
+        { type: 'OPTIMIZER_PROVENANCE', matrixMode: 'estimated', fallbackUsed: true },
+        verifiedRoadNetworkWarning,
+      ],
+    }]);
+    const groups = createRepo([{
+      id: 'group-1', routePlanId: 'plan-conflicting', groupIndex: 1,
+      label: 'Route 1', vehicleId: 'veh-1', driverId: 'drv-1',
+      totalDistanceKm: 12, totalDurationMinutes: 60,
+    }]);
+    const stops = createRepo([{
+      id: 'rps-1', routePlanId: 'plan-conflicting', routePlanGroupId: 'group-1',
+      jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1,
+      plannedArrival: new Date('2026-04-10T09:00:00Z'),
+    }]);
+    const jobs = createRepo([{
+      id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St',
+      status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'),
+      timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30,
+      routingRequirements: { load: {
+        palletCount: 1, palletLengthIn: 48, palletWidthIn: 40,
+        palletHeightIn: 48, palletWeightLb: 300, stackable: true,
+      } },
+    }]);
+    const routes = createRepo();
+    const routeRunStops = createRepo();
+    const routeAssignments = createRepo();
+    const service = createPlanningService(
+      routePlans, groups, stops, jobs,
+      createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]),
+      createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available' }]),
+      createRepo([{ id: 'drv-1', organizationId: 'org-1' }]),
+      createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, location: { lat: 39.0997, lng: -94.5786 } }]),
+      routes, routeRunStops, routeAssignments,
+    );
+
+    await expect(service.publish('plan-conflicting', {
+      userId: 'user-1', organizationId: 'org-1',
+    })).rejects.toMatchObject({
+      response: expect.objectContaining({
+        blockers: expect.arrayContaining([
+          expect.objectContaining({ code: 'OPTIMIZER_PROVENANCE_UNVERIFIED', canAcceptRisk: false }),
+        ]),
+      }),
+    });
+    expect(routes.save).not.toHaveBeenCalled();
+    expect(routeRunStops.save).not.toHaveBeenCalled();
+    expect(routeAssignments.save).not.toHaveBeenCalled();
+    expect(routePlans.items[0].status).toBe('READY');
+  });
+
   it('recovers a published plan that has no route runs yet', async () => {
-    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'PUBLISHED', objective: 'distance', warnings: [], metrics: {}, depotId: 'dep-1' }]);
+    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'PUBLISHED', objective: 'distance', warnings: [verifiedRoadNetworkWarning], metrics: {}, depotId: 'dep-1' }]);
     const routePlanGroups = createRepo([{ id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1', vehicleId: 'veh-1', driverId: 'drv-1', totalDistanceKm: 12, totalDurationMinutes: 60 }]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
+    jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
+    routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
@@ -274,12 +465,13 @@ describe('PlanningService', () => {
     expect(readiness.blockingBlockers).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ code: 'ORPHANED_PLAN_STOPS', canAcceptRisk: false }),
+        expect.objectContaining({ code: 'OPTIMIZER_PROVENANCE_UNVERIFIED', canAcceptRisk: false }),
       ]),
     );
   });
 
   it('blocks publish when a planned route is missing a driver', async () => {
-    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [], metrics: {}, depotId: 'dep-1', publishDecisions: [] }]);
+    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [verifiedRoadNetworkWarning], metrics: {}, depotId: 'dep-1', publishDecisions: [] }]);
     const routePlanGroups = createRepo([{ id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1', vehicleId: 'veh-1', driverId: null, totalDistanceKm: 12, totalDurationMinutes: 60 }]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
@@ -303,7 +495,7 @@ describe('PlanningService', () => {
   });
 
   it('blocks publish when a planned job is missing routing-critical load data', async () => {
-    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [], metrics: {}, depotId: 'dep-1', publishDecisions: [] }]);
+    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [verifiedRoadNetworkWarning], metrics: {}, depotId: 'dep-1', publishDecisions: [] }]);
     const routePlanGroups = createRepo([{ id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1', vehicleId: 'veh-1', driverId: 'drv-1', totalDistanceKm: 12, totalDurationMinutes: 60 }]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 2, palletWeightLb: 500 } } }]);
@@ -327,10 +519,13 @@ describe('PlanningService', () => {
   });
 
   it('allows publish after an operator accepts an overrideable capacity risk with a reason', async () => {
-    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [], metrics: {}, depotId: 'dep-1', publishDecisions: [] }]);
+    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [verifiedRoadNetworkWarning], metrics: {}, depotId: 'dep-1', publishDecisions: [] }]);
     const routePlanGroups = createRepo([{ id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1', vehicleId: 'veh-1', driverId: 'drv-1', totalDistanceKm: 12, totalDurationMinutes: 60 }]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 32, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 60, palletWeightLb: 500, stackable: false } } }]);
+    jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
+    routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
@@ -359,13 +554,16 @@ describe('PlanningService', () => {
   });
 
   it('requires an audited risk decision for vehicle and load-fit warnings before publish', async () => {
-    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [], metrics: {}, depotId: 'dep-1', publishDecisions: [] }]);
+    const routePlans = createRepo([{ id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [verifiedRoadNetworkWarning], metrics: {}, depotId: 'dep-1', publishDecisions: [] }]);
     const routePlanGroups = createRepo([
       { id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Glass route', vehicleId: 'veh-1', driverId: 'drv-1', totalDistanceKm: 12, totalDurationMinutes: 60, warnings: ['Vehicle rule: Glass securement: Use E-track straps and corner protectors.'] },
       { id: 'group-empty', routePlanId: 'plan-1', groupIndex: 2, label: 'Empty route', vehicleId: 'veh-2', driverId: 'drv-2', totalDistanceKm: 0, totalDurationMinutes: 0, warnings: ['Vehicle rule: Empty groups must not block publish.'] },
     ]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'Glass Co', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: false } } }]);
+    jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
+    routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
@@ -468,7 +666,11 @@ describe('PlanningService', () => {
       serviceDate: '2026-04-10',
       status: 'READY',
       objective: 'distance',
-      warnings: [],
+      warnings: [verifiedRoadNetworkWarning],
+      publishDecisions: [{
+        id: 'stale-risk', decision: 'accepted_risk', blockerCode: 'ROUTE_PLAN_WARNING',
+        warningIndex: 0, reason: 'Previously accepted risk', createdAt: '2026-04-10T08:00:00Z',
+      }],
       metrics: { assignedJobCount: 2, unassignedJobCount: 1, totalDurationMinutes: 120 },
       depotId: 'dep-1',
     }]);
@@ -575,6 +777,14 @@ describe('PlanningService', () => {
         }),
       ]),
     );
+    expect(result.routePlan.warnings).not.toContainEqual(verifiedRoadNetworkWarning);
+    expect(result.routePlan.publishDecisions).toEqual([]);
+    const readiness = await service.getPublishReadiness('plan-1', { userId: 'user-1', organizationId: 'org-1' });
+    expect(readiness.ready).toBe(false);
+    expect(readiness.blockingBlockers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'REOPTIMIZATION_REQUIRED', canAcceptRisk: false }),
+      expect.objectContaining({ code: 'OPTIMIZER_PROVENANCE_UNVERIFIED', canAcceptRisk: false }),
+    ]));
     expect(audit.record).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'route-plan.job.inserted' }),
     );
@@ -655,6 +865,46 @@ describe('PlanningService', () => {
         ]),
       }),
     });
+  });
+
+  it('invalidates optimizer proof and prior risk decisions when a route assignment changes', async () => {
+    const routePlans = createRepo([{
+      id: 'plan-1', organizationId: 'org-1', status: 'READY', serviceDate: '2026-04-10',
+      warnings: [verifiedRoadNetworkWarning], publishDecisions: [{
+        id: 'stale-risk', decision: 'accepted_risk', blockerCode: 'ROUTE_GROUP_WARNING',
+        groupId: 'group-1', warningIndex: 0, reason: 'Previously accepted risk', createdAt: '2026-04-10T08:00:00Z',
+      }], metrics: {},
+    }]);
+    const groups = createRepo([{
+      id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1',
+      vehicleId: 'veh-1', driverId: null, warnings: [],
+    }]);
+    const stops = createRepo([{
+      id: 'stop-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1',
+      jobStopId: 'job-stop-1', stopSequence: 1,
+    }]);
+    const service = createPlanningService(
+      routePlans, groups, stops,
+      createRepo([{ id: 'job-1', organizationId: 'org-1', weight: 1, volume: 1 }]),
+      createRepo(),
+      createRepo([{ id: 'veh-1', organizationId: 'org-1', capacityWeightKg: 100, capacityVolumeM3: 10 }]),
+      createRepo([{ id: 'drv-1', organizationId: 'org-1', certifications: [] }]),
+      createRepo(), createRepo(), createRepo(), createRepo(),
+    );
+    const result = await service.updateGroup('plan-1', 'group-1', { driverId: 'drv-1' }, {
+      userId: 'user-1', organizationId: 'org-1',
+    });
+    expect(result.routePlan.status).toBe('DRAFT');
+    expect(result.routePlan.warnings).not.toContainEqual(verifiedRoadNetworkWarning);
+    expect(result.routePlan.warnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'MANUAL_ASSIGNMENT_REOPTIMIZE_REQUIRED', groupId: 'group-1' }),
+    ]));
+    expect(result.routePlan.publishDecisions).toEqual([]);
+    const readiness = await service.getPublishReadiness('plan-1', { userId: 'user-1', organizationId: 'org-1' });
+    expect(readiness.blockingBlockers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'REOPTIMIZATION_REQUIRED', canAcceptRisk: false }),
+      expect.objectContaining({ code: 'OPTIMIZER_PROVENANCE_UNVERIFIED', canAcceptRisk: false }),
+    ]));
   });
 
   it('rejects a route insertion that exceeds vehicle capacity', async () => {
@@ -760,7 +1010,8 @@ describe('PlanningService', () => {
 
   it('batch moves selected jobs as complete bundles and updates affected route workloads', async () => {
     const routePlans = createRepo([{
-      id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [], metrics: {}, depotId: 'dep-1',
+      id: 'plan-1', organizationId: 'org-1', serviceDate: '2026-04-10', status: 'READY', objective: 'distance', warnings: [verifiedRoadNetworkWarning], metrics: {}, depotId: 'dep-1',
+      publishDecisions: [{ id: 'stale-risk', decision: 'accepted_risk', blockerCode: 'ROUTE_PLAN_WARNING', warningIndex: 0, reason: 'Previously accepted risk', createdAt: '2026-04-10T08:00:00Z' }],
     }]);
     const routePlanGroups = createRepo([
       { id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1', vehicleId: 'veh-1', driverId: 'drv-1', totalDurationMinutes: 100, serviceTimeMinutes: 20, totalWeightKg: 30, totalVolumeM3: 3, warnings: [] },
@@ -833,6 +1084,8 @@ describe('PlanningService', () => {
       totalVolumeM3: 3,
     });
     expect(result.routePlan.status).toBe('DRAFT');
+    expect(result.routePlan.warnings).not.toContainEqual(verifiedRoadNetworkWarning);
+    expect(result.routePlan.publishDecisions).toEqual([]);
     expect(result.routePlan.warnings).toEqual(expect.arrayContaining([
       expect.objectContaining({
         type: 'MANUAL_BATCH_MOVE_REOPTIMIZE_REQUIRED',

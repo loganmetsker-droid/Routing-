@@ -1,14 +1,21 @@
 import { DataSource } from 'typeorm';
 import { join } from 'path';
 import * as dotenv from 'dotenv';
-import { resolveDatabaseSsl } from './config/database-ssl.util';
+import { databaseTransport } from './config/database-ssl.util';
 
 // Load environment variables
 dotenv.config();
+const transport = databaseTransport({
+  databaseUrl: process.env.DATABASE_URL,
+  host: process.env.DATABASE_HOST || process.env.DB_HOST,
+  nodeEnv: process.env.NODE_ENV,
+  caPath: process.env.DB_SSL_CA_PATH,
+  allowSelfSigned: process.env.DB_SSL_ALLOW_SELF_SIGNED === 'true',
+});
 
 export const AppDataSource = new DataSource({
   type: 'postgres',
-  url: process.env.DATABASE_URL,
+  url: transport.url,
   host: process.env.DATABASE_HOST || process.env.DB_HOST || 'localhost',
   port: parseInt(process.env.DATABASE_PORT || process.env.DB_PORT || '5432'),
   username: process.env.DATABASE_USER || process.env.DB_USERNAME || 'postgres',
@@ -19,10 +26,5 @@ export const AppDataSource = new DataSource({
   synchronize: false,
   migrationsRun: false,
   logging: process.env.NODE_ENV === 'development',
-  ssl: resolveDatabaseSsl({
-    allowSelfSigned: process.env.DB_SSL_ALLOW_SELF_SIGNED === 'true',
-    caPath: process.env.DB_SSL_CA_PATH,
-    databaseUrl: process.env.DATABASE_URL,
-    nodeEnv: process.env.NODE_ENV,
-  }),
+  ssl: transport.ssl,
 });

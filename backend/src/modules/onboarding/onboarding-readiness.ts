@@ -10,6 +10,7 @@ export type OperationalCounts = {
   dispatchedRouteCount: number;
   proofCount: number;
 };
+
 export const buildOperationalOnboardingSteps = (counts: OperationalCounts): OnboardingStep[] => {
   const hasJobs = counts.jobCount > 0;
   return [

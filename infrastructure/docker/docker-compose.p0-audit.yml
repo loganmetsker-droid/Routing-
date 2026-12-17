@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgis/postgis:15-3.5
+    environment:
+      POSTGRES_DB: trovan6_audit_p0
+      POSTGRES_USER: postgres
+      # Test-only value. This compose file is only for the disposable local P0 lane.
+      POSTGRES_PASSWORD: trovan6_p0_only
+    ports:
+      - "127.0.0.1::5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d trovan6_audit_p0"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1::6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  routing-service:
+    build:
+      context: ../../routing-service
+      dockerfile: Dockerfile
+    image: trovan-p0-routing-service:local
+    environment:
+      ROUTING_SERVICE_ENV: local
+      ROUTING_MATRIX_PROVIDER: estimated
+      ROUTING_SERVICE_INTERNAL_TOKEN: trovan6_p0_only_optimizer_token
+    ports:
+      - "127.0.0.1::8000"
+  solved-routing-service:
+    # Same optimizer as the estimated-matrix negative case, with an isolated
+    # two-point table for the successful assignment cases. Never a hosted URL.
+    depends_on: [routing-service]
+    image: trovan-p0-routing-service:local
+    pull_policy: never
+    command: ["python", "/app/p0_solved_routing.py"]
+    volumes:
+      - ../../scripts/fixtures/p0-solved-routing.py:/app/p0_solved_routing.py:ro
+    environment:
+      ROUTING_SERVICE_ENV: local
+      ROUTING_MATRIX_PROVIDER: osrm
+      ROUTING_MATRIX_PROVIDER_LABEL: p0-synthetic-table
+      ROUTING_MATRIX_ALLOW_FALLBACK: "false"
+      ROUTING_SERVICE_INTERNAL_TOKEN: trovan6_p0_only_optimizer_token
+    ports:
+      - "127.0.0.1::8000"

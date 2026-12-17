@@ -7,7 +7,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { FindOptionsWhere, Repository } from 'typeorm';
+import { FindOptionsWhere, IsNull, Repository } from 'typeorm';
 import { Driver } from './entities/driver.entity';
 import { Shift } from './entities/shift.entity';
 import { CreateDriverDto } from './dto/create-driver.dto';
@@ -61,6 +61,33 @@ export class DriversService {
     if (!vehicle) {
       throw new BadRequestException(`Vehicle with ID ${vehicleId} not found`);
     }
+    return vehicle;
+  }
+
+  private driverReadQuery(actor?: Actor) {
+    const organizationId = this.requireOrganizationId(actor);
+    return this.driverRepository
+      .createQueryBuilder('driver')
+      .where(this.scopedWhere(actor))
+      .leftJoinAndSelect(
+        'driver.currentVehicle',
+        'currentVehicle',
+        'currentVehicle.organizationId = :organizationId',
+        { organizationId },
+      );
+  }
+
+  private scopedShiftWhere(
+    actor: Actor | undefined,
+    where: FindOptionsWhere<Shift>,
+  ): FindOptionsWhere<Shift>[] {
+    const organizationId = this.requireOrganizationId(actor);
+    // Match ShiftsService: shifts belong to this organization's driver and
+    // either have no vehicle or reference a vehicle in that same organization.
+    return [
+      { ...where, driver: { organizationId }, vehicleId: IsNull() },
+      { ...where, driver: { organizationId }, vehicle: { organizationId } },
+    ];
   }
 
   async create(createDriverDto: CreateDriverDto, actor?: Actor): Promise<Driver> {
@@ -141,20 +168,15 @@ export class DriversService {
 
   async findAll(actor?: Actor): Promise<Driver[]> {
     this.logger.log('Fetching all drivers');
-    return this.driverRepository.find({
-      where: this.scopedWhere(actor),
-      relations: ['currentVehicle'],
-      order: { createdAt: 'DESC' },
-    });
+    return this.driverReadQuery(actor).orderBy('driver.createdAt', 'DESC').getMany();
   }
 
   async findOne(id: string, actor?: Actor): Promise<Driver> {
     this.logger.log(`Fetching driver with ID: ${id}`);
 
-    const driver = await this.driverRepository.findOne({
-      where: this.scopedWhere(actor, { id }),
-      relations: ['currentVehicle'],
-    });
+    const driver = await this.driverReadQuery(actor)
+      .andWhere('driver.id = :id', { id })
+      .getOne();
 
     if (!driver) {
       throw new NotFoundException(`Driver with ID ${id} not found`);
@@ -165,11 +187,11 @@ export class DriversService {
 
   async findByStatus(status: string, actor?: Actor): Promise<Driver[]> {
     this.logger.log(`Fetching drivers with status: ${status}`);
-    return this.driverRepository.find({
-      where: this.scopedWhere(actor, { status: this.normalizeStatus(status) }),
-      relations: ['currentVehicle'],
-      order: { lastName: 'ASC', firstName: 'ASC' },
-    });
+    return this.driverReadQuery(actor)
+      .andWhere('driver.status = :status', { status: this.normalizeStatus(status) })
+      .orderBy('driver.lastName', 'ASC')
+      .addOrderBy('driver.firstName', 'ASC')
+      .getMany();
   }
 
   async findByEmploymentStatus(
@@ -179,11 +201,11 @@ export class DriversService {
     this.logger.log(
       `Fetching drivers with employment status: ${employmentStatus}`,
     );
-    return this.driverRepository.find({
-      where: this.scopedWhere(actor, { employmentStatus }),
-      relations: ['currentVehicle'],
-      order: { lastName: 'ASC', firstName: 'ASC' },
-    });
+    return this.driverReadQuery(actor)
+      .andWhere('driver.employmentStatus = :employmentStatus', { employmentStatus })
+      .orderBy('driver.lastName', 'ASC')
+      .addOrderBy('driver.firstName', 'ASC')
+      .getMany();
   }
 
   async findWithExpiringLicenses(
@@ -212,7 +234,7 @@ export class DriversService {
     await this.findOne(driverId, actor);
 
     return this.shiftRepository.find({
-      where: { driverId },
+      where: this.scopedShiftWhere(actor, { driverId }),
       relations: ['vehicle', 'driver'],
       order: { shiftDate: 'DESC', scheduledStart: 'DESC' },
     });
@@ -227,7 +249,7 @@ export class DriversService {
     await this.findOne(driverId, actor);
 
     return this.shiftRepository.find({
-      where: { driverId },
+      where: this.scopedShiftWhere(actor, { driverId }),
       relations: ['vehicle'],
       order: { shiftDate: 'DESC', scheduledStart: 'DESC' },
       take: limit,
@@ -239,7 +261,7 @@ export class DriversService {
     await this.findOne(driverId, actor);
 
     return this.shiftRepository.findOne({
-      where: { driverId, status: 'in_progress' },
+      where: this.scopedShiftWhere(actor, { driverId, status: 'in_progress' }),
       relations: ['vehicle'],
     });
   }
@@ -303,10 +325,6 @@ export class DriversService {
       }
     }
 
-    const nextVehicleId =
-      updateDriverDto.currentVehicleId || updateDriverDto.assignedVehicleId;
-    await this.assertVehicleInOrganization(nextVehicleId, organizationId);
-
     const normalizedUpdate = {
       ...updateDriverDto,
       ...(updateDriverDto.status ? { status: this.normalizeStatus(updateDriverDto.status) } : {}),
@@ -324,8 +342,22 @@ export class DriversService {
         : {}),
     };
 
+    // Validate the effective ID after applying the existing legacy-alias
+    // precedence, not a different caller-supplied field that will be ignored.
+    const nextVehicle = await this.assertVehicleInOrganization(
+      normalizedUpdate.currentVehicleId,
+      organizationId,
+    );
+    const previousVehicle = driver.currentVehicle;
+    // A hydrated relation must not overwrite the explicitly normalized FK
+    // during TypeORM save, or clear a filtered legacy reference implicitly.
+    delete driver.currentVehicle;
     Object.assign(driver, normalizedUpdate);
     const updated = await this.driverRepository.save(driver);
+    const responseVehicle = nextVehicle ?? previousVehicle;
+    if (responseVehicle?.id === updated.currentVehicleId) {
+      updated.currentVehicle = responseVehicle;
+    }
     this.logger.log(`Driver updated successfully: ${id}`);
     return updated;
   }

@@ -3,7 +3,7 @@ import { validate } from 'class-validator';
 import { WorkosCallbackDto } from './workos-callback.dto';
 
 async function validateDto(input: unknown) {
-  const instance = plainToInstance(WorkosCallbackDto, input);
+  const instance = plainToInstance(WorkosCallbackDto, { codeVerifier: 'a'.repeat(43), ...(input as object) });
   return validate(instance, {
     whitelist: true,
     forbidNonWhitelisted: true,
@@ -11,6 +11,12 @@ async function validateDto(input: unknown) {
 }
 
 describe('WorkosCallbackDto', () => {
+  it('rejects missing or malformed PKCE verifier', async () => {
+    for (const codeVerifier of [undefined, '', 'short', 'a'.repeat(129)]) {
+      const errors = await validateDto({ code: 'abc', codeVerifier });
+      expect(errors.map((error) => error.property)).toContain('codeVerifier');
+    }
+  });
   it('accepts a minimal payload', async () => {
     await expect(validateDto({ code: 'abc' })).resolves.toHaveLength(0);
   });
@@ -39,4 +45,3 @@ describe('WorkosCallbackDto', () => {
     expect(errors[0]?.property).toBe('extra');
   });
 });
-

@@ -14,6 +14,10 @@ describe('routing service config helpers', () => {
     expect(routingServiceAuthHeaders(config)).toEqual({
       'x-routing-service-token': 'internal-token',
     });
+    expect(routingServiceAuthHeaders(config, '11111111-1111-4111-8111-111111111111')).toEqual({
+      'x-routing-service-token': 'internal-token',
+      'x-trovan-organization-id': '11111111-1111-4111-8111-111111111111',
+    });
   });
 
   it('omits the internal auth header when no token is configured', () => {

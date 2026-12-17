@@ -59,6 +59,8 @@ export type JobRecord = Omit<
   timeWindow?: { start: string; end: string };
   assignedVehicleId?: string | null;
   stopSequence?: number | null;
+  revision?: number;
+  cargoVerified?: boolean;
 };
 
 export type RouteStopLocation = {
@@ -242,6 +244,7 @@ export type TrackingVehicleLocation = {
   vehicleId: string;
   latitude: number;
   longitude: number;
+  accuracyMeters?: number;
   speed?: number;
   heading?: number;
   timestamp: string;
@@ -521,9 +524,11 @@ export type PlatformWebhookDeliveryRecord = {
 export type AnalyticsOverviewRecord = {
   generatedAt: string;
   serviceLevel: {
-    onTimeRate: number;
-    proofCaptureRate: number;
-    exceptionRate: number;
+    timedStops: number | null;
+    proofScopeStops: number | null;
+    onTimeRate: number | null;
+    proofCaptureRate: number | null;
+    exceptionRate: number | null;
     completedRouteRunsLast7Days: number;
   };
   operations: {
@@ -568,12 +573,12 @@ export type DriverManifestStopRecord = {
     timeWindowEnd?: string | null;
   };
   proofRequirements?: {
-    signature: 'required' | 'optional' | 'not_required';
-    bol: 'required' | 'optional' | 'not_required';
-    documents: 'required' | 'optional' | 'not_required';
+    signature: 'required' | 'optional' | 'not_required' | 'unknown';
+    bol: 'required' | 'optional' | 'not_required' | 'unknown';
+    documents: 'required' | 'optional' | 'not_required' | 'unknown';
   };
   proofStatus?: {
-    proofRequired: boolean;
+    proofRequired?: boolean | null;
     proofCaptured: boolean;
     signatureCaptured: boolean;
     bolCaptured?: boolean;
@@ -643,6 +648,7 @@ export type DriverManifestRecord = {
 };
 
 export type PublicTrackingRecord = {
+  locationSharing?: { state: 'active' | 'pending' | 'summary'; reason: string | null };
   organization: {
     id: string;
     name: string;

@@ -1,4 +1,4 @@
-import { trovanRoutePalette } from './mapPresentation';
+import { operationalRouteColors, vehicleFix, type FleetMapVehicle } from './fleetIdentity';
 import type { DriverRecord, JsonRecord, RouteRecord, VehicleRecord } from '../../services/api.types';
 import type {
   DispatchExceptionRecord,
@@ -17,13 +17,7 @@ type MultiRouteMapRoute = {
   totalDurationMinutes?: number;
   eta?: string;
   polyline?: { coordinates: [number, number][] } | null;
-  vehicle?: {
-    id: string;
-    make: string;
-    model: string;
-    licensePlate: string;
-    currentLocation?: { lat: number; lng: number };
-  };
+  vehicle?: FleetMapVehicle;
   driver?: {
     firstName: string;
     lastName: string;
@@ -42,6 +36,7 @@ const asRecord = (value: unknown): JsonRecord | null =>
     : null;
 
 const getNumeric = (value: unknown): number | null => {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
   const numeric = Number(value);
   return Number.isFinite(numeric) ? numeric : null;
 };
@@ -55,18 +50,20 @@ const getLocation = (value: unknown): MapLocation | null => {
   const longitude =
     getNumeric(record.longitude) ??
     getNumeric(record.lng);
-  if (latitude === null || longitude === null) return null;
+  if (latitude === null || longitude === null || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return null;
   return { lat: latitude, lng: longitude };
 };
 
 const getPolylineCoordinates = (value: unknown): [number, number][] | null => {
   const record = asRecord(value);
   if (!record || !Array.isArray(record.coordinates)) return null;
-  const coordinates = record.coordinates
-    .map((item) => (Array.isArray(item) && item.length >= 2 ? item : null))
-    .filter((item): item is [number, number] => Boolean(item))
-    .map(([lng, lat]) => [Number(lng), Number(lat)] as [number, number])
-    .filter(([lng, lat]) => Number.isFinite(lng) && Number.isFinite(lat));
+  const coordinates: [number, number][] = [];
+  for (const item of record.coordinates) {
+    if (!Array.isArray(item)) return null;
+    const lng = getNumeric(item[0]), lat = getNumeric(item[1]);
+    if (lat === null || lng === null || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+    coordinates.push([lng, lat]);
+  }
   return coordinates.length >= 2 ? coordinates : null;
 };
 
@@ -88,8 +85,9 @@ export const buildMapRoutesFromRoutes = (
   routes: RouteRecord[],
   vehicles: VehicleRecord[],
   drivers: DriverRecord[],
-): MultiRouteMapRoute[] =>
-  routes.map((route, index) => {
+): MultiRouteMapRoute[] => {
+  const palette = operationalRouteColors(routes);
+  return routes.map((route) => {
     const vehicle = vehicles.find((item) => item.id === route.vehicleId);
     const driver = drivers.find((item) => item.id === route.driverId);
     const routeData = asRecord(route.routeData);
@@ -99,7 +97,7 @@ export const buildMapRoutesFromRoutes = (
 
     return {
       id: route.id,
-      color: trovanRoutePalette[index % trovanRoutePalette.length],
+      color: palette.get(route.id)!,
       status: route.status || 'planned',
       jobCount: route.jobIds?.length || route.optimizedStops?.length || 0,
       totalDistanceKm: route.totalDistanceKm ?? route.totalDistance ?? undefined,
@@ -113,6 +111,7 @@ export const buildMapRoutesFromRoutes = (
             make: vehicle.make || 'Vehicle',
             model: vehicle.model || '',
             licensePlate: vehicle.licensePlate || vehicle.id,
+            currentLocation: vehicleFix(vehicle.currentLocation),
           }
         : undefined,
       driver: driver
@@ -124,14 +123,16 @@ export const buildMapRoutesFromRoutes = (
       stops: mapStopsFromRoute(route),
     };
   });
+};
 
 export const buildMapRoutesFromRouteRuns = (
   routeRuns: RouteRunRecord[],
   routeRunStops: RouteRunStopRecord[],
   vehicles: VehicleRecord[],
   drivers: DriverRecord[],
-): MultiRouteMapRoute[] =>
-  routeRuns.map((route, index) => {
+): MultiRouteMapRoute[] => {
+  const palette = operationalRouteColors(routeRuns);
+  return routeRuns.map((route) => {
     const vehicle = vehicles.find((item) => item.id === route.vehicleId);
     const driver = drivers.find((item) => item.id === route.driverId);
     const routeData = asRecord(route.routeData);
@@ -162,7 +163,7 @@ export const buildMapRoutesFromRouteRuns = (
 
     return {
       id: route.id,
-      color: trovanRoutePalette[index % trovanRoutePalette.length],
+      color: palette.get(route.id)!,
       status: route.status || 'planned',
       jobCount: route.jobCount || routeRunStops.filter((stop) => stop.routeId === route.id).length,
       totalDistanceKm: route.totalDistanceKm ?? undefined,
@@ -175,6 +176,7 @@ export const buildMapRoutesFromRouteRuns = (
             make: vehicle.make || 'Vehicle',
             model: vehicle.model || '',
             licensePlate: vehicle.licensePlate || vehicle.id,
+            currentLocation: vehicleFix(vehicle.currentLocation),
           }
         : undefined,
       driver: driver
@@ -186,6 +188,7 @@ export const buildMapRoutesFromRouteRuns = (
       stops,
     };
   });
+};
 
 export const countOpenExceptions = (
   exceptions: DispatchExceptionRecord[],

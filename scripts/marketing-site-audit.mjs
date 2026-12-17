@@ -37,9 +37,9 @@ const viewportSpecs = [
   { label: 'mobile', width: 390, height: 844, deviceScaleFactor: 3 },
 ];
 
-const expectedPrimaryCta = 'Book demo';
-const heroV2Sources = new Set([
-  '/marketing/product-routing.png',
+const expectedPrimaryCta = 'Talk to us';
+const homepagePlannerSources = new Set([
+  '/marketing/fleet-plan-workspace.png',
 ]);
 const oldHeroSources = new Set([
   '/marketing/hero-route-command-center.png',
@@ -47,6 +47,7 @@ const oldHeroSources = new Set([
   '/marketing/hero-route-command-center-v2.avif',
 ]);
 const planningScreenshotSources = new Set([
+  ...homepagePlannerSources,
   '/marketing/product-routing.png',
   '/marketing/product-routing-all-routes.png',
   '/marketing/product-routing-density.png',
@@ -133,11 +134,11 @@ function getRouteScreenshotFindings(routePath, screenshotImages, data) {
   }
 
   const srcSet = new Set(auditImages.flatMap((image) => [image.src, image.currentSrc].filter(Boolean)));
-  if (routePath === '/' && !Array.from(srcSet).some((src) => heroV2Sources.has(src))) {
+  if (routePath === '/' && !Array.from(srcSet).some((src) => homepagePlannerSources.has(src))) {
     findings.push({
-      type: 'homepage-missing-final-hero-v2',
+      type: 'homepage-missing-sample-planner',
       route: routePath,
-      expected: Array.from(heroV2Sources),
+      expected: Array.from(homepagePlannerSources),
       found: Array.from(srcSet),
     });
   }
@@ -242,7 +243,7 @@ async function installPageGuards(page, errors) {
 
 async function collectDiscoveredLinks(page) {
   await page.goto(absoluteUrl('/'), { waitUntil: 'networkidle' });
-  for (const label of ['Product', 'Solutions', 'Resources', 'Company']) {
+  for (const label of ['Product', 'Resources']) {
     const button = page.getByRole('button', { name: new RegExp(`^${label}$`, 'i') });
     if (await button.count()) {
       await button.first().click().catch(() => {});
@@ -308,7 +309,7 @@ async function inspectRoute(routePath) {
     const ctas = Array.from(document.querySelectorAll('a, button'))
       .filter((node) => visibleText(node))
       .map((node) => node.textContent?.trim().replace(/\s+/g, ' ') || node.getAttribute('aria-label') || '')
-      .filter((text) => /Book demo|Get a free route audit|Watch product walkthrough|Request access|Cookie preferences/i.test(text));
+      .filter((text) => /Talk to us|Book demo|Get a free route audit|Watch product walkthrough|Request access|Cookie preferences/i.test(text));
     const brokenLinks = Array.from(document.querySelectorAll('a')).filter((link) => {
       const href = link.getAttribute('href');
       return href === '' || href === '#';
@@ -412,8 +413,8 @@ function writeMarkdownReport(results, crossSiteScreenshotUsage, crossSiteScreens
     '',
     '## CTA Map',
     '',
-    '- Primary global CTA: Book demo',
-    '- Secondary global CTA: Get a free route audit',
+    '- Primary global CTA: Talk to us',
+    '- Homepage sales CTA: Talk to us (implementation planning)',
     '- Demo CTA: Watch product walkthrough unless a real clickable guided tour is being used',
     '- Starter/Launch setup: reviewed before activation; no self-serve checkout is implied',
     '',

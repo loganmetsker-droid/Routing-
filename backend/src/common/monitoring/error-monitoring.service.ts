@@ -7,11 +7,17 @@ const MAX_ERROR_TEXT = 8_000;
 
 export function sanitizeErrorText(value: unknown) {
   return String(value || 'Unknown error')
-    .slice(0, MAX_ERROR_TEXT)
+    // Keep one full capability beyond the output limit so truncation cannot
+    // expose only its prefix before the redactor sees it.
+    .slice(0, MAX_ERROR_TEXT + 43)
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]')
     .replace(/\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g, '[REDACTED_PHONE]')
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED_TOKEN]')
-    .replace(/\b(?:sk|pk|tvp)_[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_SECRET]');
+    // Support capabilities are 32 random bytes encoded as 43 base64url characters.
+    // Redact even if an upstream error echoes the value without its header name.
+    .replace(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, '[REDACTED_SECRET]')
+    .replace(/\b(?:sk|pk|tvp)_[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_SECRET]')
+    .slice(0, MAX_ERROR_TEXT);
 }
 
 export type ErrorMonitoringEvent = {

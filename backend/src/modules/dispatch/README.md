@@ -1,13 +1,13 @@
 # Dispatch Module
 
-Automated route planning and dispatching service that integrates with the Python routing-service (Google OR-Tools) for optimal vehicle routing.
+Route planning and reviewed dispatch service that integrates with the Python routing-service (Google OR-Tools).
 
 ## Features
 
-- **Auto-Dispatch Worker**: Runs every minute via `@Cron` to automatically assign pending jobs to available vehicles
+- **Route-Planning Worker**: Runs every minute via `@Cron` to create reviewable plans from eligible pending jobs; it never starts routes
 - **Route Optimization**: Calls Python routing-service for Google OR-Tools VRP optimization
 - **Real-Time Updates**: WebSocket gateway for live dispatch events
-- **Vehicle Status Management**: Automatically updates vehicle status (`available` → `in_route`)
+- **Vehicle Status Management**: Explicit route start updates the vehicle status (`available` → `in_route`)
 - **Route Lifecycle**: Full CRUD operations for routes with status transitions
 - **Job Assignment**: Automatically assigns jobs to routes and updates their status
 
@@ -16,15 +16,15 @@ Automated route planning and dispatching service that integrates with the Python
 ```
 ┌──────────────────┐
 │  DispatchWorker  │  ← @Cron(every minute)
-│  (Auto-Dispatch) │
+│  (Plan Creation) │
 └────────┬─────────┘
          │
          ├─ 1. Query pending jobs
          ├─ 2. Find available vehicles
          ├─ 3. Call routing-service (Python OR-Tools)
          ├─ 4. Create Route entities
-         ├─ 5. Update vehicle.status → "in_route"
-         └─ 6. Emit WebSocket events
+         ├─ 5. Leave the route planned for driver assignment
+         └─ 6. Emit the route-created event
 ```
 
 ## Core Components
@@ -62,7 +62,7 @@ Stores optimized routes with job sequences:
 
 ### 3. DispatchWorker
 
-**Auto-Dispatch Cron Job** (runs every minute):
+**Route-Planning Cron Job** (runs every minute):
 
 ```typescript
 @Cron(CronExpression.EVERY_MINUTE)
@@ -73,8 +73,7 @@ async handleAutoDispatch() {
   // 4. For each vehicle:
   //    - Call routing-service for optimization
   //    - Create route
-  //    - Start route
-  //    - Emit WebSocket events
+  //    - Leave the route planned for explicit assignment and start
 }
 ```
 
@@ -177,7 +176,10 @@ curl -X POST http://localhost:3000/api/dispatch/auto-dispatch \
   -H "Authorization: Bearer <token>"
 ```
 
-Manually triggers the auto-dispatch worker immediately.
+Manually triggers the minute-based route-planning worker immediately. It creates
+reviewable plans only: an active driver must be assigned and dispatch readiness
+must pass before an operator starts a route. `routesCreated` counts plans, while
+`routesStarted` is always zero for this worker.
 
 ## WebSocket Integration
 
@@ -249,7 +251,7 @@ The module requires:
    - Assign next `jobsPerVehicle` jobs
    - Call routing-service for optimization
    - Create route with optimized sequence
-   - Start route immediately
+   - Leave the route planned until an active driver is assigned and readiness is reviewed
 
 **Future Enhancements:**
 - Multi-depot routing
@@ -261,7 +263,7 @@ The module requires:
 
 ## Workflow Example
 
-### Auto-Dispatch Cycle (Every Minute)
+### Planning Cycle (Every Minute)
 
 ```
 T+0s:   Worker wakes up
@@ -269,13 +271,13 @@ T+1s:   Queries DB: 15 pending jobs, 3 available vehicles
 T+2s:   Job distribution: Vehicle A (5 jobs), Vehicle B (5 jobs), Vehicle C (5 jobs)
 T+3s:   Call routing-service for Vehicle A
 T+8s:   Receive optimized route for Vehicle A → Create Route entity
-T+9s:   Start route → Vehicle A status = "in_route"
-T+10s:  Emit WebSocket: route:created, vehicle:status-update
+T+9s:   Route A remains planned; no driver or vehicle execution status is inferred
+T+10s:  Emit WebSocket: route:created
 T+11s:  Call routing-service for Vehicle B
 T+16s:  Receive optimized route for Vehicle B → Create Route entity
-T+17s:  Start route → Vehicle B status = "in_route"
+T+17s:  Route B remains planned for review
 ...
-T+30s:  All routes created and started
+T+30s:  Route plans created; none started
 T+31s:  Worker completes, sleeps until next minute
 ```
 
@@ -328,8 +330,8 @@ The worker logs:
 - `Found X pending jobs` - Job count
 - `Found X available vehicles` - Vehicle count
 - `Creating optimized route for vehicle X` - Per-vehicle optimization
-- `✅ Route X created and started` - Success per vehicle
-- `✅ Auto-dispatch complete. Created X routes` - End of cycle
+- `Route X awaits driver assignment and start` - Plan created per vehicle
+- `Planning finished. Plans created: X, Started: 0` - End of cycle
 - Errors with stack traces
 
 ## Testing
@@ -339,7 +341,7 @@ The worker logs:
 POST /api/dispatch/auto-dispatch
 
 // Check worker execution
-GET /api/dispatch/routes?status=in_progress
+GET /api/dispatch/routes?status=planned
 
 // Monitor WebSocket events
 // Connect to ws://localhost:3000/dispatch

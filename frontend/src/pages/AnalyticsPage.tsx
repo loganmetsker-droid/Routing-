@@ -1,17 +1,21 @@
-import { useState, type ReactNode } from 'react';
-import { Box, Button, Grid, Stack, Typography } from '@mui/material';
+import type { ReactNode } from 'react';
+import { Alert, Box, Button, Grid, Stack, Typography } from '@mui/material';
 import { alpha, useTheme } from '@mui/material/styles';
-import { PageHeader } from '../components/PageHeader';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import { KpiTile } from '../components/KpiTile';
 import LoadingState from '../components/ui/LoadingState';
 import { useAnalyticsOverviewQuery } from '../services/analyticsApi';
+import { isAccessDeniedError } from '../services/apiClient';
 import { trovanColors } from '../theme/designTokens';
 
 function percent(value: number, total: number) {
   if (!total) return 0;
   return Math.round((value / total) * 100);
+}
+
+function rateLabel(rate: number | null | undefined) {
+  return rate == null ? '—' : `${rate}%`;
 }
 
 function BarRow({
@@ -29,7 +33,7 @@ function BarRow({
 }) {
   const theme = useTheme();
   const isDark = theme.palette.mode === 'dark';
-  const ratio = max > 0 ? Math.max(8, Math.round((value / max) * 100)) : 0;
+  const ratio = max > 0 ? Math.min(100, (value / max) * 100) : 0;
 
   return (
     <Stack spacing={0.45}>
@@ -89,19 +93,34 @@ function ModuleHeader({
 export default function AnalyticsPage() {
   const analyticsQuery = useAnalyticsOverviewQuery();
   const analytics = analyticsQuery.data ?? null;
-  const [viewMode, setViewMode] = useState<'overview' | 'details'>('overview');
 
   if (analyticsQuery.isLoading) {
     return <LoadingState label="Loading analytics overview..." minHeight="50vh" />;
+  }
+
+  if (isAccessDeniedError(analyticsQuery.error) || (analyticsQuery.isError && !analytics)) {
+    return (
+      <Stack spacing={2}>
+        <Typography variant="h5" component="h2">Reports unavailable</Typography>
+        <Alert severity="error">The report could not be loaded. This does not mean there was no activity.</Alert>
+        <Button disabled={analyticsQuery.isFetching} onClick={() => void analyticsQuery.refetch()}>Retry reports</Button>
+      </Stack>
+    );
   }
 
   const routeBreakdown = analytics?.routeStatusBreakdown ?? [];
   const exceptionBreakdown = analytics?.exceptionStatusBreakdown ?? [];
   const maxRouteCount = Math.max(...routeBreakdown.map((item) => item.count), 1);
   const maxExceptionCount = Math.max(...exceptionBreakdown.map((item) => item.count), 1);
-  const hasServicedStops = (analytics?.workload.servicedStops ?? 0) > 0;
-  const hasProofSignal = (analytics?.serviceLevel.proofCaptureRate ?? 0) > 0;
+  const levels = analytics?.serviceLevel;
+  const onTimeNote = levels?.onTimeRate == null
+    ? levels?.timedStops === 0 ? 'No recorded arrivals' : 'Arrival timing unavailable'
+    : `Based on ${levels.timedStops} recorded arrival${levels.timedStops === 1 ? '' : 's'}`;
+  const proofNote = levels?.proofCaptureRate == null
+    ? levels?.proofScopeStops === 0 ? 'No eligible stops' : 'Proof data unavailable'
+    : `Based on ${levels.proofScopeStops} eligible stop${levels.proofScopeStops === 1 ? '' : 's'}`;
   const handleExport = () => {
+    if (!analytics || analyticsQuery.isError || analyticsQuery.isFetching) return;
     const blob = new Blob([JSON.stringify(analytics ?? {}, null, 2)], {
       type: 'application/json;charset=utf-8;',
     });
@@ -115,41 +134,32 @@ export default function AnalyticsPage() {
 
   return (
     <Stack spacing={1.75}>
-      <PageHeader
-        eyebrow="Intelligence"
-        title="Analytics"
-        subtitle="Service-level, fleet readiness, and route pressure arranged as an operator intelligence workspace."
-        actions={
-          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
-            <StatusPill label={`${viewMode === 'overview' ? 'Overview' : 'Detailed'} view`} tone="accent" />
-            <Button
-              variant="outlined"
-              onClick={() => setViewMode((current) => (current === 'overview' ? 'details' : 'overview'))}
-            >
-              View
-            </Button>
-            <Button variant="contained" onClick={handleExport}>
-              Export
-            </Button>
-          </Stack>
-        }
-      />
+      <Stack direction="row" justifyContent="flex-end">
+        <Button variant="contained" onClick={handleExport} disabled={!analytics || analyticsQuery.isError || analyticsQuery.isFetching}>
+          Export
+        </Button>
+      </Stack>
+
+      {analyticsQuery.isError ? (
+        <Alert severity="warning" action={<Button disabled={analyticsQuery.isFetching} onClick={() => void analyticsQuery.refetch()}>Retry reports</Button>}>
+          Report refresh failed. Showing the last loaded report; values may not be current. Export is unavailable until a successful refresh.
+          {analyticsQuery.dataUpdatedAt ? ` Last successful load: ${new Date(analyticsQuery.dataUpdatedAt).toLocaleString()}.` : ''}
+        </Alert>
+      ) : null}
 
       <Grid container spacing={1.5}>
         <Grid item xs={12} sm={6} xl={3}>
           <KpiTile
             label="On-time rate"
-            value={`${analytics?.serviceLevel.onTimeRate ?? 0}%`}
-            meta={hasServicedStops ? 'Arrival performance' : 'No completed timing data'}
-            tone="success"
+            value={rateLabel(levels?.onTimeRate)}
+            meta={onTimeNote}
           />
         </Grid>
         <Grid item xs={12} sm={6} xl={3}>
           <KpiTile
             label="Proof capture"
-            value={`${analytics?.serviceLevel.proofCaptureRate ?? 0}%`}
-            meta={hasProofSignal ? 'Stops with proof' : 'No proof captured yet'}
-            tone="success"
+            value={rateLabel(levels?.proofCaptureRate)}
+            meta={proofNote}
           />
         </Grid>
         <Grid item xs={12} sm={6} xl={3}>
@@ -163,7 +173,7 @@ export default function AnalyticsPage() {
           <KpiTile
             label="Open exceptions"
             value={analytics?.workload.openExceptions ?? 0}
-            meta={`${analytics?.serviceLevel.exceptionRate ?? 0}% route exception rate`}
+            meta={levels?.exceptionRate == null ? 'Route exception rate unavailable' : `${levels.exceptionRate}% route exception rate`}
             tone={(analytics?.workload.openExceptions ?? 0) > 0 ? 'warning' : 'default'}
           />
         </Grid>
@@ -176,7 +186,7 @@ export default function AnalyticsPage() {
               <ModuleHeader
                 title="Performance snapshot"
                 subtitle="Read service delivery quality and route throughput without leaving the dispatcher workspace."
-                badge={<StatusPill label="Live" tone="accent" />}
+                badge={<StatusPill label={analyticsQuery.isError ? 'Refresh failed' : 'Loaded report'} tone={analyticsQuery.isError ? 'warning' : 'default'} />}
               />
               <Grid container spacing={1.2}>
                 <Grid item xs={12} md={6}>
@@ -235,25 +245,21 @@ export default function AnalyticsPage() {
                   <SurfacePanel variant="subtle" padding={1.35}>
                     <Typography variant="subtitle2">On-time signal</Typography>
                     <Typography variant="h4" sx={{ mt: 0.55 }}>
-                      {analytics?.serviceLevel.onTimeRate ?? 0}%
+                      {rateLabel(levels?.onTimeRate)}
                     </Typography>
                     <Typography variant="body2" color="text.secondary" sx={{ mt: 0.35 }}>
-                      {hasServicedStops
-                        ? 'Routes are landing close to planned service windows.'
-                        : 'No completed stop timing has been captured for this workspace yet.'}
+                      {onTimeNote}
                     </Typography>
                   </SurfacePanel>
                 </Grid>
                 <Grid item xs={12} md={4}>
                   <SurfacePanel variant="subtle" padding={1.35}>
-                    <Typography variant="subtitle2">Proof discipline</Typography>
+                    <Typography variant="subtitle2">Proof capture</Typography>
                     <Typography variant="h4" sx={{ mt: 0.55 }}>
-                      {analytics?.serviceLevel.proofCaptureRate ?? 0}%
+                      {rateLabel(levels?.proofCaptureRate)}
                     </Typography>
                     <Typography variant="body2" color="text.secondary" sx={{ mt: 0.35 }}>
-                      {hasProofSignal
-                        ? 'Proof collection stays strong when drivers remain in guided flows.'
-                        : 'Proof metrics will populate from completed driver stop records.'}
+                      {proofNote}
                     </Typography>
                   </SurfacePanel>
                 </Grid>
@@ -261,10 +267,10 @@ export default function AnalyticsPage() {
                   <SurfacePanel variant="subtle" padding={1.35}>
                     <Typography variant="subtitle2">Exception pressure</Typography>
                     <Typography variant="h4" sx={{ mt: 0.55 }}>
-                      {analytics?.serviceLevel.exceptionRate ?? 0}%
+                      {rateLabel(levels?.exceptionRate)}
                     </Typography>
                     <Typography variant="body2" color="text.secondary" sx={{ mt: 0.35 }}>
-                      Lower route disruption keeps the board cleaner for dispatchers.
+                      {levels?.exceptionRate == null ? 'Route exception rate unavailable' : 'Total exceptions per 100 routes.'}
                     </Typography>
                   </SurfacePanel>
                 </Grid>

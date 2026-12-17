@@ -17,11 +17,17 @@ const SOCKETS_ENABLED =
   import.meta.env.VITE_ENABLE_SOCKETS !== 'false' &&
   !usesPreviewDataMode(getTrovanDataMode());
 
+// Protected staging uses the same API origin for Socket.IO, including the
+// initial credentialed HTTP polling handshake. Never embed a service token.
+const SOCKET_WITH_CREDENTIALS = import.meta.env.VITE_WS_WITH_CREDENTIALS === 'true';
+
 let previewSocketsDisabledLogged = false;
 
-const buildSocketAuth = () => {
+const sendSocketAuth = (send: (auth: { token?: string }) => void) => {
+  // Socket.IO asks for credentials on connection/reconnection and ignores
+  // return values from this callback. Read the current session each time.
   const token = getAuthToken();
-  return token ? { token: `Bearer ${token}` } : {};
+  send(token ? { token: `Bearer ${token}` } : {});
 };
 
 // Tracking namespace socket
@@ -38,7 +44,8 @@ export const getTrackingSocket = (): Socket => {
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
       reconnectionAttempts: Infinity,
-      auth: buildSocketAuth,
+      auth: sendSocketAuth,
+      withCredentials: SOCKET_WITH_CREDENTIALS,
     });
 
     if (SOCKETS_ENABLED) {
@@ -83,7 +90,8 @@ export const getDispatchSocket = (): Socket => {
     dispatchSocket = io(`${SOCKET_URL}/dispatch`, {
       autoConnect: SOCKETS_ENABLED,
       reconnection: SOCKETS_ENABLED,
-      auth: buildSocketAuth,
+      auth: sendSocketAuth,
+      withCredentials: SOCKET_WITH_CREDENTIALS,
     });
 
     if (SOCKETS_ENABLED) {

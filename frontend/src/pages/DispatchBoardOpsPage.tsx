@@ -8,8 +8,8 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
-  Divider,
   LinearProgress,
+  Menu,
   MenuItem,
   Snackbar,
   Stack,
@@ -17,19 +17,29 @@ import {
   Typography,
 } from '@mui/material';
 import {
-  CalendarTodayOutlined,
-  MoreVertOutlined,
+  ChevronRightOutlined,
+  ExpandMoreOutlined,
+  FilterAltOutlined,
+  LocationOnOutlined,
+  MoreHorizOutlined,
   PauseCircleOutlineOutlined,
-  RefreshOutlined,
-  ReportGmailerrorredOutlined,
   SendOutlined,
   SwapHorizOutlined,
 } from '@mui/icons-material';
 import { alpha, useTheme } from '@mui/material/styles';
 import MultiRouteMap from '../components/maps/MultiRouteMap';
-import { StatusPill } from '../components/StatusPill';
+import FleetMapLink from './fleet-map/FleetMapLink';
+import { useQuery } from '@tanstack/react-query';
+import { queryKeys } from '../services/queryKeys';
+import { getTrackingLocations } from '../services/trackingApi';
+import { fleetMapSnapshot } from './fleet-map/fleetMapSnapshot';
+import { usePublishDeskSelection } from './fleet-map/monitorSession';
+import { runDispatchBatch } from './dispatchBatch';
+import { ApiError } from '../services/apiClient';
+import { StatusPill as BaseStatusPill, type StatusPillTone } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import LoadingState from '../components/ui/LoadingState';
+import './dispatch-board.css';
 import {
   type CreateExceptionPayload,
   type DispatchExceptionRecord,
@@ -56,6 +66,8 @@ import { useRoutesQuery } from '../services/dispatchApi';
 import type { JobRecord } from '../services/api.types';
 import { useDriversQuery, useVehiclesQuery } from '../services/fleetApi';
 import { useJobsQuery } from '../services/jobsApi';
+import { useCurrentOrganizationQuery } from '../services/organizationsApi';
+import { resolvePodTimezone } from './podPresentation';
 import { trovanColors } from '../theme/designTokens';
 
 type DispatchLaneStop = RouteRunStopRecord & { job?: JobRecord };
@@ -89,7 +101,6 @@ const emptyExceptionForm: ExceptionFormState = {
   message: '',
 };
 
-const routeLaneAccents = ['#B87333', '#2E90FA', '#16A34A', '#855CF8', '#F59E0B', '#20C5A3'];
 const kmToMiles = 0.621371;
 
 const asCoordinateNumber = (value: unknown) => {
@@ -149,13 +160,12 @@ function isEditableRoute(status: string) {
 }
 
 function routeLabel(route: RouteRunRecord) {
-  const compact = route.id.replace(/^route-/i, '').toUpperCase();
-  return compact.startsWith('RT-') ? compact : `R-${compact.slice(0, 5)}`;
+  const name = route.routeData?.routeName;
+  if (typeof name === 'string' && name.trim()) return name.trim();
+  const compact = route.id.replace(/^route-/i, '');
+  return /^RT-/i.test(compact) ? compact : `Route ${compact}`;
 }
 
-function routeZone(index: number) {
-  return ['North Zone', 'East Zone', 'South Zone', 'West Zone', 'Downtown'][index % 5];
-}
 
 function formatMiles(value?: number | null) {
   if (!value || !Number.isFinite(value)) return '0 mi';
@@ -185,11 +195,32 @@ function driverDisplayName(driver: { firstName?: string; lastName?: string; id: 
   return [driver.firstName, driver.lastName].filter(Boolean).join(' ') || driver.id;
 }
 
-function formatClock(value?: string | null) {
-  if (!value) return 'Not started';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+// A stop-specific incident must never borrow another stop's arrival or a route ETA.
+function incidentTiming(item: DispatchExceptionRecord, lane: DispatchRouteLane) {
+  const { execution, stops } = lane;
+  if (item.routeRunStopId) {
+    const stop = stops.find(candidate => candidate.id === item.routeRunStopId);
+    if (!stop) return null;
+    const planned = Date.parse(stop.plannedArrival || '');
+    const arrived = Date.parse(stop.actualArrival || '');
+    return {
+      stop, basis: 'stop_arrival' as const, observedLabel: 'Arrived',
+      plannedAt: stop.plannedArrival, observedAt: stop.actualArrival,
+      varianceMinutes: Number.isFinite(planned) && Number.isFinite(arrived)
+        ? Math.round((arrived - planned) / 60_000) : null,
+    };
+  }
+  if (item.code.toUpperCase() !== 'DELAY') return null;
+  const matches = stops.filter(stop =>
+    stop.plannedArrival === execution.plannedAt &&
+    ((execution.basis === 'stop_arrival' && stop.actualArrival === execution.observedAt) ||
+     (execution.basis === 'stop_departure' && stop.actualDeparture === execution.observedAt)),
+  );
+  const observedLabel = {
+    stop_arrival: 'Arrived', stop_departure: 'Departed', route_eta: 'Route ETA',
+    start: 'Started', completion: 'Completed', overdue_start: 'Not started as of', unavailable: 'Unavailable',
+  }[execution.basis];
+  return { ...execution, observedLabel, stop: matches.length === 1 ? matches[0] : null };
 }
 
 function executionMatchesFilter(
@@ -211,15 +242,25 @@ export default function DispatchBoardOpsPage() {
   const [selectedVehicleByRoute, setSelectedVehicleByRoute] = useState<Record<string, string>>({});
   const [dispatchNoteByRoute, setDispatchNoteByRoute] = useState<Record<string, string>>({});
   const [messageDraft, setMessageDraft] = useState('');
-  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(returnRouteId);
   const [exceptionDialogOpen, setExceptionDialogOpen] = useState(false);
   const [exceptionForm, setExceptionForm] = useState<ExceptionFormState>(emptyExceptionForm);
-  const [depotFilter, setDepotFilter] = useState('all');
-  const [dispatcherFilter, setDispatcherFilter] = useState('all');
-  const [regionFilter, setRegionFilter] = useState('all');
+  const [driverFilter, setDriverFilter] = useState('all');
+  const [mapFocus, setMapFocus] = useState<string | null>(null);
   const [jobStatusFilter, setJobStatusFilter] = useState('all');
   const [executionFilter, setExecutionFilter] = useState<ExecutionFilter>('all');
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [actionsAnchor, setActionsAnchor] = useState<HTMLElement | null>(null);
+  const [expandedRoute, setExpandedRoute] = useState<string | null>(returnRouteId);
+  const [expandedIncident, setExpandedIncident] = useState<string | null>(null);
+  const organization = useCurrentOrganizationQuery();
+  const timeZone = resolvePodTimezone(organization.data?.serviceTimezone).timeZone;
+  const clock = useMemo(() => new Intl.DateTimeFormat('en-US', {
+    timeZone, hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+  }), [timeZone]);
+  const formatClock = (value?: string | null) =>
+    value && Number.isFinite(Date.parse(value)) ? clock.format(new Date(value)) : 'Unavailable';
   const [dispatchAllDialogOpen, setDispatchAllDialogOpen] = useState(false);
   const [sendUpdatesDialogOpen, setSendUpdatesDialogOpen] = useState(false);
   const [reassignDialogOpen, setReassignDialogOpen] = useState(false);
@@ -227,6 +268,10 @@ export default function DispatchBoardOpsPage() {
   const [notice, setNotice] = useState<NoticeState | null>(null);
 
   const boardQuery = useDispatchBoardQuery(autoRefreshEnabled ? 30_000 : false);
+  const locationQuery = useQuery({
+    queryKey: queryKeys.trackingOverview, queryFn: getTrackingLocations, retry: false,
+    refetchInterval: autoRefreshEnabled ? 30_000 : false,
+  });
   const routesQuery = useRoutesQuery();
   const jobsQuery = useJobsQuery();
   const driversQuery = useDriversQuery();
@@ -328,17 +373,13 @@ export default function DispatchBoardOpsPage() {
     null;
   const selectedRouteMessagesQuery = useRouteRunMessagesQuery(selectedLane?.route.id || '');
   const selectedRouteMessages = selectedRouteMessagesQuery.data?.messages || [];
+  usePublishDeskSelection(boardQuery.isSuccess && routesQuery.isSuccess ? selectedRouteId : null);
 
-  const mapRoutes = useMemo(
-    () =>
-      buildDispatchMapRoutes({
-        routes,
-        jobs,
-        drivers,
-        vehicles,
-      }),
-    [drivers, jobs, routes, vehicles],
-  );
+  const mapSnapshot = useMemo(() => fleetMapSnapshot(
+    buildDispatchMapRoutes({ routes, jobs, drivers, vehicles }),
+    locationQuery.isError ? [] : (locationQuery.data?.vehicles ?? []),
+  ), [drivers, jobs, routes, vehicles, locationQuery.isError, locationQuery.data]);
+  const mapRoutes = mapSnapshot.allRoutes;
 
   const routedJobIds = useMemo(
     () => new Set(routeRunStops.map((stop) => stop.jobId)),
@@ -355,13 +396,9 @@ export default function DispatchBoardOpsPage() {
     });
   }, [jobStatusFilter, jobs, routedJobIds]);
 
-  const routesMatchingDispatchFilters = useMemo(() => {
-    return orderedRouteLanes.filter((lane, index) => {
-      if (regionFilter !== 'all' && routeZone(index) !== regionFilter) return false;
-      if (dispatcherFilter !== 'all' && lane.route.driverId !== dispatcherFilter) return false;
-      return depotFilter === 'all';
-    });
-  }, [depotFilter, dispatcherFilter, orderedRouteLanes, regionFilter]);
+  const routesMatchingDispatchFilters = useMemo(() =>
+    orderedRouteLanes.filter(lane => driverFilter === 'all' || lane.route.driverId === driverFilter),
+  [driverFilter, orderedRouteLanes]);
 
   const visibleRoutes = useMemo(
     () =>
@@ -389,23 +426,6 @@ export default function DispatchBoardOpsPage() {
     [routesMatchingDispatchFilters],
   );
 
-  const boardSummary = useMemo(
-    () => ({
-      ready: routeRuns.filter((route) =>
-        ['assigned', 'planned', 'ready_for_dispatch'].includes(
-          String(route.workflowStatus || route.status || '').toLowerCase(),
-        ),
-      ).length,
-      inProgress: routeRuns.filter((route) =>
-        ['in_progress'].includes(String(route.status || '').toLowerCase()),
-      ).length,
-      completed: routeRuns.filter((route) =>
-        ['completed'].includes(String(route.status || '').toLowerCase()),
-      ).length,
-      exceptions: exceptions.filter((item) => item.status === 'OPEN').length,
-    }),
-    [exceptions, routeRuns],
-  );
 
   const getAssignmentPayload = (routeId: string) => {
     const lane = orderedRouteLanes.find((item) => item.route.id === routeId);
@@ -461,9 +481,11 @@ export default function DispatchBoardOpsPage() {
     }
   };
 
-  const handleRouteAction = async (routeId: string, action: 'dispatch' | 'assign') => {
-    setSavingRouteId(routeId);
-    setError(null);
+  const handleRouteAction = async (routeId: string, action: 'dispatch' | 'assign', bulk = false): Promise<boolean> => {
+    if (!bulk) {
+      setSavingRouteId(routeId);
+      setError(null);
+    }
     try {
       const lane = orderedRouteLanes.find((item) => item.route.id === routeId);
       const assignment = getAssignmentPayload(routeId);
@@ -499,17 +521,21 @@ export default function DispatchBoardOpsPage() {
         });
       }
       const routeName = routeLabel(lane?.route || ({ id: routeId } as RouteRunRecord));
-      setNotice({
-        severity: 'success',
-        message:
-          action === 'dispatch'
-            ? `${routeName} sent to the assigned driver.`
-            : `${routeName} assignment saved.`,
-      });
+      if (!bulk) {
+        setNotice({
+          severity: 'success',
+          message:
+            action === 'dispatch'
+              ? `${routeName} sent to the assigned driver.`
+              : `${routeName} assignment saved.`,
+        });
+      }
+      return true;
     } catch (err: unknown) {
-      setError(getRouteRunsErrorMessage(err));
+      if (!bulk) setError(getRouteRunsErrorMessage(err));
+      return false;
     } finally {
-      setSavingRouteId(null);
+      if (!bulk) setSavingRouteId(null);
     }
   };
 
@@ -524,13 +550,19 @@ export default function DispatchBoardOpsPage() {
     setSavingRouteId('bulk-dispatch');
     setError(null);
     try {
-      for (const routeId of dispatchableRouteIds) {
-        await handleRouteAction(routeId, 'dispatch');
-      }
-      setNotice({
-        severity: 'success',
-        message: `${dispatchableRouteIds.length} route${dispatchableRouteIds.length === 1 ? '' : 's'} sent to drivers.`,
-      });
+      const { sentCount, failedCount } = await runDispatchBatch(
+        dispatchableRouteIds,
+        (routeId) => handleRouteAction(routeId, 'dispatch', true),
+      );
+      setNotice(failedCount === 0
+        ? {
+            severity: 'success',
+            message: `${sentCount} route${sentCount === 1 ? '' : 's'} sent to drivers.`,
+          }
+        : {
+            severity: 'warning',
+            message: `${sentCount} of ${dispatchableRouteIds.length} routes sent; ${failedCount} not sent. Review the board before retrying.`,
+          });
       setDispatchAllDialogOpen(false);
     } catch (err: unknown) {
       setError(getRouteRunsErrorMessage(err));
@@ -569,9 +601,8 @@ export default function DispatchBoardOpsPage() {
   };
 
   const handleResetFilters = () => {
-    setDepotFilter('all');
-    setDispatcherFilter('all');
-    setRegionFilter('all');
+    setDriverFilter('all');
+    setMapFocus(null);
     setJobStatusFilter('all');
     setExecutionFilter('all');
     setNotice({ severity: 'info', message: 'Dispatch filters reset.' });
@@ -599,235 +630,44 @@ export default function DispatchBoardOpsPage() {
     return <LoadingState label="Loading dispatch board..." minHeight="50vh" />;
   }
 
-  const actionButtonSx = {
-    minHeight: 42,
-    px: 1.45,
-    whiteSpace: 'nowrap',
-    fontWeight: 850,
-  } as const;
+  const sources = [
+    { name: 'Dispatch board', query: boardQuery },
+    { name: 'Routes', query: routesQuery },
+    { name: 'Jobs', query: jobsQuery },
+    { name: 'Drivers', query: driversQuery },
+    { name: 'Vehicles', query: vehiclesQuery },
+  ];
+  const failedSources = sources.filter(source => source.query.isError);
+  const accessDenied = failedSources.some(({ query }) => query.error instanceof ApiError && [401, 403].includes(query.error.status));
+  const retryFailedSources = () => { void Promise.all(failedSources.map(({ query }) => query.refetch())); };
+  const retryingSources = failedSources.some(({ query }) => query.isFetching);
+  if (accessDenied || failedSources.some(({ query }) => !query.data)) {
+    return (
+      <Stack spacing={2}>
+        <Typography component="h2" variant="h5">{accessDenied ? 'Dispatch access unavailable' : 'Dispatch data unavailable'}</Typography>
+        <Alert severity="error">
+          {accessDenied ? 'Your current session cannot access all required dispatch data.' : 'Required dispatch data could not be loaded. An unavailable source is not an empty operation.'}
+          {' '}Affected sources: {failedSources.map(source => source.name).join(', ')}.
+        </Alert>
+        <Button disabled={retryingSources} onClick={retryFailedSources}>Retry dispatch data</Button>
+      </Stack>
+    );
+  }
 
+  const filterCount = [driverFilter, jobStatusFilter, executionFilter].filter(value => value !== 'all').length;
   const openExceptions = exceptions.filter((item) => item.status === 'OPEN');
-  const missedWindowExceptions = openExceptions.filter((item) =>
-    `${item.code} ${item.message}`.toLowerCase().includes('window'),
-  );
-  const highSignalExceptions = missedWindowExceptions.length
-    ? missedWindowExceptions
-    : openExceptions;
   const activeDrivers = drivers.filter((driver) =>
     ['active', 'available', 'en_route', 'on_route'].includes(String(driver.status || '').toLowerCase()),
   ).length;
-  const jobsInProgress = jobs.filter((job) =>
-    ['in_progress', 'assigned', 'ready'].includes(String(job.status || '').toLowerCase()),
-  ).length;
+  const jobsInProgress = jobs.filter((job) => String(job.status || '').toLowerCase() === 'in_progress').length;
   const currentDateLabel = new Date().toLocaleDateString([], {
+    timeZone,
     month: 'short',
     day: 'numeric',
     year: 'numeric',
   });
 
-  return (
-    <Box
-      data-testid="dispatch-board-page"
-      sx={{
-        display: 'grid',
-        gap: 1.35,
-        overflowX: 'hidden',
-        maxWidth: '100%',
-        '& .MuiButton-root, & .MuiInputBase-root, & .MuiTypography-root': {
-          letterSpacing: 0,
-        },
-      }}
-    >
-      <Stack
-        direction={{ xs: 'column', xl: 'row' }}
-        spacing={1}
-        justifyContent="space-between"
-        alignItems={{ xs: 'stretch', xl: 'center' }}
-        sx={{ minWidth: 0 }}
-      >
-        <Stack direction="row" spacing={0.8} flexWrap="wrap" useFlexGap>
-          <Button
-            variant="contained"
-            startIcon={<CalendarTodayOutlined />}
-            disabled={savingRouteId === 'bulk-dispatch'}
-            onClick={() => setDispatchAllDialogOpen(true)}
-            sx={actionButtonSx}
-          >
-            Dispatch All ({dispatchableRouteIds.length})
-          </Button>
-          <Button
-            variant="outlined"
-            startIcon={<SendOutlined />}
-            disabled={!selectedLane}
-            onClick={() => {
-              if (!selectedLane) return;
-              setSelectedRouteId(selectedLane.route.id);
-              setSendUpdatesDialogOpen(true);
-            }}
-            sx={actionButtonSx}
-          >
-            Send Updates
-          </Button>
-          <Button
-            variant="outlined"
-            startIcon={<SwapHorizOutlined />}
-            disabled={!visibleRoutes.length}
-            onClick={() => {
-              const reassignmentLane =
-                visibleRoutes.find((lane) => !lane.route.driverId) || visibleRoutes[0];
-              setSelectedRouteId(reassignmentLane.route.id);
-              setReassignDialogOpen(true);
-            }}
-            sx={actionButtonSx}
-          >
-            Reassign
-          </Button>
-          <Button
-            variant="outlined"
-            startIcon={<PauseCircleOutlineOutlined />}
-            disabled={!selectedLane}
-            onClick={() => {
-              setExceptionForm({
-                code: 'HOLD',
-                message: selectedLane
-                  ? `${routeLabel(selectedLane.route)} needs dispatch hold review.`
-                  : 'Route needs dispatch hold review.',
-              });
-              setExceptionDialogOpen(true);
-            }}
-            sx={actionButtonSx}
-          >
-            Hold
-          </Button>
-          <Button
-            component={RouterLink}
-            to="/exceptions"
-            variant="outlined"
-            color="error"
-            startIcon={<ReportGmailerrorredOutlined />}
-            sx={actionButtonSx}
-          >
-            Accept Risk
-          </Button>
-        </Stack>
-        <Stack direction="row" spacing={0.9} alignItems="center" justifyContent={{ xs: 'flex-start', xl: 'flex-end' }}>
-          <Box
-            aria-label={`Current dispatch date: ${currentDateLabel}`}
-            sx={{
-              ...actionButtonSx,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 0.8,
-              border: '1px solid',
-              borderColor: 'divider',
-              borderRadius: '8px',
-              px: 1.35,
-              bgcolor: 'background.paper',
-              fontWeight: 800,
-            }}
-          >
-            <CalendarTodayOutlined sx={{ fontSize: 19 }} />
-            {currentDateLabel}
-          </Box>
-          <Button
-            variant={autoRefreshEnabled ? 'contained' : 'outlined'}
-            startIcon={<RefreshOutlined />}
-            onClick={() => {
-              setAutoRefreshEnabled((current) => !current);
-              setNotice({
-                severity: 'info',
-                message: `Auto-refresh ${autoRefreshEnabled ? 'paused' : 'resumed'}.`,
-              });
-            }}
-            sx={actionButtonSx}
-          >
-            Auto-refresh {autoRefreshEnabled ? 'on' : 'off'}
-          </Button>
-        </Stack>
-      </Stack>
-
-      {error ? <Alert severity="error">{error}</Alert> : null}
-
-      <Box
-        sx={{
-          display: 'grid',
-          gridTemplateColumns: { xs: '1fr', xl: 'minmax(0, 1.1fr) minmax(320px, 0.9fr)' },
-          gap: 1.2,
-          minWidth: 0,
-        }}
-      >
-        <SurfacePanel variant="panel" padding={1.1}>
-          <Box
-            sx={{
-              display: 'grid',
-              gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))', lg: 'repeat(5, minmax(0, 1fr))' },
-              gap: 1,
-              alignItems: 'end',
-            }}
-          >
-            <TextField select size="small" label="Depot" value={depotFilter} onChange={(event) => setDepotFilter(event.target.value)}>
-              <MenuItem value="all">All Depots</MenuItem>
-            </TextField>
-            <TextField select size="small" label="Dispatcher" value={dispatcherFilter} onChange={(event) => setDispatcherFilter(event.target.value)}>
-              <MenuItem value="all">All Dispatchers</MenuItem>
-              {drivers.map((driver) => (
-                <MenuItem key={driver.id} value={driver.id}>
-                  {driverNameById[driver.id]}
-                </MenuItem>
-              ))}
-            </TextField>
-            <TextField select size="small" label="Region" value={regionFilter} onChange={(event) => setRegionFilter(event.target.value)}>
-              <MenuItem value="all">All Regions</MenuItem>
-              {['North Zone', 'East Zone', 'South Zone', 'West Zone', 'Downtown'].map((region) => (
-                <MenuItem key={region} value={region}>
-                  {region}
-                </MenuItem>
-              ))}
-            </TextField>
-            <TextField select size="small" label="Job Status" value={jobStatusFilter} onChange={(event) => setJobStatusFilter(event.target.value)}>
-              <MenuItem value="all">Unassigned, Ready, In Progress</MenuItem>
-              <MenuItem value="pending">Pending</MenuItem>
-              <MenuItem value="ready">Ready</MenuItem>
-              <MenuItem value="assigned">Assigned</MenuItem>
-              <MenuItem value="in_progress">In Progress</MenuItem>
-            </TextField>
-            <Button
-              variant="text"
-              onClick={handleResetFilters}
-              sx={{ minHeight: 40, fontWeight: 850 }}
-            >
-              Reset filters
-            </Button>
-          </Box>
-        </SurfacePanel>
-        <SurfacePanel variant="canvas" padding={0} sx={{ overflow: 'hidden', minHeight: 184 }}>
-          {mapRoutes.length ? (
-            <MultiRouteMap
-              routes={mapRoutes}
-              height="184px"
-              showLegend={false}
-              selectedRouteId={selectedRouteId}
-              onRouteSelect={(routeId) => {
-                if (routeId) setSelectedRouteId(routeId);
-              }}
-            />
-          ) : (
-            <Box sx={{ p: 2 }}>
-              <Typography variant="body2" color="text.secondary">
-                Publish routes to populate the live map preview.
-              </Typography>
-            </Box>
-          )}
-          <Typography
-            variant="caption"
-            color="text.secondary"
-            sx={{ display: 'block', px: 1.1, py: 0.55, borderTop: '1px solid', borderColor: 'divider' }}
-          >
-            Vehicle markers use reported coordinates. Stop pins remain visible when GPS is unavailable.
-          </Typography>
-        </SurfacePanel>
-      </Box>
-
+  const executionControls = (
       <SurfacePanel
         variant="panel"
         padding={1.1}
@@ -840,7 +680,7 @@ export default function DispatchBoardOpsPage() {
           justifyContent="space-between"
         >
           <Box sx={{ minWidth: 0 }}>
-            <Typography variant="subtitle1" sx={{ fontWeight: 950 }}>
+            <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
               Live execution
             </Typography>
             <Typography variant="caption" color="text.secondary">
@@ -891,86 +731,256 @@ export default function DispatchBoardOpsPage() {
           </Stack>
         </Stack>
       </SurfacePanel>
+  );
 
-      <Box
-        sx={{
-          display: 'grid',
-          gridTemplateColumns: {
-            xs: '1fr',
-            lg: 'minmax(300px, 0.88fr) minmax(430px, 1.42fr)',
-            xl: 'minmax(280px, 0.92fr) minmax(360px, 1.28fr) minmax(300px, 1.02fr)',
+  return (
+    <Box
+      ref={restoreBoardPosition}
+      onClickCapture={event => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (!(event.target instanceof Element) || !event.target.closest('a[href^="/route-runs/"]')) return;
+        const board = event.currentTarget;
+        const state = window.history.state;
+        if (state != null && (typeof state !== 'object' || Array.isArray(state))) return;
+        window.history.replaceState({
+          ...state,
+          dispatchPosition: {
+            expanded: selectedLane?.route.id === expandedRoute ? expandedRoute : null,
+            page: board.closest('[data-workspace-scroll]')?.scrollTop ?? 0,
+            queue: board.querySelector('.dispatch-routes-panel')?.scrollTop ?? 0,
           },
-          gap: 1.2,
-          minWidth: 0,
-          alignItems: 'start',
-        }}
-      >
-        <SurfacePanel variant="panel" padding={0} sx={{ overflow: 'hidden', minWidth: 0 }}>
-          <PanelHeader title="Unassigned Jobs" count={unassignedJobs.length} action="Sort by: Window Start" />
-          <Stack spacing={0.85} sx={{ p: 1, maxHeight: { lg: 'calc(100vh - 296px)' }, overflowY: 'auto' }}>
-            {unassignedJobs.slice(0, 12).map((job) => (
-              <Box
-                key={job.id}
-                sx={{
-                  border: '1px solid',
-                  borderColor: 'divider',
-                  borderRadius: 1.1,
-                  p: 1,
-                  bgcolor: 'background.paper',
-                }}
-              >
-                <Stack direction="row" spacing={1} justifyContent="space-between" alignItems="flex-start">
-                  <Box sx={{ minWidth: 0 }}>
-                    <Stack direction="row" spacing={0.7} alignItems="center" sx={{ mb: 0.6 }}>
-                      <StatusPill label={job.priority || 'Normal'} tone={priorityTone(job.priority || '')} />
-                      <Typography variant="subtitle2" noWrap sx={{ fontWeight: 950 }}>
-                        {job.id}
-                      </Typography>
-                    </Stack>
-                    <Typography variant="body2" noWrap sx={{ fontWeight: 850 }}>
-                      {job.customerName}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block' }}>
-                      {formatTimeWindow(job)}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block' }}>
-                      {jobAddress(job)}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                      {jobDistanceMiles(job) == null ? 'Distance pending' : formatMiles(jobDistanceMiles(job))}
-                    </Typography>
-                  </Box>
-                  <Stack spacing={0.55} alignItems="flex-end">
-                    <StatusPill label={String(job.status || 'Ready')} tone={statusTone(job.status)} />
-                    <Button
-                      variant="outlined"
-                      size="small"
-                      component={RouterLink}
-                      to="/routing"
-                      sx={{ minWidth: 72, fontWeight: 850 }}
-                    >
-                      Assign
-                    </Button>
-                  </Stack>
-                </Stack>
-              </Box>
-            ))}
-            {unassignedJobs.length === 0 ? (
-              <Typography variant="body2" color="text.secondary" sx={{ p: 1 }}>
-                No unassigned jobs match the current filters.
-              </Typography>
-            ) : null}
-            <Button component={RouterLink} to="/jobs" variant="text" sx={{ justifyContent: 'flex-start', fontWeight: 850 }}>
-              View all unassigned jobs
-            </Button>
-          </Stack>
-        </SurfacePanel>
+        }, '');
+      }}
+      data-testid="dispatch-board-page"
+      data-color-mode={isDark ? 'dark' : 'light'}
+      className="dispatch-board"
+      sx={{
+        display: 'grid',
+        gap: 1.35,
+        overflowX: 'hidden',
+        maxWidth: '100%',
+        '& .MuiButton-root, & .MuiInputBase-root, & .MuiTypography-root': {
+          letterSpacing: 0,
+        },
+      }}
+    >
+      {failedSources.length ? (
+        <Alert severity="warning" action={<Button aria-label="Retry dispatch data" disabled={retryingSources} onClick={retryFailedSources}>Retry</Button>}>
+          Dispatch refresh incomplete. Showing previously loaded data; statuses and assignments may be out of date.
+          {failedSources.map(({ name, query }) => <Typography key={name} component="div" variant="body2">{name}: last loaded {query.dataUpdatedAt ? new Date(query.dataUpdatedAt).toLocaleString() : 'unavailable'}.</Typography>)}
+        </Alert>
+      ) : null}
+      <SurfacePanel variant="panel" padding={0} className="dispatch-live-status" data-testid="dispatch-live-status">
+        <Button
+          className="dispatch-refresh"
+          aria-label={`Auto-refresh ${autoRefreshEnabled ? 'on' : 'off'}`}
+          aria-pressed={autoRefreshEnabled}
+          title={`${autoRefreshEnabled ? 'Pause' : 'Resume'} automatic board refresh. Vehicle GPS times are separate.`}
+          onClick={() => {
+            setAutoRefreshEnabled(current => !current);
+            setNotice({ severity: 'info', message: `Auto-refresh ${autoRefreshEnabled ? 'paused' : 'resumed'}.` });
+          }}
+        >
+          <Box component="span" className="dispatch-refresh-indicator" sx={{
+            bgcolor: failedSources.length ? 'warning.main' : autoRefreshEnabled ? 'success.main' : 'text.secondary',
+          }} />
+          <span>{!autoRefreshEnabled ? 'Paused' : failedSources.length ? 'Last loaded' : 'Updated'}{' '}
+            <span className="dispatch-refresh-time">{boardQuery.dataUpdatedAt ? formatClock(new Date(boardQuery.dataUpdatedAt).toISOString()) : 'Unavailable'}</span>
+          </span>
+        </Button>
+        <Box className="dispatch-metrics">
+          <span role="group" aria-label={`Current dispatch date: ${currentDateLabel}`} className="dispatch-date">{currentDateLabel}</span>
+          <span><span>Active drivers</span><strong>{activeDrivers} / {drivers.length}</strong></span>
+          <span><span>Jobs in progress</span><strong>{jobsInProgress}</strong></span>
+        </Box>
+        <Box className="dispatch-controls">
+          <Button
+            variant="outlined" className="dispatch-filters-button"
+            onClick={() => setFiltersOpen(open => !open)}
+            aria-expanded={filtersOpen} aria-controls={filtersOpen ? 'dispatch-filters' : undefined}
+            aria-label={filterCount ? `Filters (${filterCount} active)` : 'Filters'}
+            title="Filter routes and jobs"
+          >
+            <FilterAltOutlined fontSize="small" /><span>Filters</span>{filterCount ? ` (${filterCount})` : ''}
+          </Button>
+          <Button variant="outlined" aria-label="More dispatch actions" aria-haspopup="menu"
+            aria-expanded={Boolean(actionsAnchor)} aria-controls={actionsAnchor ? 'dispatch-actions' : undefined}
+            title="Send updates, reassign or hold" onClick={event => setActionsAnchor(event.currentTarget)}>
+            <MoreHorizOutlined />
+          </Button>
+          <Menu id="dispatch-actions" className="dispatch-menu" anchorEl={actionsAnchor}
+            open={Boolean(actionsAnchor)} onClose={() => setActionsAnchor(null)}>
+            <MenuItem disabled={!selectedLane} onClick={() => {
+              setActionsAnchor(null);
+              if (!selectedLane) return;
+              setSelectedRouteId(selectedLane.route.id);
+              setSendUpdatesDialogOpen(true);
+            }}>
+              <SendOutlined fontSize="small" />Send Updates
+            </MenuItem>
+            <MenuItem disabled={!visibleRoutes.length} onClick={() => {
+              setActionsAnchor(null);
+              const reassignmentLane = visibleRoutes.find(lane => !lane.route.driverId) || visibleRoutes[0];
+              setSelectedRouteId(reassignmentLane.route.id);
+              setReassignDialogOpen(true);
+            }}>
+              <SwapHorizOutlined fontSize="small" />Reassign
+            </MenuItem>
+            <MenuItem disabled={!selectedLane} onClick={() => {
+              setActionsAnchor(null);
+              if (!selectedLane) return;
+              setExceptionForm({ code: 'HOLD', message: `${routeLabel(selectedLane.route)} needs dispatch hold review.` });
+              setExceptionDialogOpen(true);
+            }}>
+              <PauseCircleOutlineOutlined fontSize="small" />Hold
+            </MenuItem>
+          </Menu>
+          <Button variant="contained" startIcon={<SendOutlined />}
+            disabled={savingRouteId === 'bulk-dispatch'} onClick={() => setDispatchAllDialogOpen(true)}>
+            Dispatch All ({dispatchableRouteIds.length})
+          </Button>
+        </Box>
+      </SurfacePanel>
 
-        <SurfacePanel variant="panel" padding={0} sx={{ overflow: 'hidden', minWidth: 0 }}>
-          <PanelHeader title="Routes by Execution Priority" count={visibleRoutes.length} action="Confirmed variance first" />
-          <Stack spacing={0.95} sx={{ p: 1, maxHeight: { lg: 'calc(100vh - 296px)' }, overflowY: 'auto' }}>
-            {visibleRoutes.map((lane, index) => {
-              const accent = routeLaneAccents[index % routeLaneAccents.length];
+      {error ? <Alert severity="error">{error}</Alert> : null}
+
+      {filtersOpen && (
+        <SurfacePanel variant="panel" padding={1.5} id="dispatch-filters">
+          <Typography component="h2" variant="h6" sx={{ mb: 1.5 }}>Work filters</Typography>
+          <Box className="dispatch-filter-fields">
+            <TextField SelectProps={{ MenuProps: { className: "dispatch-menu" } }} select size="small" label="Route driver" value={driverFilter} onChange={(event) => setDriverFilter(event.target.value)}>
+              <MenuItem value="all">All drivers</MenuItem>
+              {drivers.map((driver) => (
+                <MenuItem key={driver.id} value={driver.id}>
+                  {driverNameById[driver.id]}
+                </MenuItem>
+              ))}
+            </TextField>
+            <TextField SelectProps={{ MenuProps: { className: "dispatch-menu" } }} select size="small" label="Job Status" value={jobStatusFilter} onChange={(event) => setJobStatusFilter(event.target.value)}>
+              <MenuItem value="all">Unassigned, Ready, In Progress</MenuItem>
+              <MenuItem value="pending">Pending</MenuItem>
+              <MenuItem value="ready">Ready</MenuItem>
+              <MenuItem value="assigned">Assigned</MenuItem>
+              <MenuItem value="in_progress">In Progress</MenuItem>
+            </TextField>
+            <Button
+              variant="text"
+              onClick={handleResetFilters}
+              sx={{ minHeight: 40, fontWeight: 500 }}
+            >
+              Reset filters
+            </Button>
+          </Box>
+          {executionControls}
+        </SurfacePanel>
+      )}
+
+      <SurfacePanel className="dispatch-desk" variant="panel" padding={0}>
+        <Box component="section" className="dispatch-inbox" aria-label="Exceptions inbox">
+          <Box className="dispatch-inbox-header">
+            <Typography component="h2" variant="h6">Exceptions<StatusPill label={String(openExceptions.length)} tone={openExceptions.length ? 'danger' : 'success'} /></Typography>
+            <Button component={RouterLink} to="/exceptions" size="small" aria-label="View all exceptions">View all</Button>
+          </Box>
+          {openExceptions.slice(0, 4).map(item => {
+            const routeId = item.routeId;
+            const lane = orderedRouteLanes.find(candidate => candidate.route.id === routeId);
+            const route = mapRoutes.find(candidate => candidate.id === routeId);
+            const mapped = route && (route.vehicle?.currentLocation || route.stops?.length || route.polyline?.coordinates?.length);
+            const timing = lane && incidentTiming(item, lane);
+            const variance = timing?.varianceMinutes;
+            const expanded = expandedIncident === item.id;
+            const plate = lane?.route.vehicleId;
+            const label = lane ? routeLabel(lane.route) : routeId;
+            const comparison = timing && variance != null && timing.plannedAt && timing.observedAt;
+            const showDelay = comparison && item.code.toUpperCase() === 'DELAY' && variance > 0;
+            const delayLabel = timing?.basis === 'route_eta' ? `Estimated ${variance} min late`
+              : timing?.basis === 'overdue_start' ? `Start ${variance} min overdue`
+              : timing?.basis === 'stop_departure' ? `Departed ${variance} min after planned arrival`
+              : `${variance} min late`;
+            return (
+              <Box key={item.id} component="article" className="dispatch-incident">
+                <Box className="dispatch-incident-summary">
+                  <StatusPill tone="danger" label={showDelay ? delayLabel : item.code} />
+                  {label && <Typography component="h3" variant="subtitle1" className="dispatch-route-name" title={routeId || undefined}>
+                    {route?.color && <span className="dispatch-swatch" style={{ backgroundColor: route.color }} />}
+                    {label}
+                  </Typography>}
+                  {lane && <Typography variant="body2" className="dispatch-incident-vehicle">
+                    {plate ? vehicleNameById[plate] || plate : 'No vehicle assigned'}
+                    {timing?.stop && timing.stop.stopSequence > 0 && ` · Stop ${timing.stop.stopSequence}`}
+                  </Typography>}
+                  {lane && <Button className="dispatch-incident-toggle" aria-expanded={expanded}
+                    aria-label={`${expanded ? 'Hide' : 'Show'} incident details for ${label}`}
+                    aria-controls={`incident-${item.id}`} onClick={() => setExpandedIncident(expanded ? null : item.id)}>
+                    <ExpandMoreOutlined />
+                  </Button>}
+                </Box>
+                <Box id={`incident-${item.id}`} className="dispatch-incident-details" data-collapsed={Boolean(lane && !expanded)}>
+                  {comparison && (
+                    <Box className="dispatch-incident-clock">
+                      <InfoBlock label="Planned" value={formatClock(timing.plannedAt)} />
+                      <InfoBlock label={timing.observedLabel} value={formatClock(timing.observedAt)} />
+                    </Box>
+                  )}
+                  <Typography variant="body2">{item.message}</Typography>
+                  {item.createdAt && <Typography variant="caption" color="text.secondary">
+                    Reported {formatClock(item.createdAt)}
+                  </Typography>}
+                </Box>
+                {routeId && <Stack direction="row" flexWrap="wrap" useFlexGap gap={1} alignItems="center">
+                  {mapped && <Button variant="outlined" startIcon={<LocationOnOutlined />} aria-label="Locate route on map"
+                    onClick={() => { setSelectedRouteId(routeId); setMapFocus(routeId); }}>
+                    Locate on map
+                  </Button>}
+                  {lane && <Button component={RouterLink} to={`/route-runs/${routeId}`}>View route</Button>}
+                </Stack>}
+              </Box>
+            );
+          })}
+          {!openExceptions.length && <Typography sx={{ px: 2, pb: 2 }} color="text.secondary" variant="body2">No open exceptions.</Typography>}
+        </Box>
+
+        <Box component="section" aria-label="Fleet map" className="dispatch-map-pane">
+          <Box className="dispatch-map-actions">
+            {mapFocus && <Button size="small" onClick={() => setMapFocus(null)}>Show whole fleet</Button>}
+            <FleetMapLink />
+          </Box>
+          {mapRoutes.length || mapSnapshot.standalone.length ? (
+            <MultiRouteMap
+              standaloneVehicles={mapSnapshot.standalone}
+              showStopSelector
+              routes={mapRoutes}
+              height="100%"
+              showLegend={false}
+              selectedRouteId={mapFocus || selectedRouteId}
+              displayMode={mapFocus ? 'selected' : 'all'}
+              onRouteSelect={(routeId) => {
+                if (routeId) setSelectedRouteId(routeId);
+              }}
+            />
+          ) : (
+            <Box className="dispatch-empty-map" sx={{ p: 2 }}>
+              <Typography variant="body2" color="text.secondary">
+                No mapped routes or reporting vehicles are available.
+              </Typography>
+            </Box>
+          )}
+          <Typography
+            className="dispatch-map-note" variant="caption"
+            color="text.secondary"
+            sx={{ display: 'block', px: 1.1, py: 0.55, borderTop: '1px solid', borderColor: 'divider' }}
+          >
+            {locationQuery.isError ? 'Vehicle locations unavailable. Planned stops are still shown.' : 'Vehicles use reported GPS positions. Stop pins remain without GPS.'}
+            {locationQuery.isError && <Button size="small" disabled={locationQuery.isFetching} onClick={() => void locationQuery.refetch()}>Retry vehicle locations</Button>}
+          </Typography>
+        </Box>
+
+        <Box component="section" aria-label="Route queue" className="dispatch-routes-panel" tabIndex={0}>
+          <PanelHeader title="Routes by Execution Priority" count={visibleRoutes.length} action="" />
+          <Stack>
+
+            {visibleRoutes.map((lane) => {
+              const accent = mapRoutes.find(route => route.id === lane.route.id)?.color || theme.palette.primary.main;
               const execution = lane.execution;
               const completed = execution.processedStops;
               const progress = execution.progressPercent;
@@ -987,6 +997,7 @@ export default function DispatchBoardOpsPage() {
               const vehicleId = assignment.vehicleId || lane.route.vehicleId || '';
               const editable = isEditableRoute(String(lane.route.status));
               const selected = selectedLane?.route.id === lane.route.id;
+              const expanded = selected && expandedRoute === lane.route.id;
               return (
                 <Box
                   key={lane.route.id}
@@ -994,156 +1005,57 @@ export default function DispatchBoardOpsPage() {
                   data-execution-health={execution.health}
                   data-execution-priority={execution.priorityRank}
                   data-execution-variance={execution.varianceMinutes ?? ''}
-                  role="button"
-                  tabIndex={0}
-                  aria-pressed={selected}
-                  aria-label={`Select ${routeLabel(lane.route)}`}
-                  onClick={() => setSelectedRouteId(lane.route.id)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault();
-                      setSelectedRouteId(lane.route.id);
-                    }
-                  }}
-                  sx={{
-                    border: '1px solid',
-                    borderColor: selected ? alpha(accent, 0.55) : 'divider',
-                    borderRadius: 1.1,
-                    p: 1.1,
-                    bgcolor: selected ? alpha(accent, isDark ? 0.1 : 0.055) : 'background.paper',
-                    boxShadow: `inset 4px 0 0 ${accent}`,
-                    cursor: 'pointer',
-                  }}
+                  className="dispatch-route-row"
+                  sx={{ bgcolor: selected ? alpha(accent, isDark ? 0.12 : 0.045) : 'transparent' }}
                 >
-                  <Stack spacing={1}>
-                    <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between">
-                      <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0 }}>
-                        <Typography variant="h6" noWrap sx={{ fontWeight: 950, minWidth: 76 }}>
-                          {routeLabel(lane.route)}
-                        </Typography>
-                        <Typography variant="body2" color="text.secondary" noWrap>
-                          {routeZone(index)}
-                        </Typography>
-                        <StatusPill label={routeState.label} tone={routeState.tone} />
-                        <Box data-testid={`dispatch-execution-status-${lane.route.id}`}>
-                          <StatusPill label={execution.label} tone={execution.tone} />
-                        </Box>
-                      </Stack>
-                      <Stack direction="row" spacing={0.8} alignItems="center">
-                        <Typography variant="subtitle2" sx={{ fontWeight: 950 }}>
-                          {progress}%
-                        </Typography>
-                        <Box sx={{ width: 96 }}>
-                          <LinearProgress
-                            variant="determinate"
-                            value={progress}
-                            sx={{
-                              height: 6,
-                              borderRadius: 999,
-                              bgcolor: alpha(trovanColors.semantic.success, 0.12),
-                              '& .MuiLinearProgress-bar': {
-                                bgcolor:
-                                  execution.health === 'delayed'
-                                    ? trovanColors.semantic.danger
-                                    : execution.health === 'at_risk'
-                                      ? trovanColors.semantic.warning
-                                      : trovanColors.semantic.success,
-                                borderRadius: 999,
-                              },
-                            }}
-                          />
-                        </Box>
-                      </Stack>
+                  <Button
+                    variant="text" className="dispatch-route-select"
+                    aria-label={`Select ${routeLabel(lane.route)}`}
+                    aria-pressed={selected}
+                    aria-expanded={expanded}
+                    onClick={() => {
+                      setSelectedRouteId(lane.route.id);
+                      setExpandedRoute(expanded ? null : lane.route.id);
+                      if (mapFocus && mapFocus !== lane.route.id) setMapFocus(null);
+                    }}
+                  >
+                    <span className="dispatch-swatch" style={{ backgroundColor: accent }} />
+                    <span title={lane.route.id}>{routeLabel(lane.route)}</span>
+                    {expanded ? <ExpandMoreOutlined /> : <ChevronRightOutlined />}
+                  </Button>
+                  <Box className="dispatch-route-summary">
+                    <StatusPill
+                      label={editable ? readiness.ready ? 'Ready to dispatch' : readiness.blockers[0]?.message || 'Needs review' : routeState.label}
+                      tone={editable ? readiness.ready ? 'success' : 'warning' : routeState.tone}
+                    />
+                    <span>{vehicleNameById[vehicleId] || vehicleId || 'No vehicle'}</span>
+                    <span className="dispatch-route-progress"><span>Progress</span><span>{completed} / {lane.stops.length}</span></span>
+                  </Box>
+                  {expanded && <Stack spacing={1.25} className="dispatch-route-tools">
+                    <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap alignItems="center">
+                      <Box data-testid={`dispatch-execution-status-${lane.route.id}`}>
+                        <StatusPill label={execution.label} tone={execution.tone} />
+                      </Box>
+                      <StatusPill label={formatMiles((lane.route.totalDistanceKm || 0) * kmToMiles)} tone="default" />
+                      <Typography variant="caption">{progress}%</Typography>
+                      <LinearProgress
+                        aria-label={`${routeLabel(lane.route)} stop completion`}
+                        aria-valuetext={`${completed} of ${lane.stops.length} stops completed`}
+                        variant="determinate" value={progress}
+                        color={execution.health === 'delayed' ? 'error' : execution.health === 'at_risk' ? 'warning' : 'success'}
+                        sx={{ height: 5, flex: '1 1 40px' }}
+                      />
                     </Stack>
-                    <Box
-                      sx={{
-                        display: 'grid',
-                        gridTemplateColumns: { xs: '1fr 1fr', sm: '1.2fr 1.2fr 0.9fr 0.9fr auto' },
-                        gap: 1,
-                        alignItems: 'center',
-                      }}
-                    >
-                      <InfoBlock label="Driver" value={driverNameById[driverId] || 'Unassigned'} />
-                      <InfoBlock label="Vehicle" value={vehicleNameById[vehicleId] || 'Unassigned'} />
+                    <Box className="dispatch-route-times">
                       <InfoBlock label="Planned" value={execution.plannedAt ? formatClock(execution.plannedAt) : 'Unavailable'} />
                       <InfoBlock label={execution.basis === 'route_eta' ? 'Route ETA' : 'Confirmed'} value={execution.observedAt ? formatClock(execution.observedAt) : 'No update'} />
-                      <InfoBlock label="Progress" value={`${completed} / ${lane.stops.length || 0}`} />
                     </Box>
-                    <Box
-                      sx={{
-                        display: 'grid',
-                        gridTemplateColumns: `repeat(${Math.max(lane.stops.length || 1, 5)}, minmax(0, 1fr))`,
-                        gap: 0.5,
-                        alignItems: 'center',
-                      }}
-                    >
-                      {Array.from({ length: Math.max(lane.stops.length || 1, 5) }).map((_, stopIndex) => {
-                        const done = stopIndex < completed;
-                        return (
-                          <Box
-                            key={`${lane.route.id}-${stopIndex}`}
-                            sx={{
-                              height: 8,
-                              borderRadius: 999,
-                              bgcolor: done ? trovanColors.semantic.success : alpha(theme.palette.text.primary, 0.16),
-                            }}
-                          />
-                        );
-                      })}
-                    </Box>
-                    <Stack direction="row" spacing={0.65} flexWrap="wrap" useFlexGap alignItems="center" justifyContent="space-between">
-                      <Stack direction="row" spacing={0.55} flexWrap="wrap" useFlexGap>
-                        {editable ? (
-                          <StatusPill label={readiness.ready ? 'Ready to dispatch' : readiness.blockers[0]?.message || 'Needs review'} tone={readiness.ready ? 'success' : 'warning'} />
-                        ) : null}
-                        <StatusPill label={formatMiles((lane.route.totalDistanceKm || 0) * kmToMiles)} tone="default" />
-                      </Stack>
-                      <Stack direction="row" spacing={0.65} alignItems="center">
-                        <Button component={RouterLink} to={`/route-runs/${lane.route.id}`} variant="text" size="small" sx={{ fontWeight: 850 }}>
-                          View route
-                        </Button>
-                        <Button
-                          variant="outlined"
-                          size="small"
-                          disabled={!editable || savingRouteId === lane.route.id}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void handleRouteAction(lane.route.id, 'assign');
-                          }}
-                          sx={{ fontWeight: 850 }}
-                        >
-                          Save
-                        </Button>
-                        <Button
-                          variant="contained"
-                          size="small"
-                          disabled={!editable || !readiness.ready || savingRouteId === lane.route.id}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void handleRouteAction(lane.route.id, 'dispatch');
-                          }}
-                          sx={{ fontWeight: 850 }}
-                        >
-                          Dispatch
-                        </Button>
-                      </Stack>
-                    </Stack>
-                    <Typography
-                      variant="caption"
-                      color="text.secondary"
-                      data-testid={`dispatch-execution-basis-${lane.route.id}`}
-                    >
+                    <Typography variant="caption" color="text.secondary" data-testid={`dispatch-execution-basis-${lane.route.id}`}>
                       {execution.basisLabel}
                     </Typography>
-                    {selected ? (
-                      <Box
-                        sx={{
-                          display: 'grid',
-                          gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr', xl: '1fr 1fr 1.2fr' },
-                          gap: 0.8,
-                        }}
-                      >
+                    <Box className="dispatch-assignment">
                         <TextField
+                          SelectProps={{ MenuProps: { className: "dispatch-menu" } }}
                           select
                           size="small"
                           label="Driver"
@@ -1158,6 +1070,7 @@ export default function DispatchBoardOpsPage() {
                           ))}
                         </TextField>
                         <TextField
+                          SelectProps={{ MenuProps: { className: "dispatch-menu" } }}
                           select
                           size="small"
                           label="Vehicle"
@@ -1187,9 +1100,37 @@ export default function DispatchBoardOpsPage() {
                             }))
                           }
                         />
-                      </Box>
-                    ) : null}
-                  </Stack>
+                    </Box>
+                      <Stack direction="row" spacing={0.65} flexWrap="wrap" useFlexGap alignItems="center">
+                        <Button component={RouterLink} to={`/route-runs/${lane.route.id}`} variant="text" size="small" sx={{ fontWeight: 500 }}>
+                          View route
+                        </Button>
+                        <Button
+                          variant="outlined"
+                          size="small"
+                          disabled={!editable || savingRouteId === lane.route.id}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleRouteAction(lane.route.id, 'assign');
+                          }}
+                          sx={{ fontWeight: 500 }}
+                        >
+                          Save
+                        </Button>
+                        <Button
+                          variant="contained"
+                          size="small"
+                          disabled={!editable || !readiness.ready || savingRouteId === lane.route.id}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleRouteAction(lane.route.id, 'dispatch');
+                          }}
+                          sx={{ fontWeight: 500 }}
+                        >
+                          Dispatch
+                        </Button>
+                      </Stack>
+                  </Stack>}
                 </Box>
               );
             })}
@@ -1198,8 +1139,71 @@ export default function DispatchBoardOpsPage() {
                 No active routes match the current filters.
               </Typography>
             ) : null}
-            <Button component={RouterLink} to="/routing" variant="text" sx={{ justifyContent: 'flex-start', fontWeight: 850 }}>
+            <Button component={RouterLink} to="/routing" variant="text" sx={{ justifyContent: 'flex-start', fontWeight: 500 }}>
               View all routes
+            </Button>
+          </Stack>
+        </Box>
+      </SurfacePanel>
+
+      {!filtersOpen && executionControls}
+
+      <Box className="dispatch-support">
+        <SurfacePanel variant="panel" padding={0} className="dispatch-jobs-panel" sx={{ overflow: 'hidden', minWidth: 0 }}>
+          <PanelHeader title="Unassigned jobs" count={unassignedJobs.length} action="Window start order" />
+          <Stack spacing={0} sx={{ p: 1, maxHeight: 480, overflowY: 'auto' }}>
+            {unassignedJobs.slice(0, 12).map((job) => (
+              <Box
+                key={job.id}
+                className="dispatch-job-row"
+                sx={{
+                  borderBottom: '1px solid',
+                  borderColor: 'divider',
+                  px: 1,
+                  py: 1.5,
+                  bgcolor: 'background.paper',
+                }}
+              >
+                <Stack direction="row" spacing={1} justifyContent="space-between" alignItems="flex-start">
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 600, mb: 0.4 }}>
+                      {job.customerName}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
+                      {job.id} · {formatTimeWindow(job)}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                      {jobAddress(job)}
+                    </Typography>
+                    <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mt: 0.8 }}>
+                      <StatusPill label={job.priority || 'Normal'} tone={priorityTone(job.priority || '')} />
+                      <Typography variant="caption" color="text.secondary">
+                        {jobDistanceMiles(job) == null ? 'Distance pending' : formatMiles(jobDistanceMiles(job))}
+                      </Typography>
+                    </Stack>
+                  </Box>
+                  <Stack spacing={0.55} alignItems="flex-end">
+                    <StatusPill label={String(job.status || 'Ready')} tone={statusTone(job.status)} />
+                    <Button
+                      variant="outlined"
+                      size="small"
+                      component={RouterLink}
+                      to="/routing"
+                      sx={{ minWidth: 72, fontWeight: 500 }}
+                    >
+                      Assign
+                    </Button>
+                  </Stack>
+                </Stack>
+              </Box>
+            ))}
+            {unassignedJobs.length === 0 ? (
+              <Typography variant="body2" color="text.secondary" sx={{ p: 1 }}>
+                No unassigned jobs match the current filters.
+              </Typography>
+            ) : null}
+            <Button component={RouterLink} to="/jobs" variant="text" sx={{ justifyContent: 'flex-start', fontWeight: 500 }}>
+              View all unassigned jobs
             </Button>
           </Stack>
         </SurfacePanel>
@@ -1210,61 +1214,14 @@ export default function DispatchBoardOpsPage() {
           sx={{
             overflow: 'hidden',
             minWidth: 0,
-            gridColumn: { lg: '1 / -1', xl: 'auto' },
+            order: 3,
           }}
         >
-          <PanelHeader title="Exceptions & Communications" count={openExceptions.length} action="" />
-          <Stack spacing={1} sx={{ p: 1, maxHeight: { lg: 'calc(100vh - 296px)' }, overflowY: 'auto' }}>
-            <SurfacePanel variant="subtle" padding={1}>
-              <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.8 }}>
-                <Typography variant="subtitle2" sx={{ fontWeight: 950 }}>
-                  Missed Window Alerts
-                </Typography>
-                <StatusPill label={String(highSignalExceptions.length)} tone={highSignalExceptions.length ? 'danger' : 'success'} />
-              </Stack>
-              <Stack spacing={0.7}>
-                {highSignalExceptions.slice(0, 4).map((item) => (
-                  <Box
-                    key={item.id}
-                    sx={{
-                      borderLeft: `3px solid ${trovanColors.semantic.danger}`,
-                      pl: 0.9,
-                      py: 0.35,
-                    }}
-                  >
-                    <Stack direction="row" justifyContent="space-between" spacing={1}>
-                      <Box sx={{ minWidth: 0 }}>
-                        <Typography variant="body2" noWrap sx={{ fontWeight: 850 }}>
-                          {item.code}
-                        </Typography>
-                        <Typography variant="caption" color="error" noWrap sx={{ display: 'block' }}>
-                          {item.message}
-                        </Typography>
-                      </Box>
-                      <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>
-                        {formatClock(item.createdAt)}
-                      </Typography>
-                    </Stack>
-                  </Box>
-                ))}
-                {highSignalExceptions.length === 0 ? (
-                  <Typography variant="body2" color="text.secondary">
-                    No active exceptions are blocking dispatch.
-                  </Typography>
-                ) : null}
-                <Button component={RouterLink} to="/exceptions" size="small" variant="text" sx={{ justifyContent: 'flex-start', fontWeight: 850 }}>
-                  View all
-                </Button>
-              </Stack>
-            </SurfacePanel>
+          <PanelHeader title="Communications" action="" />
+          <Stack className="dispatch-communications" spacing={1} sx={{ p: 1.5 }}>
 
             <SurfacePanel variant="subtle" padding={1}>
-              <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mb: 1 }}>
-                <StatusPill label="Communications" tone="accent" />
-                <StatusPill label="Driver Chat" tone="default" />
-                <StatusPill label="Dispatch Notes" tone="default" />
-                <StatusPill label="Acks" tone="default" />
-              </Stack>
+              <Typography variant="subtitle2" sx={{ mb: 1, fontWeight: 600 }}>Route conversation</Typography>
               <Stack spacing={0.75}>
                 {selectedRouteMessages.slice(-5).reverse().map((message) => (
                   <Stack key={message.id} direction="row" spacing={0.9} alignItems="flex-start">
@@ -1290,7 +1247,7 @@ export default function DispatchBoardOpsPage() {
                     </Box>
                     <Box sx={{ minWidth: 0, flex: 1 }}>
                       <Stack direction="row" justifyContent="space-between" spacing={1}>
-                        <Typography variant="body2" noWrap sx={{ fontWeight: 850 }}>
+                        <Typography variant="body2" noWrap sx={{ fontWeight: 500 }}>
                           {String(message.senderRole).toUpperCase() === 'DRIVER' ? 'Driver' : 'Dispatch'}
                         </Typography>
                         <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>
@@ -1332,7 +1289,7 @@ export default function DispatchBoardOpsPage() {
                         setError(getRouteRunsErrorMessage(err));
                       }
                     }}
-                    sx={{ fontWeight: 850 }}
+                    sx={{ fontWeight: 500 }}
                   >
                     Send
                   </Button>
@@ -1340,46 +1297,11 @@ export default function DispatchBoardOpsPage() {
               </Stack>
             </SurfacePanel>
 
-            <SurfacePanel variant="subtle" padding={1}>
-              <Typography variant="subtitle2" sx={{ fontWeight: 950, mb: 0.8 }}>
-                Acknowledgment Status
-              </Typography>
-              <Stack spacing={0.9}>
-                <StatusProgress label="All drivers" value={routeRuns.length ? Math.max(routeRuns.length - boardSummary.ready, 0) : 0} total={routeRuns.length || 1} tone={trovanColors.semantic.success} />
-                <StatusProgress label="Pending" value={boardSummary.ready} total={routeRuns.length || 1} tone={trovanColors.semantic.warning} />
-              </Stack>
-              <Button component={RouterLink} to={selectedLane ? `/route-runs/${selectedLane.route.id}` : '/dispatch'} size="small" variant="text" sx={{ mt: 1, fontWeight: 850 }}>
-                View details
-              </Button>
-            </SurfacePanel>
           </Stack>
         </SurfacePanel>
       </Box>
 
-      <SurfacePanel variant="panel" padding={0.9}>
-        <Stack
-          direction={{ xs: 'column', md: 'row' }}
-          spacing={1}
-          alignItems={{ xs: 'stretch', md: 'center' }}
-          justifyContent="space-between"
-          divider={<Divider orientation="vertical" flexItem />}
-        >
-          <FooterMetric label="Live Updates" value="On" color={trovanColors.semantic.success} />
-          <FooterMetric label="Active Drivers" value={`${activeDrivers} / ${drivers.length || 0}`} />
-          <FooterMetric label="Jobs in Progress" value={String(jobsInProgress)} />
-          <FooterMetric label="Exceptions" value={String(boardSummary.exceptions)} color={boardSummary.exceptions ? trovanColors.semantic.danger : trovanColors.semantic.success} />
-          <FooterMetric
-            label="Last updated"
-            value={
-              boardQuery.dataUpdatedAt
-                ? formatClock(new Date(boardQuery.dataUpdatedAt).toISOString())
-                : 'Not updated'
-            }
-          />
-        </Stack>
-      </SurfacePanel>
-
-      <Dialog
+      <Dialog className="dispatch-dialog"
         open={exceptionDialogOpen}
         onClose={() => setExceptionDialogOpen(false)}
         fullWidth
@@ -1422,7 +1344,7 @@ export default function DispatchBoardOpsPage() {
         </DialogActions>
       </Dialog>
 
-      <Dialog
+      <Dialog className="dispatch-dialog"
         open={dispatchAllDialogOpen}
         onClose={() => setDispatchAllDialogOpen(false)}
         fullWidth
@@ -1451,7 +1373,7 @@ export default function DispatchBoardOpsPage() {
                   py: 0.85,
                 }}
               >
-                <Typography variant="body2" sx={{ fontWeight: 850 }}>
+                <Typography variant="body2" sx={{ fontWeight: 500 }}>
                   {routeLabel(lane.route)}
                 </Typography>
                 <StatusPill
@@ -1474,7 +1396,7 @@ export default function DispatchBoardOpsPage() {
         </DialogActions>
       </Dialog>
 
-      <Dialog
+      <Dialog className="dispatch-dialog"
         open={sendUpdatesDialogOpen}
         onClose={() => setSendUpdatesDialogOpen(false)}
         fullWidth
@@ -1506,7 +1428,7 @@ export default function DispatchBoardOpsPage() {
         </DialogActions>
       </Dialog>
 
-      <Dialog
+      <Dialog className="dispatch-dialog"
         open={reassignDialogOpen}
         onClose={() => setReassignDialogOpen(false)}
         fullWidth
@@ -1515,6 +1437,7 @@ export default function DispatchBoardOpsPage() {
         <DialogTitle>Reassign Route</DialogTitle>
         <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }}>
           <TextField
+            SelectProps={{ MenuProps: { className: "dispatch-menu" } }}
             select
             label="Route"
             value={selectedLane?.route.id || ''}
@@ -1530,6 +1453,7 @@ export default function DispatchBoardOpsPage() {
           {selectedLane ? (
             <>
               <TextField
+                SelectProps={{ MenuProps: { className: "dispatch-menu" } }}
                 select
                 label="Driver"
                 value={selectedDriverByRoute[selectedLane.route.id] ?? selectedLane.route.driverId ?? ''}
@@ -1544,6 +1468,7 @@ export default function DispatchBoardOpsPage() {
                 ))}
               </TextField>
               <TextField
+                SelectProps={{ MenuProps: { className: "dispatch-menu" } }}
                 select
                 label="Vehicle"
                 value={selectedVehicleByRoute[selectedLane.route.id] ?? selectedLane.route.vehicleId ?? ''}
@@ -1598,6 +1523,24 @@ export default function DispatchBoardOpsPage() {
   );
 }
 
+function returnRouteId() {
+  const id = window.history.state?.dispatchPosition?.expanded;
+  return typeof id === 'string' ? id : null;
+}
+
+// This history entry alone owns the return position. A fresh visit starts at the top.
+// The board mounts after its queries, when the queue has its full scroll height.
+function restoreBoardPosition(board: HTMLDivElement | null) {
+  if (!board) return;
+  const { dispatchPosition, ...otherState } = window.history.state ?? {};
+  if (!Number.isFinite(dispatchPosition?.page) || !Number.isFinite(dispatchPosition?.queue)) return;
+  const page = board.closest('[data-workspace-scroll]');
+  const queue = board.querySelector('.dispatch-routes-panel');
+  if (page) page.scrollTop = dispatchPosition.page;
+  if (queue) queue.scrollTop = dispatchPosition.queue;
+  window.history.replaceState(Object.keys(otherState).length ? otherState : null, '');
+}
+
 function ExecutionFilterButton({
   label,
   count,
@@ -1611,6 +1554,7 @@ function ExecutionFilterButton({
   tone?: 'default' | 'danger' | 'warning' | 'success';
   onClick: () => void;
 }) {
+  const theme = useTheme();
   const color =
     tone === 'danger'
       ? trovanColors.semantic.danger
@@ -1618,7 +1562,7 @@ function ExecutionFilterButton({
         ? trovanColors.semantic.warning
         : tone === 'success'
           ? trovanColors.semantic.success
-          : trovanColors.copper[500];
+          : theme.palette.primary.main;
 
   return (
     <Button
@@ -1630,8 +1574,8 @@ function ExecutionFilterButton({
         minHeight: 34,
         borderColor: alpha(color, active ? 0.9 : 0.4),
         bgcolor: active ? color : 'transparent',
-        color: active ? '#fff' : 'text.primary',
-        fontWeight: 850,
+        color: active ? theme.palette.getContrastText(color) : 'text.primary',
+        fontWeight: 500,
         '&:hover': {
           borderColor: color,
           bgcolor: active ? color : alpha(color, 0.08),
@@ -1643,13 +1587,27 @@ function ExecutionFilterButton({
   );
 }
 
+// Keep semantic colors legible inside SurfacePanel's inherited text styles.
+function StatusPill({ label, tone = 'default' }: { label: string; tone?: StatusPillTone }) {
+  const dark = useTheme().palette.mode === 'dark';
+  const colors = {
+    default: dark ? '#c4ccd8' : '#566273',
+    success: dark ? '#7de2ad' : '#137c4b',
+    danger: dark ? '#ffa29e' : '#b42318',
+    warning: dark ? '#ffd08a' : '#925400',
+    info: dark ? '#9dccff' : '#175cd3',
+    accent: dark ? '#7edbca' : '#09665e',
+  };
+  return <BaseStatusPill label={label} tone={tone} sx={{ '& .MuiTypography-root': { color: colors[tone], fontWeight: 500 } }} />;
+}
+
 function PanelHeader({
   title,
   count,
   action,
 }: {
   title: string;
-  count: number;
+  count?: number;
   action: string;
 }) {
   return (
@@ -1657,20 +1615,21 @@ function PanelHeader({
       direction="row"
       justifyContent="space-between"
       alignItems="center"
-      sx={{ px: 1.25, py: 1.05, borderBottom: '1px solid', borderColor: 'divider' }}
+      flexWrap="wrap"
+      gap={0.75}
+      sx={{ px: 2, py: 1.5, borderBottom: '1px solid', borderColor: 'divider' }}
     >
       <Stack direction="row" spacing={0.75} alignItems="center" sx={{ minWidth: 0 }}>
-        <Typography variant="h6" noWrap sx={{ fontWeight: 950 }}>
+        <Typography variant="h6" sx={{ fontWeight: 600 }}>
           {title}
         </Typography>
-        <StatusPill label={String(count)} tone={count ? 'info' : 'default'} />
+        {count != null && <StatusPill label={String(count)} tone={count ? 'info' : 'default'} />}
       </Stack>
       {action ? (
         <Stack direction="row" spacing={0.4} alignItems="center">
-          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 800 }}>
+          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 500 }}>
             {action}
           </Typography>
-          <MoreVertOutlined sx={{ fontSize: 18, color: 'text.secondary' }} />
         </Stack>
       ) : null}
     </Stack>
@@ -1680,81 +1639,12 @@ function PanelHeader({
 function InfoBlock({ label, value }: { label: string; value: string }) {
   return (
     <Box sx={{ minWidth: 0 }}>
-      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', fontWeight: 750 }}>
+      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', fontWeight: 500 }}>
         {label}
       </Typography>
-      <Typography variant="body2" noWrap sx={{ fontWeight: 850 }}>
+      <Typography variant="body2" noWrap sx={{ fontWeight: 500 }}>
         {value}
       </Typography>
     </Box>
-  );
-}
-
-function StatusProgress({
-  label,
-  value,
-  total,
-  tone,
-}: {
-  label: string;
-  value: number;
-  total: number;
-  tone: string;
-}) {
-  const percent = total ? Math.min(100, Math.round((value / total) * 100)) : 0;
-  return (
-    <Stack direction="row" spacing={1} alignItems="center">
-      <Typography variant="body2" sx={{ width: 96, fontWeight: 750 }}>
-        {label}
-      </Typography>
-      <Box sx={{ flex: 1 }}>
-        <LinearProgress
-          variant="determinate"
-          value={percent}
-          sx={{
-            height: 6,
-            borderRadius: 999,
-            bgcolor: alpha(tone, 0.12),
-            '& .MuiLinearProgress-bar': {
-              bgcolor: tone,
-              borderRadius: 999,
-            },
-          }}
-        />
-      </Box>
-      <Typography variant="body2" sx={{ width: 52, textAlign: 'right', fontWeight: 850 }}>
-        {value} / {total}
-      </Typography>
-    </Stack>
-  );
-}
-
-function FooterMetric({
-  label,
-  value,
-  color = trovanColors.black[500],
-}: {
-  label: string;
-  value: string;
-  color?: string;
-}) {
-  return (
-    <Stack direction="row" spacing={0.75} alignItems="center" sx={{ minWidth: 0 }}>
-      <Box
-        sx={{
-          width: 8,
-          height: 8,
-          borderRadius: 999,
-          bgcolor: color,
-          flex: '0 0 auto',
-        }}
-      />
-      <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 750 }}>
-        {label}
-      </Typography>
-      <Typography variant="body2" noWrap sx={{ fontWeight: 900 }}>
-        {value}
-      </Typography>
-    </Stack>
   );
 }

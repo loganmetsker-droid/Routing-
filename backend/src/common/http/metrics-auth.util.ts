@@ -53,7 +53,9 @@ export function isMetricsRequestAuthorized(
 ): { authorized: boolean; tokenRequired: boolean } {
   const expected = env.METRICS_TOKEN?.trim();
   if (!expected) {
-    return { authorized: true, tokenRequired: false };
+    // Metrics include fleet-wide identifiers and refresh database-backed data.
+    // Missing configuration must never turn a network-bound scrape public.
+    return { authorized: false, tokenRequired: true };
   }
 
   const presented = extractMetricsToken(headers);

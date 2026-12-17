@@ -1,11 +1,21 @@
 import { InputType, Field, PartialType } from '@nestjs/graphql';
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsOptional, IsDateString, IsString } from 'class-validator';
+import { IsEnum, IsOptional, IsDateString, IsString, IsInt, Min } from 'class-validator';
 import { CreateJobDto } from './create-job.dto';
 import { JobStatus } from '../entities/job.entity';
 
 @InputType()
 export class UpdateJobDto extends PartialType(CreateJobDto) {
+  @ApiPropertyOptional({
+    description: 'Last observed job revision required for routing-critical edits',
+    example: 3,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Field({ nullable: true })
+  expectedRevision?: number;
+
   @ApiPropertyOptional({
     description: 'Job status',
     enum: JobStatus,

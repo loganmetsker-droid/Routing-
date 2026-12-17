@@ -13,11 +13,15 @@ pattern = "www.trytrovan.com"
 custom_domain = true
 
 [assets]
-directory = "./frontend/dist"
+# Independent, reviewed website export only. Never use the customer build here.
+directory = "./website/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+run_worker_first = ["/login", "/login/", "/login.html"]
 
 [vars]
+# Separate website cutover, only after app login/callback/logout are verified.
+CUSTOMER_SIGN_IN_ENABLED = "false"
 LEAD_INTAKE_FROM_EMAIL = "sales@trytrovan.com"
 LEAD_INTAKE_EMAIL = "sales@trytrovan.com"
 
@@ -25,25 +29,4 @@ LEAD_INTAKE_EMAIL = "sales@trytrovan.com"
 binding = "LEADS_DB"
 database_name = "trovan-leads"
 database_id = "31602386-cfb8-406d-a562-74223ea67776"
-migrations_dir = "workers/migrations"
-
-[env.staging]
-name = "trytrovan-staging"
-workers_dev = true
-preview_urls = false
-routes = []
-
-[env.staging.assets]
-directory = "./frontend/dist"
-binding = "ASSETS"
-not_found_handling = "single-page-application"
-
-[env.staging.vars]
-LEAD_INTAKE_FROM_EMAIL = "sales@trytrovan.com"
-LEAD_INTAKE_EMAIL = "sales@trytrovan.com"
-
-[[env.staging.d1_databases]]
-binding = "LEADS_DB"
-database_name = "trovan-leads-staging"
-database_id = "5e4e4c7b-5782-429f-bd9e-d3f9fd2b5998"
 migrations_dir = "workers/migrations"

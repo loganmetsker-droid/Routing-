@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link as RouterLink } from '../router';
 import {
   Alert,
@@ -14,11 +14,13 @@ import {
   Grid,
   LinearProgress,
   List,
+  ListItem,
   ListItemButton,
   MenuItem,
   Stack,
   TextField,
   Typography,
+  useMediaQuery,
 } from '@mui/material';
 import { alpha, useTheme } from '@mui/material/styles';
 import MultiRouteMap from '../components/maps/MultiRouteMap';
@@ -26,6 +28,7 @@ import { PageHeader } from '../components/PageHeader';
 import { StatusPill } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import LoadingState from '../components/ui/LoadingState';
+import { isAccessDeniedError } from '../services/apiClient';
 import {
   getRouteRunsErrorMessage,
   type DispatchExceptionRecord,
@@ -35,7 +38,8 @@ import {
   useRouteRunsQuery,
   useUpdateExceptionMutation,
 } from '../features/dispatch/api/routeRunsApi';
-import { extractRoutePolyline } from '../features/dispatch/utils/routeMap';
+import { routeLine } from '../features/dispatch/utils/routeMap';
+import { operationalRouteColors } from '../components/maps/fleetIdentity';
 import {
   estimateTrailerLoadFit,
   formatConstraintLabel,
@@ -159,7 +163,8 @@ function buildRouteMap(routeRun?: RouteRunRecord) {
     ? ((routeRun.routeData as { route?: Array<Record<string, unknown>> | undefined } | null)?.route ?? [])
     : [];
 
-  const polyline = extractRoutePolyline(routeRun as any).map(([lat, lng]) => [lng, lat] as [number, number]);
+  const line = routeLine(routeRun as any);
+  const polyline = line.points.map(([lat, lng]) => [lng, lat] as [number, number]);
   const stops = routeStops
     .map((stop) => {
       const latitude = typeof stop.latitude === 'number' ? stop.latitude : null;
@@ -181,19 +186,38 @@ function buildRouteMap(routeRun?: RouteRunRecord) {
   return [
     {
       id: routeRun.id,
-      color: trovanColors.copper[500],
+      color: operationalRouteColors([routeRun]).get(routeRun.id)!,
       status: String(routeRun.workflowStatus || routeRun.status || 'planned'),
       totalDistanceKm: routeRun.totalDistanceKm ?? undefined,
       totalDurationMinutes: routeRun.totalDurationMinutes ?? undefined,
       jobCount: routeRun.jobCount ?? stops.length,
-      polyline: polyline.length ? { coordinates: polyline } : undefined,
+      polyline: polyline.length ? { coordinates: polyline, kind: line.kind } : undefined,
       stops,
     },
   ];
 }
 
+function ExceptionDetailSurface({ children, compact, open, onClose }: {
+  children: ReactNode; compact: boolean; open: boolean; onClose: () => void;
+}) {
+  if (!compact) return <>{children}</>;
+  return (
+    <Dialog fullScreen open={open} onClose={onClose} aria-labelledby="exception-detail-title">
+      <DialogTitle id="exception-detail-heading" sx={{ borderBottom: '1px solid', borderColor: 'divider' }}>
+        <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+          <Typography component="span" variant="h6" id="exception-detail-title">Exception details</Typography>
+          <Button autoFocus onClick={onClose}>Back to exceptions</Button>
+        </Stack>
+      </DialogTitle>
+      <DialogContent sx={{ '&.MuiDialogContent-root': { p: 0 } }}>{children}</DialogContent>
+    </Dialog>
+  );
+}
+
 export default function ExceptionsQueuePage() {
   const theme = useTheme();
+  const compactDetails = useMediaQuery(theme.breakpoints.down('md'));
+  const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
   const isDark = theme.palette.mode === 'dark';
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<'ALL' | 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED'>('ALL');
@@ -233,10 +257,25 @@ export default function ExceptionsQueuePage() {
   const routeRunsQuery = useRouteRunsQuery();
   const createExceptionMutation = useCreateExceptionMutation();
   const updateExceptionMutation = useUpdateExceptionMutation();
+  const mutationInFlight = useRef(false);
+  const saveErrorRef = useRef<HTMLDivElement>(null);
+  const saving = createExceptionMutation.isPending || updateExceptionMutation.isPending;
+  useEffect(() => {
+    if (error) saveErrorRef.current?.focus();
+  }, [error, dialogOpen]);
 
   const items: DispatchExceptionRecord[] = exceptionsQuery.data ?? [];
   const routeRuns = routeRunsQuery.data ?? [];
   const loading = exceptionsQuery.isLoading || routeRunsQuery.isLoading;
+  const sources = [
+    { label: 'Exceptions', query: exceptionsQuery },
+    { label: 'Route runs', query: routeRunsQuery },
+  ];
+  const failedSources = sources.filter(({ query }) => query.isError);
+  const accessDenied = sources.some(({ query }) => isAccessDeniedError(query.error));
+  const retrying = sources.some(({ query }) => query.isFetching);
+  const sourceFailed = failedSources.length > 0;
+  const retrySources = () => Promise.all([exceptionsQuery.refetch(), routeRunsQuery.refetch()]);
 
   const counts = useMemo(
     () => ({
@@ -352,15 +391,20 @@ export default function ExceptionsQueuePage() {
     exceptionId: string,
     status: 'ACKNOWLEDGED' | 'RESOLVED',
   ) => {
+    if (sourceFailed || accessDenied || mutationInFlight.current) return;
+    mutationInFlight.current = true;
     setError(null);
     try {
       await updateExceptionMutation.mutateAsync({ exceptionId, status });
     } catch (err: unknown) {
       setError(getRouteRunsErrorMessage(err));
+    } finally {
+      mutationInFlight.current = false;
     }
   };
 
   const handleCreate = async () => {
+    if (sourceFailed || accessDenied || mutationInFlight.current) return;
     setError(null);
     const effectiveCode = (code.trim() || constraintCodeFor(constraintType)).toUpperCase();
     const details = {
@@ -400,6 +444,7 @@ export default function ExceptionsQueuePage() {
       },
     };
 
+    mutationInFlight.current = true;
     try {
       const result = await createExceptionMutation.mutateAsync({
         routeId: routeId || undefined,
@@ -412,6 +457,8 @@ export default function ExceptionsQueuePage() {
       setSelectedExceptionId(createdId);
     } catch (err: unknown) {
       setError(getRouteRunsErrorMessage(err));
+    } finally {
+      mutationInFlight.current = false;
     }
   };
 
@@ -419,24 +466,39 @@ export default function ExceptionsQueuePage() {
     return <LoadingState label="Loading exceptions queue..." minHeight="50vh" />;
   }
 
+  if (accessDenied || failedSources.some(({ query }) => !query.data)) {
+    return (
+      <Stack spacing={2}>
+        <Typography component="h2" variant="h5">Exceptions unavailable</Typography>
+        <Alert severity="error">The exception workspace could not be loaded. This does not mean there are no exceptions. Affected sources: {failedSources.map(({ label }) => label).join(', ')}.</Alert>
+        <Button disabled={retrying} onClick={() => void retrySources()}>Retry exception data</Button>
+      </Stack>
+    );
+  }
+
   return (
     <Stack spacing={1.5}>
       <PageHeader
-        eyebrow="Dispatch"
         title="Exceptions & constraints"
-        subtitle="Capture routing rules before planning and resolve live delivery issues from one operational workspace."
+        subtitle="Review delivery issues and manage the rules that affect your routes."
         actions={
           <>
             <Button component={RouterLink} to="/dispatch" variant="outlined">
               Back to dispatch
             </Button>
-            <Button variant="contained" onClick={() => setDialogOpen(true)}>
+            <Button variant="contained" disabled={sourceFailed || saving} onClick={() => { setError(null); setDialogOpen(true); }}>
               New exception
             </Button>
           </>
         }
       />
-      {error ? <Alert severity="error">{error}</Alert> : null}
+      {sourceFailed ? (
+        <Alert severity="warning" action={<Button aria-label="Retry exception data" disabled={retrying} onClick={() => void retrySources()}>Retry</Button>}>
+          Exception refresh incomplete. Showing previously loaded records; actions are unavailable until the required data refreshes successfully.
+          {failedSources.map(({ label, query }) => <Typography key={label} variant="body2">{label}: last loaded {query.dataUpdatedAt ? new Date(query.dataUpdatedAt).toLocaleString() : 'unavailable'}.</Typography>)}
+        </Alert>
+      ) : null}
+      {error && !dialogOpen && !(compactDetails && mobileDetailsOpen) ? <Alert severity="error" tabIndex={-1} ref={saveErrorRef}>{error}</Alert> : null}
 
       <SurfacePanel variant="command" padding={0} sx={{ overflow: 'hidden' }}>
         <Stack
@@ -488,7 +550,7 @@ export default function ExceptionsQueuePage() {
           <Box sx={{ borderRight: { xl: '1px solid' }, borderColor: 'divider' }}>
             <List disablePadding>
               {visibleItems.length === 0 ? (
-                <Box sx={{ px: 2, py: 2.5 }}>
+                <Box component="li" sx={{ px: 2, py: 2.5, listStyle: 'none' }}>
                   <Typography variant="subtitle1" sx={{ mb: 0.45 }}>
                     No exceptions in this view
                   </Typography>
@@ -504,10 +566,11 @@ export default function ExceptionsQueuePage() {
                   const itemSeverity = detailString(details, 'severity');
                   const itemLoadSummary = formatLoadSummary(details);
                   return (
+                    <ListItem key={item.id} disablePadding>
                     <ListItemButton
-                      key={item.id}
+                      aria-pressed={active}
                       selected={active}
-                      onClick={() => setSelectedExceptionId(item.id)}
+                      onClick={() => { setSelectedExceptionId(item.id); setMobileDetailsOpen(true); }}
                       sx={{
                         px: 1.5,
                         py: 1.2,
@@ -526,7 +589,7 @@ export default function ExceptionsQueuePage() {
                           alignItems="flex-start"
                         >
                           <Box sx={{ minWidth: 0 }}>
-                            <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                            <Typography variant="body2" sx={{ fontWeight: 600 }}>
                               {item.code}
                             </Typography>
                             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.15 }}>
@@ -558,12 +621,16 @@ export default function ExceptionsQueuePage() {
                         </Typography>
                       </Stack>
                     </ListItemButton>
+                    </ListItem>
                   );
                 })
               )}
             </List>
           </Box>
 
+          <ExceptionDetailSurface compact={compactDetails} open={mobileDetailsOpen && Boolean(selectedException)} onClose={() => setMobileDetailsOpen(false)}>
+          {compactDetails && sourceFailed ? <Alert severity="warning" sx={{ m: 2 }} action={<Button aria-label="Retry exception data" disabled={retrying} onClick={() => void retrySources()}>Retry</Button>}>Exception refresh incomplete. Actions are unavailable until required data reloads.</Alert> : null}
+          {compactDetails && error && !dialogOpen ? <Alert severity="error" tabIndex={-1} ref={saveErrorRef} sx={{ m: 2 }}>{error}</Alert> : null}
           <Box sx={{ borderRight: { xl: '1px solid' }, borderColor: 'divider', p: 1.75 }}>
             {selectedException ? (
               <Stack spacing={1.5}>
@@ -642,7 +709,7 @@ export default function ExceptionsQueuePage() {
 
                       {selectedLoadSummary ? (
                         <Box>
-                          <Typography variant="body2" sx={{ fontWeight: 700, mb: 0.65 }}>
+                          <Typography variant="body2" sx={{ fontWeight: 600, mb: 0.65 }}>
                             {selectedLoadSummary}
                           </Typography>
                           {(() => {
@@ -658,11 +725,13 @@ export default function ExceptionsQueuePage() {
                                     <Typography variant="caption" color="text.secondary">
                                       Trailer floor
                                     </Typography>
-                                    <Typography variant="caption" sx={{ fontWeight: 700 }}>
+                                    <Typography variant="caption" sx={{ fontWeight: 600 }}>
                                       {floorPercent}%
                                     </Typography>
                                   </Stack>
                                   <LinearProgress
+                                    aria-label="Exception floor space estimate"
+                                    aria-valuetext={`${floorPercent}%`}
                                     variant="determinate"
                                     value={clampPercent(floorPercent)}
                                     color={floorPercent > 100 ? 'error' : floorPercent > 85 ? 'warning' : 'success'}
@@ -673,11 +742,13 @@ export default function ExceptionsQueuePage() {
                                     <Typography variant="caption" color="text.secondary">
                                       Weight
                                     </Typography>
-                                    <Typography variant="caption" sx={{ fontWeight: 700 }}>
+                                    <Typography variant="caption" sx={{ fontWeight: 600 }}>
                                       {weightPercent}%
                                     </Typography>
                                   </Stack>
                                   <LinearProgress
+                                    aria-label="Exception weight estimate"
+                                    aria-valuetext={`${weightPercent}%`}
                                     variant="determinate"
                                     value={clampPercent(weightPercent)}
                                     color={weightPercent > 100 ? 'error' : weightPercent > 85 ? 'warning' : 'success'}
@@ -718,7 +789,7 @@ export default function ExceptionsQueuePage() {
                                 <Typography variant="caption" color="text.secondary">
                                   {label}
                                 </Typography>
-                                <Typography variant="body2" sx={{ fontWeight: 700, mt: 0.15 }}>
+                                <Typography variant="body2" sx={{ fontWeight: 600, mt: 0.15 }}>
                                   {value}
                                 </Typography>
                               </Box>
@@ -737,7 +808,7 @@ export default function ExceptionsQueuePage() {
                         <Typography variant="body2" color="text.secondary">
                           Route run
                         </Typography>
-                        <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
                           {selectedException.routeId
                             ? selectedException.routeId.slice(0, 8)
                             : 'Not linked'}
@@ -747,7 +818,7 @@ export default function ExceptionsQueuePage() {
                         <Typography variant="body2" color="text.secondary">
                           Affected stop
                         </Typography>
-                        <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
                           {selectedException.routeRunStopId
                             ? selectedException.routeRunStopId.slice(0, 8)
                             : 'Route-level issue'}
@@ -757,7 +828,7 @@ export default function ExceptionsQueuePage() {
                         <Typography variant="body2" color="text.secondary">
                           Created
                         </Typography>
-                        <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
                           {formatDateTime(selectedException.createdAt)}
                         </Typography>
                       </Stack>
@@ -773,7 +844,7 @@ export default function ExceptionsQueuePage() {
                     <Button
                       size="small"
                       variant="outlined"
-                      disabled={selectedException.status !== 'OPEN'}
+                      disabled={sourceFailed || saving || selectedException.status !== 'OPEN'}
                       onClick={() => void handleUpdate(selectedException.id, 'ACKNOWLEDGED')}
                     >
                       Acknowledge
@@ -781,7 +852,7 @@ export default function ExceptionsQueuePage() {
                     <Button
                       size="small"
                       variant="contained"
-                      disabled={selectedException.status === 'RESOLVED'}
+                      disabled={sourceFailed || saving || selectedException.status === 'RESOLVED'}
                       onClick={() => void handleUpdate(selectedException.id, 'RESOLVED')}
                     >
                       Resolve
@@ -807,7 +878,7 @@ export default function ExceptionsQueuePage() {
                       <Typography variant="body2" color="text.secondary">
                         Raised
                       </Typography>
-                      <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                      <Typography variant="body2" sx={{ fontWeight: 600 }}>
                         {formatDateTime(selectedException.createdAt)}
                       </Typography>
                     </Stack>
@@ -815,7 +886,7 @@ export default function ExceptionsQueuePage() {
                       <Typography variant="body2" color="text.secondary">
                         Current state
                       </Typography>
-                      <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                      <Typography variant="body2" sx={{ fontWeight: 600 }}>
                         {formatStatusLabel(selectedException.status)}
                       </Typography>
                     </Stack>
@@ -823,7 +894,7 @@ export default function ExceptionsQueuePage() {
                       <Typography variant="body2" color="text.secondary">
                         Last activity
                       </Typography>
-                      <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                      <Typography variant="body2" sx={{ fontWeight: 600 }}>
                         {formatDateTime(selectedException.updatedAt || selectedException.createdAt)}
                       </Typography>
                     </Stack>
@@ -896,7 +967,7 @@ export default function ExceptionsQueuePage() {
                         <Typography variant="body2" color="text.secondary">
                           Distance
                         </Typography>
-                        <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
                           {selectedRouteSummary.distance}
                         </Typography>
                       </Stack>
@@ -904,7 +975,7 @@ export default function ExceptionsQueuePage() {
                         <Typography variant="body2" color="text.secondary">
                           Duration
                         </Typography>
-                        <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
                           {selectedRouteSummary.duration}
                         </Typography>
                       </Stack>
@@ -914,7 +985,7 @@ export default function ExceptionsQueuePage() {
                         </Typography>
                         <Typography
                           variant="body2"
-                          sx={{ fontWeight: 700, textAlign: 'right' }}
+                          sx={{ fontWeight: 600, textAlign: 'right' }}
                         >
                           {selectedRouteSummary.plannedStart}
                         </Typography>
@@ -960,12 +1031,15 @@ export default function ExceptionsQueuePage() {
               </Stack>
             ) : null}
           </Box>
+          </ExceptionDetailSurface>
         </Box>
       </SurfacePanel>
 
-      <Dialog open={dialogOpen} onClose={resetCreateDialog} fullWidth maxWidth="md">
-        <DialogTitle>Create routing constraint</DialogTitle>
+      <Dialog open={dialogOpen} onClose={() => { if (!mutationInFlight.current) resetCreateDialog(); }} fullWidth maxWidth="md" aria-labelledby="exception-create-title">
+        <DialogTitle id="exception-create-title">Create routing constraint</DialogTitle>
         <DialogContent sx={{ display: 'grid', gap: 2, pt: 2 }}>
+          {error ? <Alert severity="error" tabIndex={-1} ref={saveErrorRef}>{error}</Alert> : null}
+          {sourceFailed ? <Alert severity="warning" action={<Button aria-label="Retry exception data" disabled={retrying} onClick={() => void retrySources()}>Retry</Button>}>Required exception data could not be refreshed. Your draft is retained; save is unavailable until the data reloads.</Alert> : null}
           <TextField
             select
             label="Route"
@@ -1188,6 +1262,8 @@ export default function ExceptionsQueuePage() {
                       {loadEstimate.floorPositionsRequired} / {loadEstimate.trailerPalletPositions}
                     </Typography>
                     <LinearProgress
+                      aria-label="Draft floor space estimate"
+                      aria-valuetext={`${loadEstimate.floorSpacePercent}%`}
                       variant="determinate"
                       value={clampPercent(loadEstimate.floorSpacePercent)}
                       color={
@@ -1209,6 +1285,8 @@ export default function ExceptionsQueuePage() {
                       {loadEstimate.totalWeightLb.toLocaleString()} lb • {loadEstimate.weightPercent}%
                     </Typography>
                     <LinearProgress
+                      aria-label="Draft weight estimate"
+                      aria-valuetext={`${loadEstimate.weightPercent}%`}
                       variant="determinate"
                       value={clampPercent(loadEstimate.weightPercent)}
                       color={
@@ -1346,13 +1424,13 @@ export default function ExceptionsQueuePage() {
           />
         </DialogContent>
         <DialogActions>
-          <Button onClick={resetCreateDialog}>Cancel</Button>
+          <Button disabled={saving} onClick={() => { if (!mutationInFlight.current) resetCreateDialog(); }}>Cancel</Button>
           <Button
             variant="contained"
             onClick={() => void handleCreate()}
-            disabled={!message.trim()}
+            disabled={sourceFailed || saving || !message.trim()}
           >
-            Save routing constraint
+            {createExceptionMutation.isPending ? 'Saving constraint…' : 'Save routing constraint'}
           </Button>
         </DialogActions>
       </Dialog>

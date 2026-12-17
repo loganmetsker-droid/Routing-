@@ -26,9 +26,12 @@ import {
   SchoolOutlined,
 } from '@mui/icons-material';
 import type { TrainingModule, TrainingProgress } from '@shared/contracts';
+import { currentTrainingChapter } from '@shared/contracts';
+import { useGuideVideoTarget } from '../services/useGuideVideoTarget';
 import { Link as RouterLink, useParams } from '../router';
 import { PageHeader } from '../components/PageHeader';
 import { SurfacePanel } from '../components/SurfacePanel';
+import { TrainingMediaFallback } from '../components/TrainingMediaFallback';
 import LoadingState from '../components/ui/LoadingState';
 import {
   useMyOnboardingProgressQuery,
@@ -62,18 +65,17 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
   const canManage = role === 'OWNER' || role === 'ADMIN';
   const teamQuery = useOnboardingTeamProgressQuery(canManage);
   const championMutation = useSetOnboardingChampionMutation();
-  const readiness = readinessQuery.data;
+  const readiness = readinessQuery.isSuccess ? readinessQuery.data : undefined;
   const championCandidates = (teamQuery.data || []).filter((member) => ['OWNER', 'ADMIN'].includes(member.role));
   const percent = readiness?.totalSteps
     ? Math.round((readiness.completedSteps / readiness.totalSteps) * 100)
-    : 0;
+    : null;
 
   return (
     <Box data-testid="academy-overview-page">
       <PageHeader
-        eyebrow="TROVAN ACADEMY"
-        title="Launch one route day at a time"
-        subtitle="Short lessons, exact workspace tasks, and persisted readiness evidence for a customer-led implementation."
+        title="Academy"
+        subtitle="Short lessons and practical guides for your team."
         actions={<Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
           <Button component={RouterLink} to="/academy/guide" startIcon={<MenuBookOutlined />} variant="contained">Open written guide</Button>
           <Button component="a" href="/downloads/trovan-customer-launch-docket-v1.zip" startIcon={<DownloadOutlined />} variant="outlined">Download launch docket</Button>
@@ -100,11 +102,11 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
                       color: complete ? 'success.dark' : trovanColors.copper[600],
                     }}
                   >
-                    {complete ? <CheckCircleOutlined /> : <Typography sx={{ fontWeight: 950 }}>{index + 1}</Typography>}
+                    {complete ? <CheckCircleOutlined /> : <Typography sx={{ fontWeight: 600 }}>{index + 1}</Typography>}
                   </Box>
                   <Box sx={{ flex: 1, minWidth: 0 }}>
                     <Stack direction="row" spacing={0.7} useFlexGap flexWrap="wrap" alignItems="center">
-                      <Typography variant="h6" sx={{ fontWeight: 900 }}>{module.title}</Typography>
+                      <Typography variant="h6" sx={{ fontWeight: 600 }}>{module.title}</Typography>
                       <Chip size="small" label={trackLabels[module.track]} variant="outlined" />
                       {module.required ? <Chip size="small" label="Required" color="warning" /> : <Chip size="small" label="Optional" />}
                     </Stack>
@@ -137,12 +139,20 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
             <Stack spacing={1.2}>
               <Box>
                 <Typography variant="overline" color="text.secondary">Launch readiness</Typography>
-                <Typography variant="h4" sx={{ fontWeight: 950 }}>{percent}%</Typography>
+                {percent !== null && <Typography variant="h4" sx={{ fontWeight: 600 }}>{percent}%</Typography>}
               </Box>
-              <LinearProgress variant="determinate" value={percent} sx={{ height: 8, borderRadius: 99 }} />
-              <Typography variant="body2" color="text.secondary">
-                {readiness ? `${readiness.completedSteps} of ${readiness.totalSteps} training and workspace steps complete.` : 'Checking persisted readiness evidence…'}
-              </Typography>
+              {readinessQuery.isError ? (
+                <Alert severity="warning" action={<Button color="inherit" onClick={() => void readinessQuery.refetch()}>Retry readiness</Button>}>
+                  Launch readiness is unavailable.
+                </Alert>
+              ) : (
+                <>
+                  <LinearProgress aria-label="Training and workspace readiness" variant={readiness ? 'determinate' : 'indeterminate'} value={percent ?? 0} sx={{ height: 8, borderRadius: 99 }} />
+                  <Typography variant="body2" color="text.secondary">
+                    {readiness ? `${readiness.completedSteps} of ${readiness.totalSteps} training and workspace steps complete.` : 'Checking persisted readiness evidence…'}
+                  </Typography>
+                </>
+              )}
               {readiness?.readyForReview ? (
                 <Alert
                   severity="success"
@@ -164,7 +174,7 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
 
           {canManage ? (
             <SurfacePanel variant="panel" padding={1.6}>
-              <Typography variant="h6" sx={{ fontWeight: 900 }}>Customer Champion</Typography>
+              <Typography variant="h6" sx={{ fontWeight: 600 }}>Customer Champion</Typography>
               <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, mb: 1.2 }}>
                 Assign one Owner or Admin to own preparation, internal training, and the practice route.
               </Typography>
@@ -174,7 +184,7 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
                 value={readiness?.championUserId || ''}
                 displayEmpty
                 onChange={(event) => championMutation.mutate(String(event.target.value))}
-                disabled={championMutation.isPending || teamQuery.isLoading}
+                disabled={championMutation.isPending || !teamQuery.isSuccess || !readiness}
                 inputProps={{ 'aria-label': 'Customer Champion' }}
               >
                 <MenuItem value="" disabled>Select Champion</MenuItem>
@@ -182,12 +192,17 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
                   <MenuItem key={member.userId} value={member.userId}>{member.displayName} · {member.role}</MenuItem>
                 ))}
               </Select>
+              {teamQuery.isError && (
+                <Alert severity="warning" sx={{ mt: 1 }} action={<Button color="inherit" onClick={() => void teamQuery.refetch()}>Retry roster</Button>}>
+                  Could not verify eligible team members.
+                </Alert>
+              )}
               {championMutation.isError ? <Alert severity="error" sx={{ mt: 1 }}>{getErrorMessage(championMutation.error, 'Could not assign Champion.')}</Alert> : null}
             </SurfacePanel>
           ) : null}
 
           <SurfacePanel variant="panel" padding={1.6}>
-            <Typography variant="h6" sx={{ fontWeight: 900 }}>Standard support boundary</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 600 }}>Standard support boundary</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.65 }}>
               Academy, docket, best-effort support, and one readiness review are included. Data cleanup, custom integrations, onsite work, and live team training are separately scoped.
             </Typography>
@@ -203,30 +218,36 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
 
 function AcademyLesson({ module, progress }: { module: TrainingModule; progress?: TrainingProgress }) {
   const updateMutation = useUpdateOnboardingProgressMutation();
+  const writeProgress = updateMutation.mutate;
+  const started = useRef(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  useGuideVideoTarget(videoRef, module);
   const [answers, setAnswers] = useState<Record<string, number>>({});
   const [signoff, setSignoff] = useState(false);
   const [result, setResult] = useState<{ score: number; passed: boolean } | null>(null);
-  const [activeChapterStart, setActiveChapterStart] = useState<number | null>(null);
+  const [activeChapterStart, setActiveChapterStart] = useState<number | null>(0);
+  const [playbackHint, setPlaybackHint] = useState('');
+  const [mediaUnavailable, setMediaUnavailable] = useState(false);
 
   useEffect(() => {
-    if (!progress && !updateMutation.isPending && !updateMutation.isSuccess) {
-      updateMutation.mutate({ moduleKey: module.key, status: 'IN_PROGRESS' });
+    if (!progress && !started.current) {
+      started.current = true;
+      writeProgress({ moduleKey: module.key, status: 'IN_PROGRESS' });
     }
-  }, [module.key, progress, updateMutation]);
+  }, [module.key, progress, writeProgress]);
 
   const allAnswered = module.knowledgeCheck.questions.every((question) => answers[question.id] !== undefined);
   const submit = () => {
     const correct = module.knowledgeCheck.questions.filter((question) => answers[question.id] === question.correctOption).length;
     const score = Math.round((correct / module.knowledgeCheck.questions.length) * 100);
     const passed = score >= module.knowledgeCheck.passingScore && (module.key !== 'go-live' || signoff);
-    setResult({ score, passed });
+    setResult(null);
     updateMutation.mutate({
       moduleKey: module.key,
       status: passed ? 'COMPLETED' : 'IN_PROGRESS',
       score,
       signoffAcknowledged: module.key === 'go-live' ? signoff : undefined,
-    });
+    }, { onSuccess: (saved) => setResult({ score: saved.score ?? score, passed: saved.status === 'COMPLETED' }) });
   };
 
   const playChapter = (startSeconds: number) => {
@@ -234,7 +255,8 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
     if (!video) return;
     setActiveChapterStart(startSeconds);
     video.currentTime = startSeconds;
-    void video.play();
+    setPlaybackHint('');
+    void video.play().catch(() => setPlaybackHint('Use the video play control to continue, or follow the written steps.'));
   };
 
   return (
@@ -267,16 +289,19 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
               controls
               playsInline
               preload="metadata"
+              onTimeUpdate={(event) => setActiveChapterStart(currentTrainingChapter(module.videoChapters, event.currentTarget.currentTime))}
+              onPlay={() => setPlaybackHint('')}
               poster={module.posterSrc}
               aria-label={`${module.title} training video`}
               sx={{ display: 'block', width: '100%', aspectRatio: '16 / 9', bgcolor: '#050505' }}
             >
-              <source src={module.videoSrc} type="video/mp4" />
+              <source src={module.videoSrc} type="video/mp4" onError={() => setMediaUnavailable(true)} />
               <track kind="captions" src={module.captionsSrc} srcLang="en" label="English" default />
               Your browser does not support the training video.
             </Box>
             <Box sx={{ p: 1.2, bgcolor: '#111f2c' }}>
               <Typography variant="overline" sx={{ color: 'rgba(255,248,237,.68)' }}>Video chapters</Typography>
+              {mediaUnavailable ? <TrainingMediaFallback lesson={module} /> : playbackHint && <Typography role="status" sx={{ color: '#FFF8ED' }}>{playbackHint}</Typography>}
               <Stack direction="row" spacing={0.7} useFlexGap flexWrap="wrap" sx={{ mt: 0.45 }}>
                 {module.videoChapters.map((chapter) => (
                   <Button
@@ -284,6 +309,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
                     size="small"
                     variant={activeChapterStart === chapter.startSeconds ? 'contained' : 'outlined'}
                     aria-pressed={activeChapterStart === chapter.startSeconds}
+                    disabled={mediaUnavailable}
                     onClick={() => playChapter(chapter.startSeconds)}
                     sx={{ color: '#FFF8ED', borderColor: 'rgba(255,248,237,.35)' }}
                   >
@@ -296,7 +322,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
 
           {module.article.map((section) => (
             <SurfacePanel key={section.heading} variant="panel" padding={1.7}>
-              <Typography variant="h5" sx={{ fontWeight: 900 }}>{section.heading}</Typography>
+              <Typography variant="h5" sx={{ fontWeight: 600 }}>{section.heading}</Typography>
               <Typography color="text.secondary" sx={{ mt: 0.8, lineHeight: 1.7 }}>{section.body}</Typography>
               {section.steps?.length ? (
                 <Box component="ol" sx={{ pl: 2.5, mb: 0, '& li': { mb: 0.7, pl: 0.4 } }}>
@@ -312,7 +338,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
           <SurfacePanel variant="panel" padding={1.6}>
             <Stack direction="row" spacing={1} alignItems="center">
               <PlayCircleOutline sx={{ color: trovanColors.copper[600] }} />
-              <Typography variant="h6" sx={{ fontWeight: 900 }}>Do this now</Typography>
+              <Typography variant="h6" sx={{ fontWeight: 600 }}>Do this now</Typography>
             </Stack>
             <Typography sx={{ mt: 0.8 }}>{module.task.completionHint}</Typography>
             <Button component={RouterLink} to={module.task.href} variant="contained" fullWidth endIcon={<ArrowForwardOutlined />} sx={{ mt: 1.3 }}>
@@ -323,7 +349,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
           <SurfacePanel variant="panel" padding={1.6}>
             <Stack direction="row" spacing={1} alignItems="center">
               <SchoolOutlined sx={{ color: trovanColors.copper[600] }} />
-              <Typography variant="h6" sx={{ fontWeight: 900 }}>Knowledge check</Typography>
+              <Typography variant="h6" sx={{ fontWeight: 600 }}>Knowledge check</Typography>
             </Stack>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
               Score {module.knowledgeCheck.passingScore}% or better to complete this lesson.
@@ -332,7 +358,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
             <Stack spacing={1.5}>
               {module.knowledgeCheck.questions.map((question, index) => (
                 <Box key={question.id}>
-                  <Typography sx={{ fontWeight: 850 }}>{index + 1}. {question.prompt}</Typography>
+                  <Typography sx={{ fontWeight: 600 }}>{index + 1}. {question.prompt}</Typography>
                   <RadioGroup
                     value={answers[question.id] ?? ''}
                     onChange={(event) => setAnswers((current) => ({ ...current, [question.id]: Number(event.target.value) }))}
@@ -353,7 +379,7 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
               />
             ) : null}
             {result ? <Alert severity={result.passed ? 'success' : 'warning'} sx={{ mt: 1.2 }}>{result.passed ? `Passed with ${result.score}%. Lesson complete.` : `Score: ${result.score}%. Review the answers and try again${module.key === 'go-live' && !signoff ? ' after acknowledging signoff' : ''}.`}</Alert> : null}
-            {updateMutation.isError ? <Alert severity="error" sx={{ mt: 1.2 }}>{getErrorMessage(updateMutation.error, 'Progress could not be saved.')}</Alert> : null}
+            {updateMutation.isError ? <Alert severity="error" sx={{ mt: 1.2 }}>We could not confirm your progress was saved. Your answers are still here; submit the knowledge check to retry.</Alert> : null}
             <Button fullWidth variant="contained" sx={{ mt: 1.3 }} onClick={submit} disabled={!allAnswered || updateMutation.isPending}>
               {updateMutation.isPending ? 'Saving…' : 'Submit knowledge check'}
             </Button>
@@ -383,5 +409,5 @@ export default function AcademyPage() {
   if (moduleKey === 'guide') return <AcademyGuidePage modules={modules} />;
   const module = modules.find((item) => item.key === moduleKey);
   if (!module) return <Alert severity="warning">This lesson is not available for your current role. <Button component={RouterLink} to="/academy">Return to Academy</Button></Alert>;
-  return <AcademyLesson module={module} progress={currentProgress(progress, module)} />;
+  return <AcademyLesson key={module.key} module={module} progress={currentProgress(progress, module)} />;
 }

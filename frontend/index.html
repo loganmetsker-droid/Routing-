@@ -9,16 +9,9 @@
       href="/fonts/instrument-sans.css"
       rel="stylesheet"
     />
-    <link
-      rel="preload"
-      as="image"
-      href="/marketing/product-routing-768.webp"
-      type="image/webp"
-      fetchpriority="high"
-    />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0B1324" />
-    <meta name="trovan-release-sha" content="__TROVAN_RELEASE_SHA__" />
+    <meta name="trovan-release-sha" content="%VITE_RELEASE_SHA%" />
     <meta name="robots" content="index, follow, max-image-preview:large" />
     <meta
       name="description"
@@ -50,9 +43,30 @@
         "description": "Route planning, dispatch, driver execution, customer tracking, and proof of delivery for delivery and distribution teams."
       }
     </script>
+    <style>
+      #public-fallback { max-width: 48rem; margin: 8vh auto; padding: 1.25rem; color: #173338; font: 1.125rem/1.55 system-ui, sans-serif; }
+      #public-fallback h1 { font-size: clamp(2.25rem, 6vw, 4rem); line-height: 1.08; letter-spacing: -.04em; }
+      #public-fallback nav { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; }
+      #public-fallback a { display: inline-flex; align-items: center; min-height: 44px; color: #086a64; }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main id="public-fallback">
+        <p>Trovan</p>
+        <h1>From depot to doorstep.</h1>
+        <p>Plan routes, see delays and verify deliveries in one workspace.</p>
+        <nav aria-label="Explore Trovan">
+          <a href="/">Home</a>
+          <a href="/platform">Product</a>
+          <a href="/pricing">Pricing</a>
+          <a href="/security">Security</a>
+          <a href="/support">Support</a>
+          <a href="mailto:sales@trytrovan.com">Talk to us</a>
+        </nav>
+        <noscript>Turn on JavaScript for the interactive tour and workspace.</noscript>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

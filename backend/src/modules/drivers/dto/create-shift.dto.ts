@@ -50,7 +50,7 @@ export class CreateShiftDto {
 
   @ApiProperty({
     example: '2024-12-20T08:00:00Z',
-    description: 'Scheduled start time',
+    description: 'Scheduled start instant, including Z or a numeric UTC offset (required for ambiguous local times)',
   })
   @Field()
   @IsDateString()
@@ -58,7 +58,7 @@ export class CreateShiftDto {
 
   @ApiProperty({
     example: '2024-12-20T16:00:00Z',
-    description: 'Scheduled end time',
+    description: 'Scheduled end instant, including Z or a numeric UTC offset',
   })
   @Field()
   @IsDateString()

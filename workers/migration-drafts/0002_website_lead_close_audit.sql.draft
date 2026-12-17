@@ -1,0 +1,10 @@
+-- REVIEW ONLY. Not in any configured migrations directory; do not execute.
+-- Proposed retention follows the parent receipt. Confirm this policy before
+-- promoting the file to a real migration. Existing receipts are unchanged.
+CREATE TABLE website_lead_close_audit (
+  receipt_id TEXT PRIMARY KEY NOT NULL REFERENCES marketing_leads(id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL UNIQUE,
+  actor_id TEXT NOT NULL,
+  previous_status TEXT NOT NULL CHECK (previous_status IN ('new', 'contacted', 'qualified')),
+  closed_at TEXT NOT NULL
+);

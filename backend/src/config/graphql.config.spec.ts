@@ -29,8 +29,8 @@ describe('GraphQL launch gating', () => {
 
     expect(config.subscriptions).toEqual({
       'graphql-ws': false,
-      'subscriptions-transport-ws': false,
     });
+    expect(config.subscriptions).not.toHaveProperty('subscriptions-transport-ws');
     expect(config.playground).toBe(false);
   });
 

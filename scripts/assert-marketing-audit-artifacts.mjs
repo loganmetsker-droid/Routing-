@@ -4,10 +4,14 @@ import path from 'node:path';
 
 const defaultJsonPath = path.resolve(process.cwd(), 'audit/marketing-audit.json');
 const defaultMdPath = path.resolve(process.cwd(), 'audit/marketing-audit.md');
-const expectedPrimaryCta = process.env.EXPECTED_MARKETING_PRIMARY_CTA || 'Book demo';
-const heroV2Png = '/marketing/hero-route-command-center-v2.png';
-const heroV2Avif = '/marketing/hero-route-command-center-v2.avif';
-const staleHero = '/marketing/hero-route-command-center.png';
+const expectedPrimaryCta = process.env.EXPECTED_MARKETING_PRIMARY_CTA || 'Talk to us';
+const dispatchSample = '/marketing/fleet-dispatch.png';
+const plannerSample = '/marketing/fleet-plan-workspace.png';
+const staleHeroes = [
+  '/marketing/hero-route-command-center.png',
+  '/marketing/hero-route-command-center-v2.png',
+  '/marketing/hero-route-command-center-v2.avif',
+];
 const dottedPlanning = '/marketing/routing-workspace-dotted.png';
 
 function readArg(flag, fallback) {
@@ -82,8 +86,8 @@ if (!failures.length) {
 }
 
 if (audit) {
-  if (jsonText.includes(staleHero)) {
-    fail('Stale hero screenshot path exists in marketing-audit.json', staleHero);
+  for (const staleHero of staleHeroes) {
+    if (jsonText.includes(staleHero)) fail('Stale hero screenshot path exists in marketing-audit.json', staleHero);
   }
 
   const home = findRoute(audit, '/');
@@ -93,14 +97,11 @@ if (audit) {
 
   const homeImages = screenshotImages(home);
   const demoImages = screenshotImages(demo);
-  const homeHero = homeImages.find((image) => image.src === heroV2Png);
-  if (!homeHero) {
-    fail('Homepage is missing the final v2 hero PNG source', heroV2Png);
-  } else if (homeHero.currentSrc !== heroV2Avif) {
-    fail('Homepage final hero currentSrc does not resolve to the AVIF asset', {
-      expected: heroV2Avif,
-      actual: homeHero.currentSrc,
-    });
+  for (const src of [dispatchSample, plannerSample]) {
+    const image = homeImages.find(item => item.src === src);
+    if (!image || image.currentSrc !== src || !image.complete || !image.naturalWidth || !image.alt) {
+      fail('Homepage must render the expected labeled fleet sample', src);
+    }
   }
 
   for (const result of audit.results || []) {
@@ -167,9 +168,9 @@ if (markdown) {
   const routeInventoryRows = routeInventory
     .split('\n')
     .filter((line) => line.startsWith('| /'));
-  const nonBookDemoRows = routeInventoryRows.filter((line) => !line.includes(`| ${expectedPrimaryCta} |`));
-  if (nonBookDemoRows.length) {
-    fail('marketing-audit.md route inventory contains primary CTA rows that are not Book demo', nonBookDemoRows);
+  const mismatches = routeInventoryRows.filter((line) => !line.includes(`| ${expectedPrimaryCta} |`));
+  if (mismatches.length) {
+    fail(`marketing-audit.md route inventory contains a primary CTA other than ${expectedPrimaryCta}`, mismatches);
   }
 }
 
@@ -184,4 +185,4 @@ if (failures.length) {
   process.exit(1);
 }
 
-console.log(`Marketing artifact assertions passed: hero v2 present, stale hero absent, ${expectedPrimaryCta} primary CTA verified, duplicate screenshot checks clean.`);
+console.log(`Marketing artifact assertions passed: fleet samples present, stale hero absent, ${expectedPrimaryCta} primary CTA verified, duplicate screenshot checks clean.`);

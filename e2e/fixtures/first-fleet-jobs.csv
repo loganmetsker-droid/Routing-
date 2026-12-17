@@ -1,0 +1,3 @@
+customerName,deliveryAddress,deliveryLat,deliveryLng,timeWindowStart,timeWindowEnd,serviceDuration
+Synthetic Stop One,"Fixture delivery one, Kansas City, MO",39.1068,-94.5704,2030-01-02T09:00:00-06:00,2030-01-02T15:00:00-06:00,8
+Synthetic Stop Two,"Fixture delivery two, Kansas City, MO",39.0839,-94.5854,2030-01-02T09:00:00-06:00,2030-01-02T15:00:00-06:00,8

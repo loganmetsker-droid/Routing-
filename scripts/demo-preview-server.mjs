@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createServer } from 'node:http';
+import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,11 +12,9 @@ const indexPath = join(distDir, 'index.html');
 const port = parsePort(process.env.DEMO_PREVIEW_PORT || process.env.PORT || '5186');
 const host = process.env.DEMO_PREVIEW_HOST || process.env.HOST || '127.0.0.1';
 const allowNetworkBind = process.env.DEMO_PREVIEW_ALLOW_NETWORK === '1';
-const requestedPreviewRole = process.env.DEMO_PREVIEW_ROLE?.trim().toLowerCase();
-const forcedPreviewRole = ['dispatcher', 'driver'].includes(requestedPreviewRole)
-  ? requestedPreviewRole
-  : null;
-const dispatcherPreviewUser = {
+const previewRole = process.env.DEMO_PREVIEW_ROLE === 'dispatcher' ? 'dispatcher' : 'driver';
+const previewAuthUser = previewRole === 'dispatcher'
+  ? {
       id: 'preview-user',
       email: 'preview@trovan.local',
       role: 'dispatcher',
@@ -23,8 +22,8 @@ const dispatcherPreviewUser = {
       authProvider: 'local-config',
       organizationId: 'preview-org',
       sessionId: 'preview-session',
-    };
-const driverPreviewUser = {
+    }
+  : {
       id: 'preview-driver-user',
       email: 'anna.quinn@trovan.local',
       role: 'driver',
@@ -33,9 +32,7 @@ const driverPreviewUser = {
       organizationId: 'preview-org',
       sessionId: 'preview-session',
     };
-const forcedPreviewRoleLiteral = JSON.stringify(forcedPreviewRole);
-const dispatcherPreviewUserLiteral = JSON.stringify(JSON.stringify(dispatcherPreviewUser));
-const driverPreviewUserLiteral = JSON.stringify(JSON.stringify(driverPreviewUser));
+const previewAuthUserLiteral = JSON.stringify(JSON.stringify(previewAuthUser));
 
 if (!isLoopbackHost(host) && !allowNetworkBind) {
   console.error(
@@ -51,6 +48,8 @@ const mimeTypes = new Map([
   ['.js', 'text/javascript; charset=utf-8'],
   ['.json', 'application/json; charset=utf-8'],
   ['.map', 'application/json; charset=utf-8'],
+  ['.mp4', 'video/mp4'],
+  ['.vtt', 'text/vtt; charset=utf-8'],
   ['.png', 'image/png'],
   ['.svg', 'image/svg+xml; charset=utf-8'],
   ['.txt', 'text/plain; charset=utf-8'],
@@ -66,13 +65,7 @@ const previewBootstrap = String.raw`
       if (!window.localStorage.getItem('authToken')) {
         window.localStorage.setItem('authToken', 'preview-auth-bypass');
       }
-      var driverRoute = window.location.pathname === '/driver' ||
-        window.location.pathname.indexOf('/driver/') === 0;
-      var forcedRole = ${forcedPreviewRoleLiteral};
-      var previewUser = forcedRole === 'driver' || (!forcedRole && driverRoute)
-        ? ${driverPreviewUserLiteral}
-        : ${dispatcherPreviewUserLiteral};
-      window.localStorage.setItem('trovan-preview-auth-user', previewUser);
+      window.localStorage.setItem('trovan-preview-auth-user', ${previewAuthUserLiteral});
       window.__TROVAN_LOCAL_DEMO_PREVIEW__ = true;
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.getRegistrations()
@@ -282,6 +275,42 @@ const server = createServer(async (req, res) => {
     }
 
     const filePath = await resolveRequestPath(url.pathname);
+    // Chapter seeking requires byte ranges; keep this local preview equivalent
+    // to a static media host without changing the preview identity or app APIs.
+    if (extname(filePath) === '.mp4') {
+      const { size } = await stat(filePath);
+      let start = 0;
+      let end = size - 1;
+      const range = req.headers.range;
+      if (range) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+        if (match && (match[1] || match[2])) {
+          start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+          end = match[1] && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+        } else {
+          start = size;
+        }
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= size) {
+          res.writeHead(416, { ...commonHeaders('video/mp4'), 'Content-Range': `bytes */${size}` });
+          res.end();
+          return;
+        }
+      }
+      res.writeHead(range ? 206 : 200, {
+        ...commonHeaders('video/mp4'),
+        'Accept-Ranges': 'bytes',
+        'Content-Length': end - start + 1,
+        ...(range ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {}),
+      });
+      if (method === 'HEAD') res.end();
+      else {
+        const stream = createReadStream(filePath, { start, end });
+        stream.on('error', () => res.destroy());
+        res.on('close', () => stream.destroy());
+        stream.pipe(res);
+      }
+      return;
+    }
     const body = method === 'HEAD' ? null : await readFile(filePath);
     const transformed = method === 'HEAD' ? null : transformResponse(filePath, body);
     sendBuffer(res, 200, transformed, contentTypeFor(filePath));
@@ -307,7 +336,7 @@ server.on('error', (error) => {
 
 server.listen(port, host, () => {
   console.log(`Trovan demo preview serving frontend/dist at http://${host}:${port}`);
-  console.log(`Preview identity: ${forcedPreviewRole || 'automatic by route'}`);
+  console.log(`Preview identity: ${previewRole}`);
   console.log(`SPA deep links are available, for example http://${host}:${port}/routing`);
 });
 

@@ -13,6 +13,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, getSession } from './api.session';
 import { isPreview } from './api.preview';
 import { queryKeys } from './queryKeys';
+import { readOnboardingCollection } from './onboardingCollections';
 
 export type OnboardingTeamMember = {
   userId: string;
@@ -52,15 +53,13 @@ export const getOnboardingCatalog = async (): Promise<TrainingModule[]> => {
       : [...trovanTrainingCatalog.filter((module) => module.track !== 'driver-quick-start' || module.required)];
   }
   const response = await apiFetch('/api/onboarding/catalog');
-  const data = unwrapApiData<{ modules?: TrainingModule[] }>(await response.json());
-  return Array.isArray(data.modules) ? data.modules : [];
+  return readOnboardingCollection<TrainingModule>(await response.json(), 'modules');
 };
 
 export const getMyOnboardingProgress = async (): Promise<TrainingProgress[]> => {
   if (isPreview()) return readPreviewProgress();
   const response = await apiFetch('/api/onboarding/progress/me');
-  const data = unwrapApiData<{ progress?: TrainingProgress[] }>(await response.json());
-  return Array.isArray(data.progress) ? data.progress : [];
+  return readOnboardingCollection<TrainingProgress>(await response.json(), 'progress');
 };
 
 export const updateOnboardingProgress = async (input: {
@@ -165,8 +164,7 @@ export const getOnboardingTeamProgress = async (): Promise<OnboardingTeamMember[
     ];
   }
   const response = await apiFetch('/api/onboarding/team-progress');
-  const data = unwrapApiData<{ members?: OnboardingTeamMember[] }>(await response.json());
-  return Array.isArray(data.members) ? data.members : [];
+  return readOnboardingCollection<OnboardingTeamMember>(await response.json(), 'members');
 };
 
 export const useOnboardingCatalogQuery = () =>

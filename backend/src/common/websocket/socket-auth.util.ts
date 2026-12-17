@@ -1,7 +1,7 @@
 import type { JwtService } from '@nestjs/jwt';
 import { UnauthorizedException } from '@nestjs/common';
 import type { Socket } from 'socket.io';
-import type { Repository } from 'typeorm';
+import { IsNull, type Repository } from 'typeorm';
 import type { AuthSession } from '../../modules/auth/entities/auth-session.entity';
 import {
   MAX_JWT_BEARER_TOKEN_LENGTH,
@@ -15,6 +15,7 @@ export type SocketAuthContext = {
   email?: string;
   organizationId: string;
   roles: string[];
+  expiresAt?: number;
 };
 
 function firstString(value: unknown): string | null {
@@ -50,7 +51,7 @@ export function extractSocketBearerToken(client: Pick<Socket, 'handshake'>) {
 export async function authenticateSocket(
   jwtService: JwtService,
   client: Pick<Socket, 'handshake'>,
-  authSessions?: Pick<Repository<AuthSession>, 'findOne' | 'save'>,
+  authSessions?: Pick<Repository<AuthSession>, 'findOne' | 'update'>,
 ): Promise<SocketAuthContext> {
   const token = extractSocketBearerToken(client);
   if (!token) {
@@ -87,17 +88,23 @@ export async function authenticateSocket(
     if (
       !session ||
       session.revokedAt ||
-      (session.organizationId && session.organizationId !== organizationId)
+      session.organizationId !== organizationId
     ) {
       throw new UnauthorizedException('Socket authentication session has expired');
     }
 
-    session.lastSeenAt = new Date();
-    await authSessions.save(session);
+    const touched = await authSessions.update(
+      { id: session.id, userId, revokedAt: IsNull() },
+      { lastSeenAt: new Date() },
+    );
+    if (touched.affected !== 1) {
+      throw new UnauthorizedException('Socket authentication session has expired');
+    }
   }
 
   return {
     token,
+    expiresAt: typeof payload.exp === 'number' ? payload.exp * 1000 : undefined,
     userId,
     sessionId: sessionId || undefined,
     email: typeof payload.email === 'string' ? payload.email : undefined,

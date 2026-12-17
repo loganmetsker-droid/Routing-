@@ -7,9 +7,9 @@ Python microservice using **Google OR-Tools** for vehicle routing optimization w
 - **VRP Solver**: Traveling Salesman Problem (TSP) solver for MVP
 - **Time Windows**: Respects job delivery time windows
 - **Priority Handling**: Prioritizes urgent/high-priority jobs
-- **Distance Calculation**: Haversine formula for accurate lat/lon distances
-- **FastAPI**: Modern async Python web framework
-- **SQLAlchemy**: Direct PostgreSQL integration with TimescaleDB
+- **Distance Calculation**: Contracted road-network matrix when hosted; Haversine estimates for local preview only
+- **FastAPI**: ASGI API with blocking optimizer work isolated in bounded worker threads
+- **No tenant database access**: The authenticated Nest backend supplies scoped coordinates in the request
 - **Docker**: Containerized deployment
 
 ## Tech Stack
@@ -17,8 +17,6 @@ Python microservice using **Google OR-Tools** for vehicle routing optimization w
 - **Python 3.11**
 - **FastAPI** - Web framework
 - **Google OR-Tools** - Constraint optimization solver
-- **SQLAlchemy** - ORM for PostgreSQL
-- **GeoAlchemy2** - PostGIS geographic data support
 - **Pydantic** - Data validation
 - **Uvicorn** - ASGI server
 
@@ -56,10 +54,11 @@ pip install -r requirements.txt
 pip install -r requirements-dev.txt
 
 # Set environment variables
-export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/routing_dispatch
+# Use a separately generated secret, shared only with the backend caller.
+export ROUTING_SERVICE_INTERNAL_TOKEN=your-unique-generated-secret
 
 # Run the service
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 ## API Endpoints
@@ -69,157 +68,54 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 GET /health
 ```
 
+`/health` is a liveness check; its `matrixMode` reflects configuration only. In hosted environments, backend readiness calls authenticated `GET /health/readiness`, which requests a two-point table from the configured OSRM provider and returns 503 if it cannot obtain a valid road matrix. Set `ROUTING_MATRIX_PROBE_COORDINATES` to two distinct, road-reachable points within the contracted provider's coverage as `lat,lng;lat,lng` (for example, `39.1000,-94.5000;39.1100,-94.5100`). These are fixed synthetic probe locations, not customer route data. Missing or invalid probe points keep hosted backend readiness red. The endpoint uses `ROUTING_SERVICE_INTERNAL_TOKEN`; do not make the token public.
+
+### Assisted-pilot optimizer capacity
+
+`/optimize` requires the internal service token in every environment; the service refuses startup without one. Hosted optimization also requires `X-Trovan-Organization-Id`, supplied by the backend from the scoped customer organization. The optimizer does not read customer tables: Nest supplies scoped coordinates and constraints in the request. The former database-backed `/route` and `/route/global` endpoints are removed. Authenticated health/readiness does not require an organization header.
+
+Requests are rejected rather than truncated if they exceed 20 vehicles, 100 stops, or 10,000 matrix cells, where matrix locations are `stops + 2 × vehicles`. The documented dispatch worker batch of 50 jobs and 10 vehicles fits the budget. Python returns HTTP 422 for an oversized request; direct backend route creation returns HTTP 400. Planner draft generation may instead show a review-only fallback, which cannot be published without verified road-network evidence.
+
+The one-process hosted service admits at most two simultaneous optimizations and one per organization. Excess work receives HTTP 429 with `Retry-After: 2`; the backend does not automatically retry it. Blocking matrix and OR-Tools calls run in FastAPI's threadpool so liveness remains responsive. Matrix and solver work share a 20-second cooperative budget, with at most 10 seconds for OR-Tools search. Provider read timeouts are inactivity timeouts, not a hard wall-clock cancellation; monitor overlong calls and validate representative workloads in hosted staging. These admission counts are process-local if the service is later scaled to multiple workers or instances.
+
 ### Optimize Route
+
+The supported endpoint is `POST /optimize`. It accepts coordinates and constraints, not database identifiers to look up.
+
 ```bash
-POST /route
-Content-Type: application/json
-
-{
-  "vehicle_id": "550e8400-e29b-41d4-a716-446655440000",
-  "job_ids": [
-    "660e8400-e29b-41d4-a716-446655440001",
-    "660e8400-e29b-41d4-a716-446655440002",
-    "660e8400-e29b-41d4-a716-446655440003"
-  ]
-}
-```
-
-### Get Vehicle
-```bash
-GET /vehicles/{vehicle_id}
-```
-
-### Get Job
-```bash
-GET /jobs/{job_id}
-```
-
-## Example cURL Requests
-
-### 1. Health Check
-```bash
-curl http://localhost:8000/health
-```
-
-**Response:**
-```json
-{
-  "status": "healthy",
-  "timestamp": "2024-01-15T10:30:00.000000"
-}
-```
-
-### 2. Optimize Route (Full Example)
-```bash
-curl -X POST http://localhost:8000/route \
+curl -X POST http://localhost:8000/optimize \
   -H "Content-Type: application/json" \
+  -H "X-Routing-Service-Token: ${ROUTING_SERVICE_INTERNAL_TOKEN}" \
+  -H "X-Trovan-Organization-Id: <customer organization UUID>" \
   -d '{
-    "vehicle_id": "550e8400-e29b-41d4-a716-446655440000",
-    "job_ids": [
-      "660e8400-e29b-41d4-a716-446655440001",
-      "660e8400-e29b-41d4-a716-446655440002",
-      "660e8400-e29b-41d4-a716-446655440003"
-    ]
+    "plan_date": "2030-01-01T09:00:00Z",
+    "objective": "distance",
+    "vehicles": [{
+      "id": "vehicle-1",
+      "start_lat": 39.7392,
+      "start_lng": -104.9903,
+      "capacity_weight": 100,
+      "capacity_volume": 100
+    }],
+    "stops": [{
+      "id": "stop-1",
+      "lat": 39.7480,
+      "lng": -104.9800,
+      "service_minutes": 10
+    }]
   }'
 ```
 
-**Response:**
-```json
-{
-  "success": true,
-  "route": [
-    {
-      "job_id": "660e8400-e29b-41d4-a716-446655440001",
-      "sequence": 1,
-      "location": {
-        "latitude": 37.7749,
-        "longitude": -122.4194
-      },
-      "estimated_arrival": "2024-01-15T09:30:00",
-      "time_window_start": "2024-01-15T09:00:00",
-      "time_window_end": "2024-01-15T12:00:00",
-      "priority": 1
-    },
-    {
-      "job_id": "660e8400-e29b-41d4-a716-446655440003",
-      "sequence": 2,
-      "location": {
-        "latitude": 37.8044,
-        "longitude": -122.2712
-      },
-      "estimated_arrival": "2024-01-15T10:15:00",
-      "time_window_start": "2024-01-15T10:00:00",
-      "time_window_end": "2024-01-15T14:00:00",
-      "priority": 2
-    },
-    {
-      "job_id": "660e8400-e29b-41d4-a716-446655440002",
-      "sequence": 3,
-      "location": {
-        "latitude": 37.8715,
-        "longitude": -122.2730
-      },
-      "estimated_arrival": "2024-01-15T11:00:00",
-      "time_window_start": "2024-01-15T11:00:00",
-      "time_window_end": "2024-01-15T15:00:00",
-      "priority": 3
-    }
-  ],
-  "total_distance_km": 35.42,
-  "total_duration_minutes": 53.13,
-  "num_jobs": 3,
-  "vehicle_start_location": {
-    "latitude": 37.7749,
-    "longitude": -122.4194
-  }
-}
-```
-
-### 3. Get Vehicle Info
-```bash
-curl http://localhost:8000/vehicles/550e8400-e29b-41d4-a716-446655440000
-```
-
-**Response:**
-```json
-{
-  "id": "550e8400-e29b-41d4-a716-446655440000",
-  "make": "Ford",
-  "model": "Transit",
-  "license_plate": "ABC-1234",
-  "status": "available",
-  "vehicle_type": "van"
-}
-```
-
-### 4. Get Job Info
-```bash
-curl http://localhost:8000/jobs/660e8400-e29b-41d4-a716-446655440001
-```
-
-**Response:**
-```json
-{
-  "id": "660e8400-e29b-41d4-a716-446655440001",
-  "customer_name": "John Doe",
-  "pickup_address": "123 Main St, San Francisco, CA",
-  "delivery_address": "456 Market St, San Francisco, CA",
-  "status": "pending",
-  "priority": "urgent",
-  "time_window_start": "2024-01-15T09:00:00",
-  "time_window_end": "2024-01-15T12:00:00"
-}
-```
+A successful response follows `OptimizeResponse` in `app/schemas.py` and includes route assignments, unassigned stops, and matrix/solver provenance. Estimated local results are review-only, not publishable road-network evidence.
 
 ## How It Works
 
-### 1. Data Fetching
-- Service connects to PostgreSQL using SQLAlchemy
-- Fetches vehicle current location and job delivery locations from PostGIS
-- Extracts time windows and priority constraints
+### 1. Scoped Input
+- The authenticated Nest API reads customer records and sends only the scoped vehicle/stop coordinates and constraints needed for optimization.
+- The routing service validates coordinates, time windows and priority constraints without a customer-database connection.
 
 ### 2. OR-Tools Optimization
-- Creates distance matrix using Haversine formula (lat/lon → km)
+- Uses the configured road-network distance/time matrix when hosted; the local estimated provider uses Haversine and produces review-only evidence
 - Sets up VRP model with:
   - **Distance callback**: Calculates cost between locations
   - **Time dimension**: Enforces time window constraints
@@ -240,7 +136,7 @@ curl http://localhost:8000/jobs/660e8400-e29b-41d4-a716-446655440001
 - **Constraints**: Hard time windows, soft priority constraints
 
 ### Distance Calculation
-Uses Haversine formula for accurate great-circle distance:
+The local preview provider uses great-circle distance estimates, not road-network travel:
 ```
 a = sin²(Δlat/2) + cos(lat1) × cos(lat2) × sin²(Δlon/2)
 c = 2 × atan2(√a, √(1−a))
@@ -258,7 +154,6 @@ Where R = 6371 km (Earth's radius)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/routing_dispatch` | PostgreSQL connection string |
 | `PORT` | `8000` | Service port |
 | `LOG_LEVEL` | `INFO` | Logging level |
 
@@ -270,8 +165,8 @@ routing-service/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py          # FastAPI application
-│   ├── database.py      # SQLAlchemy setup
-│   ├── models.py        # Database models
+│   ├── schemas.py       # Optimizer input and response contracts
+│   ├── matrix.py        # Road-network matrix provider
 │   └── solver.py        # OR-Tools VRP solver
 ├── Dockerfile
 ├── requirements.txt
@@ -293,21 +188,7 @@ Once the service is running, visit:
 
 ## Integration with NestJS Backend
 
-The routing service can be called from the NestJS backend:
-
-```typescript
-// Example: Call routing service from NestJS
-import { HttpService } from '@nestjs/axios';
-
-async optimizeRoute(vehicleId: string, jobIds: string[]) {
-  const response = await this.httpService.post(
-    'http://routing-service:8000/route',
-    { vehicle_id: vehicleId, job_ids: jobIds }
-  ).toPromise();
-
-  return response.data;
-}
-```
+The NestJS backend calls `/optimize` with a tenant-scoped vehicle/stop body, `X-Routing-Service-Token`, and `X-Trovan-Organization-Id`. Database-backed optimizer routes are not registered.
 
 ## Troubleshooting
 
@@ -318,12 +199,7 @@ async optimizeRoute(vehicleId: string, jobIds: string[]) {
 - Ensure vehicle location is set
 - Verify job locations exist
 
-**2. Database connection errors**
-- Verify PostgreSQL is running
-- Check DATABASE_URL is correct
-- Ensure TimescaleDB extensions are enabled
-
-**3. Import errors**
+**2. Import errors**
 - Reinstall dependencies: `pip install -r requirements.txt`
 - Check Python version: `python --version` (should be 3.11+)
 

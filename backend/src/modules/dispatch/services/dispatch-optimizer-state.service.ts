@@ -8,6 +8,15 @@ import {
 import { DispatchEvent } from '../entities/dispatch-event.entity';
 import { DispatchEventsService } from './dispatch-events.service';
 
+const PUBLIC_FAILURE_MESSAGE = 'Optimization service is temporarily unavailable.';
+
+function publicOptimizerEventMessage(event: Pick<OptimizerEvent, 'code' | 'level'>): string {
+  if (event.level === 'error') return PUBLIC_FAILURE_MESSAGE;
+  if (event.level === 'warning') return 'Optimization service needs attention.';
+  if (event.code === 'ROUTING_SERVICE_OK') return 'Optimization service call succeeded.';
+  return 'Optimization service status updated.';
+}
+
 @Injectable()
 export class DispatchOptimizerStateService {
   private optimizerHealth: OptimizerHealth = {
@@ -57,7 +66,7 @@ export class DispatchOptimizerStateService {
     });
   }
 
-  async markFailure(message: string) {
+  async markFailure(_message: string) {
     const now = new Date().toISOString();
     const failures = this.optimizerHealth.consecutiveFailures + 1;
     this.optimizerHealth = {
@@ -67,12 +76,12 @@ export class DispatchOptimizerStateService {
       lastCheckedAt: now,
       lastSuccessAt: this.optimizerHealth.lastSuccessAt,
       lastFailureAt: now,
-      message,
+      message: PUBLIC_FAILURE_MESSAGE,
     };
     this.optimizerEvents.unshift({
       level: 'error',
       code: 'ROUTING_SERVICE_FAILURE',
-      message,
+      message: PUBLIC_FAILURE_MESSAGE,
       fallbackUsed: true,
       timestamp: now,
     });
@@ -81,7 +90,7 @@ export class DispatchOptimizerStateService {
       source: 'optimizer',
       level: 'error',
       code: 'ROUTING_SERVICE_FAILURE',
-      message,
+      message: PUBLIC_FAILURE_MESSAGE,
       payload: {
         circuitOpen: this.optimizerHealth.circuitOpen,
         consecutiveFailures: this.optimizerHealth.consecutiveFailures,
@@ -91,7 +100,11 @@ export class DispatchOptimizerStateService {
   }
 
   getHealth(): OptimizerHealth {
-    return { ...this.optimizerHealth };
+    return {
+      ...this.optimizerHealth,
+      message: this.optimizerHealth.lastFailureAt && this.optimizerHealth.status !== 'healthy'
+        ? PUBLIC_FAILURE_MESSAGE : this.optimizerHealth.message,
+    };
   }
 
   async getEvents(limit = 50): Promise<OptimizerEvent[]> {
@@ -105,13 +118,16 @@ export class DispatchOptimizerStateService {
       return persisted.map((event) => ({
         level: event.level as 'info' | 'warning' | 'error',
         code: event.code,
-        message: event.message,
+        message: publicOptimizerEventMessage(event),
         fallbackUsed: Boolean(
           event.payload?.fallbackUsed || event.level === 'error',
         ),
         timestamp: event.createdAt.toISOString(),
       }));
     }
-    return this.optimizerEvents.slice(0, capped);
+    return this.optimizerEvents.slice(0, capped).map((event) => ({
+      ...event,
+      message: publicOptimizerEventMessage(event),
+    }));
   }
 }

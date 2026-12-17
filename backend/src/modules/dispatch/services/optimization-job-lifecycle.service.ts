@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import type { OptimizationObjective } from '../../../../../shared/contracts';
 
@@ -76,8 +76,10 @@ export class OptimizationJobLifecycleService {
     return next;
   }
 
-  list(limit = 100): OptimizationJobRecord[] {
+  list(organizationId: string, limit = 100): OptimizationJobRecord[] {
+    if (!organizationId) throw new ForbiddenException('Organization scope required');
     return Array.from(this.jobs.values())
+      .filter((job) => job.organizationId === organizationId)
       .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
       .slice(0, limit);
   }
