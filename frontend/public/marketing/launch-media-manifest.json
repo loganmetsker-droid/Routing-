@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sourceSha": "cb9171814838738e635bc93564eac1170024a3f4",
+  "sourceSha": "445631dd4eeb5a96353f02483a87be1759e621a7",
   "sourceDirty": false,
   "dataProvenance": "illustrative-preview-data",
   "sanitizations": [
@@ -138,13 +138,13 @@
   "artifacts": [
     {
       "filename": "fleet-delivery.png",
-      "bytes": 44058,
-      "sha256": "0558d733d344027c797938148e923f932d953779207364b5f5c795a91661790c"
+      "bytes": 44443,
+      "sha256": "fb3813d780da07bb4030c985a9460f43a3b10bd9707e43486516b52c7beac5fe"
     },
     {
       "filename": "fleet-dispatch.png",
-      "bytes": 264766,
-      "sha256": "e633787d8dce94d8db04ecc5a26d1c963415c15a6cd867fc1a38a1169709a153"
+      "bytes": 264998,
+      "sha256": "1165332f42849d4b810f2ffc084ef4a3c715455008463d95f09a9b27627a1290"
     },
     {
       "filename": "fleet-plan-workspace.png",
