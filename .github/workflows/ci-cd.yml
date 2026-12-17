@@ -171,7 +171,7 @@ jobs:
           PLAYWRIGHT_SKIP_WEBSERVER=true PLAYWRIGHT_BASE_URL="$staff_origin" \
             PLAYWRIGHT_STAFF_BASE_URL="$staff_origin" \
             PLAYWRIGHT_OUTPUT_DIR=.tmp/playwright/staff-build \
-            npm run test:e2e -- e2e/staff-navigation.spec.ts e2e/staff-service-access.spec.ts \
+            npm run test:e2e -- e2e/staff-brand.spec.ts e2e/staff-navigation.spec.ts e2e/staff-service-access.spec.ts \
               e2e/staff-evaluation-controls.spec.ts e2e/staff-marketing.spec.ts \
               e2e/staff-pilot-terms.spec.ts e2e/staff-revenue-overview.spec.ts \
               --project=chromium --workers=1 --retries=0

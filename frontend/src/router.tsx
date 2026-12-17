@@ -1,3 +1,4 @@
+import { isDriverRunDocument } from '../../shared/driver-document.mjs';
 import {
   createContext,
   forwardRef,
@@ -70,7 +71,14 @@ export function BrowserRouter({ children }: { children: ReactNode }) {
   const [location, setLocation] = useState<RouterLocation>(readBrowserLocation);
 
   useEffect(() => {
-    const handlePopState = () => setLocation(readBrowserLocation());
+    const driverDocument = isDriverRunDocument(window.location.pathname);
+    const handlePopState = () => {
+      if (driverDocument !== isDriverRunDocument(window.location.pathname)) {
+        window.location.reload();
+        return;
+      }
+      setLocation(readBrowserLocation());
+    };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
@@ -83,6 +91,21 @@ export function BrowserRouter({ children }: { children: ReactNode }) {
 
     const current = readBrowserLocation();
     const href = destinationHref(destination, current);
+    const next = new URL(href, window.location.href);
+    // Permissions-Policy belongs to the document, not the current history URL.
+    // Keep SPA routing within a boundary; never forward to an external origin.
+    if (next.origin === window.location.origin &&
+      isDriverRunDocument(current.pathname) !== isDriverRunDocument(next.pathname)) {
+      if (options.state !== undefined) {
+        window.history[options.replace ? 'replaceState' : 'pushState'](options.state, '', href);
+        window.location.reload();
+      } else if (options.replace) {
+        window.location.replace(next.href);
+      } else {
+        window.location.assign(next.href);
+      }
+      return;
+    }
     if (options.replace) {
       window.history.replaceState(options.state ?? null, '', href);
     } else {

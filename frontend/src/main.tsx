@@ -37,6 +37,10 @@ async function bootstrap() {
   }
 
   const pathname = normalizedPathname(window.location.pathname);
+  if (window.location.hostname === 'app.trytrovan.com' && publicMarketingPaths.has(pathname)) {
+    window.location.replace(pathname === '/' ? '/login' : `https://trytrovan.com${pathname}`);
+    return;
+  }
   if (!publicMarketingPaths.has(pathname)) document.getElementById('public-fallback')?.remove();
   const Root = publicMarketingPaths.has(pathname)
     ? (await import('./PublicRoot')).PublicRoot

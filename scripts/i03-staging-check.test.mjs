@@ -79,7 +79,7 @@ test('manifest is staged only, private by configuration, and uses the website st
   const read = file => readFileSync(new URL(file, import.meta.url), 'utf8');
   const config = read('../wrangler.website-lead-bridge.staging.toml');
   const site = read('../wrangler.toml');
-  const stageId = site.match(/\[\[env\.staging\.d1_databases\]\][\s\S]*?database_id = "([^"]+)"/)[1];
+  const stageId = read('../wrangler.customer.toml').match(/\[\[env\.staging\.d1_databases\]\][\s\S]*?database_id = "([^"]+)"/)[1];
   assert.equal(config.match(/^database_id = "([^"]+)"$/m)[1], stageId);
   assert.notEqual(config.match(/^database_id = "([^"]+)"$/m)[1], site.match(/^database_id = "([^"]+)"$/m)[1]);
   assert.deepEqual([...config.matchAll(/^pattern = "([^"]+)"$/gm)].map(match => match[1]), [new URL(bridge).hostname]);

@@ -308,6 +308,19 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    // Never forward an auth code, return URL, or other website query to the app.
+    if (env.CUSTOMER_SIGN_IN_ENABLED === 'true'
+      && ['https://trytrovan.com', 'https://www.trytrovan.com'].includes(url.origin)
+      && ['/login', '/login/', '/login.html'].includes(url.pathname)
+      && ['GET', 'HEAD'].includes(request.method)) {
+      return new Response(null, { status: 302, headers: {
+        // An explicit empty fragment also prevents browser fragment inheritance.
+        Location: 'https://app.trytrovan.com/login#',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+      } });
+    }
+
     if (url.pathname === '/api/marketing-leads/health' && request.method === 'GET') {
       const staging = env.TROVAN_LEAD_INTAKE_ENV === 'staging';
       const inbox = staging ? verifiedStagingInbox(env) : null;

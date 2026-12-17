@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { preparePreviewSession } from './helpers/preview-session';
 import { loadStartedPreviewRoute } from './helpers/started-preview-route';
+import { readFileSync } from 'node:fs';
 
 const authToken =
   process.env.STAGING_DRIVER_AUTH_TOKEN ||
@@ -46,6 +47,47 @@ async function expectNoHorizontalOverflow(page: Page) {
   expect(metrics.docScrollWidth).toBeLessThanOrEqual(metrics.docClientWidth + 1);
   expect(metrics.bodyScrollWidth).toBeLessThanOrEqual(metrics.bodyClientWidth + 1);
 }
+
+test.describe('driver document location policy', () => {
+  test.use({ serviceWorkers: 'block', geolocation: { latitude: 39.1, longitude: -94.6 } });
+  for (const granted of [true, false]) {
+    test(`explicit location sharing with browser permission ${granted ? 'allowed' : 'denied'}`, async ({ page, context, baseURL }) => {
+      test.skip(!baseURL || !['127.0.0.1', 'localhost'].includes(new URL(baseURL).hostname) || !!authToken,
+        'Synthetic permissions are local only');
+      await page.setViewportSize(granted ? { width: 390, height: 844 } : { width: 1280, height: 850 });
+      await context.grantPermissions(granted ? ['geolocation'] : [], { origin: baseURL });
+      const { default: worker } = await import('../workers/customer.mjs');
+      const policy = readFileSync('frontend/public/_headers', 'utf8').match(/^  Permissions-Policy: (.+)$/m)![1];
+      // Pass the compiled local HTML through the real edge handler, never contact a hosted Worker.
+      await page.route('**/driver**', async route => {
+        if (!route.request().isNavigationRequest()) return route.continue();
+        const local = await route.fetch();
+        const url = new URL(route.request().url());
+        const result = await worker.fetch(new Request('https://customer-stage.trytrovan.com' + url.pathname), {
+          ASSETS: { fetch: () => new Response(null, { status: local.status(), headers: {
+            'Content-Type': local.headers()['content-type'], 'Permissions-Policy': policy,
+          } }) },
+        });
+        await route.fulfill({ response: local, headers: { ...local.headers(), ...Object.fromEntries(result.headers) } });
+      });
+      const permitted = () => page.evaluate(() => (document as Document & {
+        featurePolicy: { allowsFeature(feature: string): boolean };
+      }).featurePolicy.allowsFeature('geolocation'));
+      await gotoReady(page, '/driver');
+      expect(await permitted()).toBe(false);
+      await page.getByRole('link', { name: /start stop flow/i }).first().click();
+      const share = page.getByRole('button', { name: 'Location', exact: true });
+      await expect(share).toBeVisible();
+      expect(await permitted()).toBe(true);
+      await share.click();
+      await expect(page.getByText(granted ? /Location shared with dispatch/i : /Location permission denied/i)).toBeVisible();
+      if (!granted) await expect(page.getByText(/Location shared with dispatch/i)).toHaveCount(0);
+      await page.goBack();
+      await expect(page.getByRole('link', { name: /start stop flow/i }).first()).toBeVisible();
+      expect(await permitted()).toBe(false);
+    });
+  }
+});
 
 test.describe('driver mobile execution flow', () => {
   test.use({ viewport: { width: 390, height: 844 } });

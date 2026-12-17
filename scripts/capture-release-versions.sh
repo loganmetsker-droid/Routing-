@@ -34,7 +34,7 @@ else
   mkdir -p "$evidence_dir"
   render_query='limit=5'
 fi
-npx wrangler@4.114.0 deployments list "${wrangler_flags[@]}" |
+npx wrangler@4.114.0 deployments list --config wrangler.customer.toml "${wrangler_flags[@]}" |
   node scripts/project-release-version-history.mjs cloudflare > "$evidence_dir/cloudflare-${phase}.json"
 npx wrangler@4.114.0 deployments list --config wrangler.staff.toml "${wrangler_flags[@]}" |
   node scripts/project-release-version-history.mjs cloudflare > "$evidence_dir/cloudflare-staff-${phase}.json"

@@ -13,7 +13,7 @@ const stage = {
 };
 
 for (const [file, host] of [
-  ['wrangler.toml', 'customer-stage.trytrovan.com'],
+  ['wrangler.customer.toml', 'customer-stage.trytrovan.com'],
   ['wrangler.staff.toml', 'staff-stage.trytrovan.com'],
 ]) {
   test(`${file} staging serves only its dedicated custom hostname, without developer or preview URLs`, () => {

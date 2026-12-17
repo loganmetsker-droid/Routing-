@@ -553,13 +553,16 @@ export default function DriverRouteRunPage() {
         vehicleId: routeRun.vehicleId,
         lat: position.coords.latitude,
         lng: position.coords.longitude,
+        timestamp: new Date(position.timestamp).toISOString(),
         speed: position.coords.speed,
         heading: position.coords.heading,
         metadata: { source: 'driver-pwa', routeRunId: id },
       });
       setNotice('Location shared with dispatch.');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to share location.');
+      setError(err && typeof err === 'object' && 'code' in err && err.code === 1
+        ? 'Location permission denied. Allow location for this site in browser settings, then try again.'
+        : err instanceof Error ? err.message : 'Unable to share location.');
     }
   };
 

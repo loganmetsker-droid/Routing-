@@ -37,6 +37,15 @@ async function expectSitemap(response) {
   }
 }
 
+function expectLocationPolicy(response, expected) {
+  const entries = (response.headers.get('permissions-policy') || '').split(',')
+    .map(item => item.trim()).filter(item => /^geolocation\s*=/i.test(item));
+  if (entries.length !== 1 || entries[0] !== 'geolocation=' + expected ||
+      !/^text\/html(?:;|$)/i.test(response.headers.get('content-type') || '')) {
+    throw new Error('Unexpected document geolocation policy or content type');
+  }
+}
+
 function expectStaffFramingDenied(response) {
   const options = response.headers.get('x-frame-options')?.trim().toLowerCase();
   const policy = response.headers.get('content-security-policy') || '';
@@ -44,6 +53,7 @@ function expectStaffFramingDenied(response) {
       !policy.split(';').some((directive) => /^\s*frame-ancestors\s+'none'\s*$/i.test(directive))) {
     throw new Error('Staff origin is missing fail-closed anti-framing headers');
   }
+  expectLocationPolicy(response, '()');
 }
 
 export async function verifyReleaseHealth(env = process.env, { fetchImpl = fetch, attempts = 25, delayMs = 5_000 } = {}) {
@@ -57,7 +67,9 @@ export async function verifyReleaseHealth(env = process.env, { fetchImpl = fetch
   const surfaces = [
     { name: 'Backend readiness', url: new URL('/api/health/readiness', backend), check: expectBackendReady },
     { name: 'Routing health', url: new URL('/health', routing) },
-    { name: 'Customer entry point', url: new URL('/', customer) },
+    { name: 'Customer entry point', url: new URL('/', customer), check: r => expectLocationPolicy(r, '()') },
+    { name: 'Driver run document', url: new URL('/driver/route-runs/policy-probe', customer), check: r => expectLocationPolicy(r, '(self)') },
+    { name: 'Tracking document', url: new URL('/track/policy-probe', customer), check: r => expectLocationPolicy(r, '()') },
     { name: 'Staff entry point', url: new URL('/', staff), check: expectStaffFramingDenied },
   ];
   const probes = [...surfaces, { name: 'Public sitemap', url: new URL('/sitemap.xml', customer), check: expectSitemap }];
@@ -66,7 +78,9 @@ export async function verifyReleaseHealth(env = process.env, { fetchImpl = fetch
     for (let i = 0; i < attempts; i += 1) {
       let response;
       try {
-        response = await releaseFetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+        response = await releaseFetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10_000),
+          headers: [customer, staff].some(origin => new URL(origin).origin === url.origin) && url.pathname !== '/sitemap.xml'
+            ? { Accept: 'text/html' } : {} });
         if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
         await check?.(response);
         return;

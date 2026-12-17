@@ -110,6 +110,13 @@ jobs:
           RELEASE_SHA: ${{ inputs.release_sha }}
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
 
+      - name: Pin customer release to its dedicated origin
+        env:
+          RELEASE_TARGET: ${{ inputs.target }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          STAFF_FRONTEND_URL: ${{ vars.STAFF_FRONTEND_URL }}
+        run: node scripts/check-customer-origin.mjs
+
       - name: Require current operations and approval evidence
         if: inputs.target == 'production'
         env:
@@ -375,9 +382,9 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ "${{ inputs.target }}" = "staging" ]; then
-            npx wrangler@4.114.0 deploy --env staging
+            npx wrangler@4.114.0 deploy --config wrangler.customer.toml --env staging
           else
-            npx wrangler@4.114.0 deploy
+            npx wrangler@4.114.0 deploy --config wrangler.customer.toml
           fi
 
       - name: Deploy staff Cloudflare assets

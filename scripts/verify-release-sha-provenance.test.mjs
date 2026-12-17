@@ -184,7 +184,7 @@ test('the release job runs staff workflows and production site parity with their
     assert.match(item.run, /PLAYWRIGHT_SKIP_WEBSERVER=true/);
     assert.match(item.run, /--retries=0/);
   }
-  for (const suite of ['navigation', 'service-access', 'evaluation-controls', 'marketing', 'pilot-terms', 'revenue-overview']) {
+  for (const suite of ['brand', 'navigation', 'service-access', 'evaluation-controls', 'marketing', 'pilot-terms', 'revenue-overview']) {
     assert.ok(built.run.includes(`e2e/staff-${suite}.spec.ts`), suite);
   }
   for (const suite of ['read', 'acknowledge', 'driver-assignment']) {

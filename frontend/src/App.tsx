@@ -222,6 +222,9 @@ function AppRoute() {
   if (trackingParams) return withParams(<PublicTrackingPage />, trackingParams);
 
   if (publicSitePaths.has(pathname) || matchPath('/platform/:workflow', pathname)) {
+    if (window.location.hostname === 'app.trytrovan.com') {
+      return <Navigate to="/login" replace />;
+    }
     return <PublicLaunchPage />;
   }
 

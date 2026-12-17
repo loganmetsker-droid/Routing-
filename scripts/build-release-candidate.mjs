@@ -50,10 +50,11 @@ const allowedRootFiles = new Set([
   'playwright.config.ts',
   'render.yaml',
   'wrangler.toml',
+  'wrangler.customer.toml',
   'wrangler.staff.toml',
   'wrangler.website-lead-bridge.staging.toml',
 ]);
-const allowedLeadWorkerSource = /^workers\/(?:site\.mjs|website-lead-(?:readback|bridge)\.mjs|migrations\/\d{4}_[a-z0-9_]+\.sql|migration-drafts\/0002_website_lead_close_audit\.sql\.draft)$/;
+const allowedLeadWorkerSource = /^workers\/(?:customer\.mjs|site\.mjs|website-lead-(?:readback|bridge)\.mjs|migrations\/\d{4}_[a-z0-9_]+\.sql|migration-drafts\/0002_website_lead_close_audit\.sql\.draft)$/;
 const deniedPatterns = [
   /(^|\/)node_modules\//,
   /(^|\/)dist\//,

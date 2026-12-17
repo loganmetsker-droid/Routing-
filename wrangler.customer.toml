@@ -1,0 +1,42 @@
+name = "trytrovan-customer"
+compatibility_date = "2026-05-14"
+main = "./workers/customer.mjs"
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "app.trytrovan.com"
+custom_domain = true
+
+[assets]
+directory = "./frontend/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/driver/route-runs/*", "/api/marketing-leads*"]
+
+[env.staging]
+name = "trytrovan-staging"
+workers_dev = false
+preview_urls = false
+
+[[env.staging.routes]]
+pattern = "customer-stage.trytrovan.com"
+custom_domain = true
+
+[env.staging.assets]
+directory = "./frontend/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/driver/route-runs/*", "/api/marketing-leads*"]
+
+[env.staging.vars]
+TROVAN_LEAD_INTAKE_ENV = "staging"
+LEAD_INTAKE_FROM_EMAIL = "sales@trytrovan.com"
+# LEAD_INTAKE_EMAIL and STAGING_LEAD_VERIFIED_INBOX must be supplied as
+# staging-only Worker secrets after the dedicated inbox has been verified.
+
+[[env.staging.d1_databases]]
+binding = "LEADS_DB"
+database_name = "trovan-leads-staging"
+database_id = "5e4e4c7b-5782-429f-bd9e-d3f9fd2b5998"
+migrations_dir = "workers/migrations"

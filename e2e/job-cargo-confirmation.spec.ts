@@ -10,13 +10,13 @@ const confirmed = { ...initial, revision: 5, cargoVerified: true, routingRequire
 const confirmEndpoint = `**/api/jobs/${initial.id}/confirm-cargo`;
 const envelope = (data: unknown) => ({ data, meta: { request_id: 'cargo-fixture', timestamp: '2026-12-10T01:00:00Z', warnings: [] }, error: null });
 
-async function openJob(page: Page, role: 'viewer' | 'owner' | 'dispatcher', snapshot: () => object, mobile = false) {
+async function openJob(page: Page, role: 'viewer' | 'owner' | 'dispatcher', snapshot: () => object, mobile = false, otherJobs: object[] = []) {
   if (mobile) await page.setViewportSize({ width: 390, height: 844 });
   await preparePreviewSession(page, { role, authToken: 'synthetic-cargo' });
   await page.route('**/api/auth/me', route => route.fulfill({ json: envelope({ user: {
     id: 'local-user', role, roles: [role.toUpperCase()], organizationId: 'local-fleet',
   } }) }));
-  await page.route('**/api/jobs', route => route.fulfill({ json: envelope({ items: [snapshot()], total: 1 }) }));
+  await page.route('**/api/jobs', route => route.fulfill({ json: envelope({ items: [snapshot(), ...otherJobs], total: 1 + otherJobs.length }) }));
   await page.route('**/api/customers', route => route.fulfill({ json: envelope({ items: [], total: 0 }) }));
   await page.goto('/jobs?dataMode=live');
   const button = page.getByRole('button', { name: `View job ${initial.id}` });
@@ -65,6 +65,30 @@ test('dispatcher enters actual measurements and waits for a matching saved revis
   await panel.scrollIntoViewIfNeeded();
   expect(await panel.evaluate(el => el.getBoundingClientRect().right <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: '.tmp/playwright/cargo-confirmation-mobile.png' });
+});
+
+test('a single Escape after cargo readback lets the dispatcher open the next job', async ({ page }) => {
+  const next = { ...initial, id: '10000000-0000-4000-8000-000000000010', customerName: 'Second customer' };
+  let state: object = initial;
+  let saves = 0;
+  await page.route(confirmEndpoint, async route => {
+    saves++;
+    state = confirmed;
+    await route.fulfill({ json: envelope({ job: confirmed }) });
+  });
+  const panel = await openJob(page, 'dispatcher', () => state, false, [next]);
+  await panel.getByRole('button', { name: 'Enter measured cargo' }).click();
+  await enterLoad(panel, page);
+  await panel.getByRole('button', { name: 'Confirm measured cargo' }).press('Enter');
+  await expect(panel).toContainText('Confirmed cargo was read back from Jobs');
+  // Don't wait for the dialog's periodic focus trap to mask lost focus.
+  expect(await panel.getByRole('status').evaluate(el => el === document.activeElement)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.getByRole('button', { name: `View job ${next.id}`, exact: true }).press('Enter');
+  await expect(page.getByRole('dialog')).toContainText(next.customerName);
+  await expect(panel).toContainText('Cargo not confirmed');
+  expect(saves).toBe(1);
 });
 
 test('owner approves a fleet profile; applying it requires a separate job decision', async ({ page }) => {

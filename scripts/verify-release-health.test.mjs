@@ -18,11 +18,14 @@ const stage = {
   TROVAN_STAGING_ACCESS_CLIENT_SECRET: 'fixture-secret',
 };
 const secureStaff = {
+  'content-type': 'text/html',
+  'permissions-policy': 'camera=(), geolocation=()',
   'x-frame-options': 'DENY',
   'content-security-policy': "default-src 'self'; frame-ancestors 'none';",
 };
 
 function fixture({ protectedMode = true, anonAllowed = false, sitemapType = 'application/xml', sitemapBody,
+  driverPolicy = 'geolocation=(self)', otherPolicy = 'geolocation=()',
   staffHeaders = secureStaff, backendStatus = 200, backendBody = { data: { status: 'ok' }, error: null } } = {}) {
   const calls = [];
   const fetchImpl = async (url, init) => {
@@ -41,6 +44,11 @@ function fixture({ protectedMode = true, anonAllowed = false, sitemapType = 'app
         { headers: { 'content-type': sitemapType } });
     }
     if (url.origin === origins.STAFF_FRONTEND_URL) return new Response('staff', { headers: staffHeaders });
+    if (url.origin === origins.FRONTEND_URL) {
+      assert.equal(headers.get('accept'), 'text/html');
+      return new Response('customer', { headers: { 'content-type': 'text/html; charset=utf-8',
+        'permissions-policy': url.pathname === '/driver/route-runs/policy-probe' ? driverPolicy : otherPolicy } });
+    }
     if (url.origin === origins.BACKEND_URL) {
       assert.equal(url.pathname, '/api/health/readiness');
       return Response.json(backendBody, { status: backendStatus });
@@ -52,7 +60,7 @@ function fixture({ protectedMode = true, anonAllowed = false, sitemapType = 'app
 
 test('proves authenticated release health and anonymous denial across all staging surfaces', async () => {
   const f = fixture();
-  assert.deepEqual(await verifyReleaseHealth(stage, f), { ok: true, checked: 5, anonymousDenials: 4 });
+  assert.deepEqual(await verifyReleaseHealth(stage, f), { ok: true, checked: 7, anonymousDenials: 6 });
   assert.deepEqual(new Set(f.calls.filter((call) => !call.access).map((call) => call.origin)), new Set(Object.values(origins)));
   assert.equal(f.calls.filter((call) => call.access && call.path === '/sitemap.xml').length, 1);
 });
@@ -61,10 +69,20 @@ test('rejects a staging host accessible without an edge identity even when all a
   await assert.rejects(verifyReleaseHealth(stage, fixture({ anonAllowed: true })), /anonymous access denial/);
 });
 
+test('rejects missing or overly broad location permission and duplicate policy directives', async () => {
+  for (const driverPolicy of ['', 'geolocation=()', 'geolocation=*', 'geolocation=(self), geolocation=()']) {
+    await assert.rejects(verifyReleaseHealth(stage, fixture({ driverPolicy })), /Driver run document.*geolocation/);
+  }
+  await assert.rejects(verifyReleaseHealth(stage, fixture({ otherPolicy: 'geolocation=(self)' })), /geolocation/);
+  await assert.rejects(verifyReleaseHealth(stage, fixture({ staffHeaders: {
+    ...secureStaff, 'permissions-policy': 'geolocation=(self)',
+  } })), /Staff entry point.*geolocation/);
+});
+
 test('production keeps the same health, sitemap and staff framing gates without consuming Access tokens', async () => {
   const production = { ...origins, TROVAN_RELEASE_TARGET: 'production' };
   const f = fixture({ protectedMode: false });
-  assert.deepEqual(await verifyReleaseHealth(production, f), { ok: true, checked: 5, anonymousDenials: 0 });
+  assert.deepEqual(await verifyReleaseHealth(production, f), { ok: true, checked: 7, anonymousDenials: 0 });
   assert.ok(f.calls.every((call) => !call.access));
   await assert.rejects(verifyReleaseHealth(production, fixture({ protectedMode: false, backendStatus: 503 })), /Backend readiness.*503/);
   await assert.rejects(verifyReleaseHealth(production, fixture({ protectedMode: false,

@@ -110,7 +110,7 @@ for (const [target, phase, evidenceDir, workerEnv] of [
     assert.equal(result.status, 0, result.stderr);
     const renderQuery = phase === 'before' ? 'limit=2&status=live' : 'limit=5';
     assert.deepEqual(fixture.read('calls.log').trim().split('\n'), [
-      `wrangler@4.114.0 deployments list${workerEnv} --json`,
+      `wrangler@4.114.0 deployments list --config wrangler.customer.toml${workerEnv} --json`,
       `wrangler@4.114.0 deployments list --config wrangler.staff.toml${workerEnv} --json`,
       `https://api.render.com/v1/services/srv-syntheticapi/deploys?${renderQuery}`,
       `https://api.render.com/v1/services/srv-syntheticoptimizer/deploys?${renderQuery}`,

@@ -27,6 +27,17 @@ function ManifestGroups({ groups }: { groups: ReviewedPalletGroup[] }) {
   </Stack>;
 }
 
+// The submit control is disabled and removed after readback. Keep Escape in
+// the dialog before the modal's periodic focus check, without taking focus
+// from someone who moved to another control while the request was pending.
+function focusCargoResult(result: HTMLDivElement | null) {
+  if (!result) return;
+  const { activeElement, body } = result.ownerDocument;
+  if (activeElement === body || activeElement?.contains(result)) {
+    result.focus({ preventScroll: true });
+  }
+}
+
 export default function JobCargoPanel({ job, readJob }: Props) {
   const preview = isPreview();
   const auth = useQuery({ queryKey: ['cargo-session'], queryFn: getSession, enabled: !preview, retry: false });
@@ -141,7 +152,7 @@ export default function JobCargoPanel({ job, readJob }: Props) {
         !hasGroups && isCargoLoad(savedLoad) && <Typography variant="body2">{formatLoad(savedLoad)}</Typography>)}
       {!preview && hasGroups && !validGroups && <Alert severity="warning">Saved pallet groups have incomplete or unsupported details. Correct the manifest before confirming cargo.</Alert>}
       {error && <Alert severity="error">{error}</Alert>}
-      {notice && <Alert severity="info" role="status">{notice}</Alert>}
+      {notice && <Alert severity="info" role="status" tabIndex={-1} ref={mode === null ? focusCargoResult : undefined}>{notice}</Alert>}
       {review ? <Button variant="outlined" disabled={pending} onClick={() => void reload()}>
         {pending ? 'Refreshing…' : review === 'job' ? 'Refresh this job' : 'Refresh fleet profiles'}
       </Button> : editable && !mode ? <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} flexWrap="wrap" useFlexGap>
