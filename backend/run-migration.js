@@ -250,6 +250,23 @@ const STAGING_CATALOG_CHECK = `SELECT
      AND dependency.refclassid = 'pg_catalog.pg_extension'::regclass AND dependency.deptype = 'e'
    )) AS existing_relations`;
 
+// Never log a driver error, stack, endpoint, or server-supplied text here.
+function stagingConnectionFailure(code) {
+  switch (code) {
+    case 'ENOTFOUND': case 'EAI_AGAIN': return 'STAGING_DB_DNS_FAILED';
+    case 'ECONNRESET': return 'STAGING_DB_CONNECTION_RESET';
+    case 'ECONNREFUSED': return 'STAGING_DB_CONNECTION_REFUSED';
+    case 'ETIMEDOUT': case 'EHOSTUNREACH': case 'ENETUNREACH': return 'STAGING_DB_UNREACHABLE';
+    case 'ERR_TLS_CERT_ALTNAME_INVALID': case 'CERT_HAS_EXPIRED':
+    case 'DEPTH_ZERO_SELF_SIGNED_CERT': case 'SELF_SIGNED_CERT_IN_CHAIN':
+    case 'UNABLE_TO_VERIFY_LEAF_SIGNATURE': case 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY':
+      return 'STAGING_DB_CERTIFICATE_REJECTED';
+    case '28P01': case '28000': return 'STAGING_DB_LOGIN_REJECTED';
+    case '3D000': return 'STAGING_DB_DATABASE_NOT_FOUND';
+    default: return 'STAGING_DB_PROBE_FAILED';
+  }
+}
+
 async function runStagingPreflight(env = process.env, ClientClass = Client) {
   const expected = stagingPreflightTarget(env);
   let transport;
@@ -262,6 +279,7 @@ async function runStagingPreflight(env = process.env, ClientClass = Client) {
 
   let client;
   let row;
+  let connected = false;
   try {
     client = new ClientClass({
       connectionString: transport.url,
@@ -271,12 +289,13 @@ async function runStagingPreflight(env = process.env, ClientClass = Client) {
       application_name: 'trovan-staging-db-preflight',
     });
     await client.connect();
+    connected = true;
     await client.query('BEGIN READ ONLY');
     await client.query("SET LOCAL statement_timeout = '5s'");
     ({ rows: [row] } = await client.query(STAGING_CATALOG_CHECK));
     await client.query('ROLLBACK');
-  } catch {
-    throw new Error('STAGING_DB_PROBE_FAILED');
+  } catch (error) {
+    throw new Error(connected ? 'STAGING_DB_PROBE_FAILED' : stagingConnectionFailure(error?.code));
   } finally {
     // Disconnect also rolls back if the probe failed before the explicit rollback.
     if (client) await client.end().catch(() => { throw new Error('STAGING_DB_PROBE_FAILED'); });

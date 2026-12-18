@@ -85,6 +85,22 @@ test('preflight fails closed if the server identity, read-only state, extensions
   }
 });
 
+test('connection failures give bounded diagnostics without executing SQL or exposing driver details', async () => {
+  for (const [code, reason] of [
+    ['ENOTFOUND', 'DNS_FAILED'], ['ECONNRESET', 'CONNECTION_RESET'],
+    ['ECONNREFUSED', 'CONNECTION_REFUSED'], ['ETIMEDOUT', 'UNREACHABLE'],
+    ['ERR_TLS_CERT_ALTNAME_INVALID', 'CERTIFICATE_REJECTED'], ['SELF_SIGNED_CERT_IN_CHAIN', 'CERTIFICATE_REJECTED'],
+    ['3D000', 'DATABASE_NOT_FOUND'], ['28P01', 'LOGIN_REJECTED'], ['secret-in-code', 'PROBE_FAILED'],
+  ]) {
+    const f = fixture();
+    class Offline extends f.TestClient {
+      async connect() { throw Object.assign(new Error('secret-in-error'), { code }); }
+    }
+    await assert.rejects(runStagingPreflight(baseEnv, Offline), { message: 'STAGING_DB_' + reason });
+    assert.deepEqual(f.trace, ['end']);
+  }
+});
+
 test('probe does not expose raw driver or SQL error details and closes the client', async () => {
   const f = fixture(receipt, new Error('driver details fake-secret postgresql://sensitive'));
   await assert.rejects(runStagingPreflight(baseEnv, f.TestClient), { message: 'STAGING_DB_PROBE_FAILED' });
