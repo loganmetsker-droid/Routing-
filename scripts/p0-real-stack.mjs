@@ -72,13 +72,29 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
     return id;
   }
 
-  async function confirmMeasuredCargo(token, job) {
+  async function confirmDispatchInputs(token, job, delivery) {
     const { body } = await request(app.getHttpServer()).post(`/api/jobs/${job.id}/confirm-cargo`)
       .set('Authorization', `Bearer ${token}`)
       .send({ source: 'measured', expectedRevision: job.revision, load: {
         palletCount: 1, palletLengthIn: 40, palletWidthIn: 40, palletHeightIn: 24, palletWeightLb: 100, stackable: false,
       } }).expect(201);
     assert.equal(body.job.cargoVerified, true);
+    const { body: confirmed } = await request(app.getHttpServer()).post(`/api/jobs/${job.id}/signature-policy`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ expectedRevision: body.job.revision, delivery }).expect(201);
+    assert.equal(confirmed.job.signaturePolicy.delivery, delivery);
+    assert.ok(confirmed.job.signaturePolicy.id);
+    return confirmed.job.signaturePolicy;
+  }
+
+  async function assertPublishedSignature(routeId, jobId, policy) {
+    const stops = await database.query(
+      `SELECT s.proof_required, s.job_stop_id, r.route_data->'signatureInputs'->($2::text) AS input
+         FROM route_run_stops s JOIN routes r ON r.id = s.route_id
+        WHERE s.route_id = $1 AND s.job_id = $2::uuid`, [routeId, jobId]);
+    assert.equal(stops.length, 1);
+    assert.equal(stops[0].proof_required, policy.delivery);
+    assert.deepEqual(stops[0].input, { id: policy.id, delivery: stops[0].job_stop_id });
   }
 
   function assertSolved(solution, jobId) {
@@ -240,7 +256,7 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
     const queue = app.get(getQueueToken('jobs'));
     const assign = async () => (await queue.add('assign-to-route', { jobId }, { attempts: 1 })).finished();
     assert.deepEqual(await assign(), { success: false, jobId, reason: 'cargo-confirmation-required' });
-    await confirmMeasuredCargo(login.body.accessToken, created.body.job);
+    const policy = await confirmDispatchInputs(login.body.accessToken, created.body.job, true);
     assert.deepEqual(await assign(), { success: false, jobId, reason: 'no-open-route-available' });
     assert.deepEqual(await database.query('SELECT assigned_route_id FROM jobs WHERE id = $1', [jobId]),
       [{ assigned_route_id: null }]);
@@ -251,6 +267,7 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
     const [saved] = await database.query('SELECT route_data FROM routes WHERE id = $1 AND organization_id = $2',
       [route.id, organizationId]);
     assertSolved(saved.route_data, jobId);
+    await assertPublishedSignature(route.id, jobId, policy);
     // Reproduce only the missing job-side link that the queue is allowed to repair.
     const repairedFixture = await database.query(
       'UPDATE jobs SET assigned_route_id = NULL, status = $1 WHERE id = $2 AND organization_id = $3 AND assigned_route_id = $4 RETURNING id',
@@ -420,7 +437,7 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
       .expect(201);
     const jobId = jobResponse.body.job.id;
 
-    await confirmMeasuredCargo(token, jobResponse.body.job);
+    const policy = await confirmDispatchInputs(token, jobResponse.body.job, false);
     const dispatch = useSolvedRouting(t);
     const originalCall = dispatch.callRoutingService;
     let arrivals = 0;
@@ -457,6 +474,7 @@ describe('P0 real PostGIS/Redis REST lane', { timeout: 60000 }, () => {
       assert.equal(routes.length, 1);
       const winner = [first, second].find(response => response.status === 201);
       assert.equal(winner.body.route.id, routes[0].id);
+      await assertPublishedSignature(routes[0].id, jobId, policy);
       assert.deepEqual(await database.query(
         'SELECT route_id, status FROM route_versions WHERE route_id = $1', [routes[0].id],
       ), [{ route_id: routes[0].id, status: 'PUBLISHED' }]);

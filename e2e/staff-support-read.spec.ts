@@ -413,6 +413,7 @@ test('Escape exits the scoped workspace and discards previously visible customer
   await section.getByRole('button', { name: 'Start audited support session' }).click();
   await section.getByRole('button', { name: 'Read recent customers' }).click();
   await expect(section.getByText('Private customer')).toBeVisible();
+  await expect(section.getByRole('button', { name: 'Read recent customers' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog', { name: 'Viewing Synthetic Fleet' })).toHaveCount(0);
   await expect(page.getByText('Private customer')).toHaveCount(0);

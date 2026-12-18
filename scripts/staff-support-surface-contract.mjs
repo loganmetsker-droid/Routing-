@@ -20,7 +20,9 @@ const fileParams = new Set(['UploadedFile', 'UploadedFiles']);
 // no customer-support impersonation surface or allowlisted write changes.
 // Verified additions: customer cargo profiles (read/approve) and job cargo
 // confirmation. None grant staff support-session access to these operations.
-export const INVENTORIED_SURFACE_SHA256 = 'b9c09a3792b67b5aa65c8952fe6dbdbf611d042627fbd940a00c0c934ae9478c';
+// Job signature choices are tenant-scoped owner/admin/dispatcher writes only.
+// The staff support write allowlist remains unchanged.
+export const INVENTORIED_SURFACE_SHA256 = '9bf8f7e2d76093b8425967e1b7c102208b84f99cec393028713a596a129c5445';
 
 export const APPROVED_SUPPORT_WRITE_IDS = [
   'HTTP_WRITE|backend/src/modules/staff-operations/staff-support-sessions.controller.ts|StaffSupportSessionsController.start|POST staff/support-sessions',
