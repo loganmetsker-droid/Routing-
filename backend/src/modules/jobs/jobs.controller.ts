@@ -116,6 +116,13 @@ export class JobsController {
     return {profile: await this.jobsService.approveCargoProfile(body,req.user)};
   }
 
+  @Post(':id/signature-policy')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
+  async setSignaturePolicy(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: Record<string, unknown>) {
+    return { job: this.maskJob(await this.jobsService.setSignaturePolicy(id, body, req.user)) };
+  }
+
   @Post(':id/confirm-cargo')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER')
   async confirmCargo(@Req() req: AuthenticatedRequest,@Param('id',ParseUUIDPipe) id:string,@Body() body:Record<string,unknown>) {

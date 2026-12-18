@@ -30,6 +30,7 @@ import { fleetDay, laneShift, reserve, verifySolvedShift, type FleetDay, type La
 import { activeRouteReservations, bookingsConflict, type ResourceReservation } from './route-reservation';
 import { Job, JobPriority, JobStatus } from '../jobs/entities/job.entity';
 import { JobStop } from '../jobs/entities/job-stop.entity';
+import { signatureFlags, signatureInputs } from '../jobs/signature-policy';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Route, RouteStatus, RouteWorkflowStatus } from '../dispatch/entities/route.entity';
 import { verifiedRoadNetworkPlanProvenance } from '../dispatch/route-quality';
@@ -250,7 +251,7 @@ export class PlanningService {
   private async ensureJobStopsForJobs(jobs: Job[], organizationId: string) {
     const jobIds = jobs.map((job) => job.id);
     const existing = jobIds.length
-      ? await this.jobStops.find({ where: { jobId: In(jobIds) }, order: { stopOrder: 'ASC' } })
+      ? await this.jobStops.find({ where: { organizationId, jobId: In(jobIds) }, order: { stopOrder: 'ASC' } })
       : [];
     const byJob = new Map<string, JobStop[]>();
     for (const stop of existing) {
@@ -1321,6 +1322,10 @@ export class PlanningService {
         continue;
       }
       const cargo = cargoBlocker(job, routePlan.metrics?.cargoInputs);
+      if (!signatureFlags(job, routePlan.metrics?.signatureInputs, stops)) {
+        blockers.push({ code: 'SIGNATURE_REVIEW_REQUIRED', jobId, severity: 'blocking', canAcceptRisk: false,
+          message: (job.customerName || job.id) + ': Review stop signatures in Jobs and reoptimize before publishing.' });
+      }
       if (cargo) {
         blockers.push({ ...cargo, message: `${job.customerName || job.id}: ${cargo.message}`,
           severity: 'blocking', canAcceptRisk: false, jobId });
@@ -1598,7 +1603,8 @@ export class PlanningService {
       computed.stops.sort((a, b) => a.stopSequence - b.stopSequence),
     );
 
-    plan.metrics = { ...computed.metrics, cargoInputs: solvedCargoInputs(candidateJobs) };
+    plan.metrics = { ...computed.metrics, cargoInputs: solvedCargoInputs(candidateJobs),
+      signatureInputs: signatureInputs(candidateJobs, stopsByJob) };
     plan.warnings = computed.warnings;
     plan.status = 'READY';
     await this.routePlans.save(plan);
@@ -2753,6 +2759,12 @@ export class PlanningService {
         throw new ConflictException('Route plan job set changed during publication; refresh and review');
       }
       requireSolvedCargo(lockedJobs, currentPlan.metrics?.cargoInputs);
+      const signatures = new Map<string, Map<string, boolean>>();
+      for (const job of lockedJobs) {
+        const flags = signatureFlags(job, currentPlan.metrics?.signatureInputs, currentStops);
+        if (!flags) throw new ConflictException('Review stop signatures and reoptimize before publishing.');
+        signatures.set(job.id, flags);
+      }
       const usedGroups = currentGroups.filter(group => currentStops.some(s => s.routePlanGroupId === group.id));
       const shifts = await this.currentLaneShifts(currentPlan, usedGroups, manager);
       if (shifts.size !== usedGroups.length) throw new ConflictException('Vehicle shifts changed during publication; reoptimize before publishing.');
@@ -2777,6 +2789,8 @@ export class PlanningService {
             solvedDurationSeconds: shifts.get(group.id)!.durationSeconds,
             optimizer_provenance: publishedOptimizerProvenance,
             cargoInputs: solvedCargoInputs(jobIds.map((id) => currentJobs.get(id)!)),
+            signatureInputs: Object.fromEntries(jobIds.map(id => [id,
+              (currentPlan.metrics.signatureInputs as Record<string, unknown>)[id]])),
           },
           status: RouteStatus.ASSIGNED,
           workflowStatus: RouteWorkflowStatus.READY_FOR_DISPATCH,
@@ -2796,7 +2810,7 @@ export class PlanningService {
           stopSequence: stop.stopSequence,
           status: 'DISPATCHED',
           plannedArrival: stop.plannedArrival || null,
-          proofRequired: false,
+          proofRequired: signatures.get(stop.jobId)!.get(stop.jobStopId)!,
           notes: null,
         })));
 

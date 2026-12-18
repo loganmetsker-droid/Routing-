@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as portServer } from 'node:net';
 import { createServer } from 'node:http';
-import { withReviewedRoadFixture } from './with-first-fleet-road-fixture.mjs';
+import { localSocketPath, withReviewedRoadFixture } from './with-first-fleet-road-fixture.mjs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,6 +94,7 @@ async function runIsolated(callback, road) {
   }
   const children = [];
   let pgStartAttempted = false;
+  let retainedPg, docker;
   function start(bin, args, env, label, cwd = work) {
     const fd = openSync(join(scratch, label + '.log'), 'w', 0o600);
     try {
@@ -125,11 +126,25 @@ async function runIsolated(callback, road) {
     }
     const pwFile = join(scratch, 'pg-init-password');
     writeFileSync(pwFile, pw + '\n', { mode: 0o600 });
-    run(pgCommand('initdb'), ['-D', pgData, '-U', 'postgres', '--locale=C', '--encoding=UTF8',
-      '--auth-local=trust', '--auth-host=scram-sha-256', '--pwfile=' + pwFile]);
-    pgStartAttempted = true;
-    run(pgCommand('pg_ctl'), ['-D', pgData, '-l', join(scratch, 'pg.log'), '-o',
-      '-h 127.0.0.1 -p ' + pgPort + ' -k ' + socketDir, '-w', 'start']);
+    if (process.env.FLEET_RETAIN_POSTGIS === '1') {
+      assert.equal(process.env.FLEET_RETAIN_FIXTURES, '1');
+      const host = 'unix://' + localSocketPath(process.env.DOCKER_HOST);
+      docker = args => run('docker', ['--host', host, ...args]);
+      const image = 'sha256:3f4a5d48e0be9580ed70ed618cd039ce57bbb2dd113053d3836e28513f1f87cd';
+      retainedPg = docker(['run', '--detach', '--pull=never', '--platform=linux/amd64', '--name', dbName,
+        '--publish', '127.0.0.1:' + pgPort + ':5432', '--mount', 'type=bind,src=' + pwFile + ',dst=/run/pgpw,readonly',
+        '--env', 'POSTGRES_PASSWORD_FILE=/run/pgpw', image]);
+      assert.match(retainedPg, /^[a-f0-9]{64}$/);
+      await until(() => spawnSync(pgCommand('psql'), ['-XAt', '-d', 'postgres', '-c', 'SELECT 1'],
+        { env: pgEnv, timeout: 1500, encoding: 'utf8' }).stdout?.trim() === '1', 'isolated PostGIS');
+    } else {
+      run(pgCommand('initdb'), [...(process.env.FLEET_RETAIN_FIXTURES === '1' ? ['--no-clean'] : []),
+        '-D', pgData, '-U', 'postgres', '--locale=C', '--encoding=UTF8',
+        '--auth-local=trust', '--auth-host=scram-sha-256', '--pwfile=' + pwFile]);
+      pgStartAttempted = true;
+      run(pgCommand('pg_ctl'), ['-D', pgData, '-l', join(scratch, 'pg.log'), '-o',
+        '-h 127.0.0.1 -p ' + pgPort + ' -k ' + socketDir, '-w', 'start']);
+    }
     run(pgCommand('createdb'), [dbName], pgEnv);
     assert.equal(checkDb("SELECT current_database() || ':' || count(*) FROM pg_tables WHERE schemaname='public';"), dbName + ':0');
     const migrationCli = join(root, 'node_modules/typeorm/cli.js');
@@ -162,11 +177,12 @@ async function runIsolated(callback, road) {
         AUTH_ADMIN_EMAIL: driverEmail, AUTH_ADMIN_ROLE: 'DRIVER', AUTH_ADMIN_ROLES: 'DRIVER',
       } : role === 'secondOwner' ? { AUTH_ADMIN_EMAIL: secondOwnerEmail } : {});
     }
-    function runLocalPostgresSuite(spec) {
+    function runLocalPostgresSuite(spec, testNamePattern) {
       assert.match(spec, /^src\/(?:[a-z0-9-]+\/)+[a-z0-9-]+(?:\.[a-z0-9-]+)*\.postgres\.spec\.ts$/);
       const backend = join(root, 'backend');
       assert.ok(existsSync(join(backend, spec)), 'Named local PostgreSQL spec must exist');
-      return run(process.execPath, [join(root, 'node_modules/vitest/vitest.mjs'), 'run', spec], {
+      return run(process.execPath, [join(root, 'node_modules/vitest/vitest.mjs'), 'run', spec,
+        ...(testNamePattern ? ['--testNamePattern', testNamePattern] : [])], {
         ...runtime, TROVAN6_TEST_DATABASE_URL: runtime.DATABASE_URL, TROVAN6_TEST_REDIS_URL: runtime.REDIS_URL,
       }, undefined, backend);
     }
@@ -194,6 +210,11 @@ async function runIsolated(callback, road) {
       for (const child of children.reverse()) await stop(child);
     }
     finally {
+      if (retainedPg) {
+        assert.match(retainedPg, /^[a-f0-9]{64}$/);
+        assert.equal(docker(['stop', retainedPg]), retainedPg);
+        assert.equal(docker(['inspect', '--format', '{{.State.Running}}', retainedPg]), 'false');
+      }
       if (pgStartAttempted) {
         const status = () => spawnSync(pgCommand('pg_ctl'), ['-D', pgData, 'status'], {
           env: clean, cwd: work, stdio: 'ignore', timeout: 5000,
@@ -204,7 +225,8 @@ async function runIsolated(callback, road) {
         if (status() !== 3) throw new Error('PostgreSQL shutdown not verified; preserved only this run at ' + scratch + ' and ' + socketDir);
       }
       // Only directories returned by this invocation of mkdtemp, never caller-supplied paths.
-      rmSync(socketDir, { recursive: true }); rmSync(scratch, { recursive: true });
+      if (process.env.FLEET_RETAIN_FIXTURES === '1') console.log('Retained local fixture:', scratch, socketDir);
+      else { rmSync(socketDir, { recursive: true }); rmSync(scratch, { recursive: true }); }
     }
   }
 }

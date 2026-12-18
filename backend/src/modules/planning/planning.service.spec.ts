@@ -240,6 +240,8 @@ describe('PlanningService', () => {
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
     jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
     routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    jobs.items[0].signaturePolicy = { id: 'signed', delivery: true };
+    routePlans.items[0].metrics.signatureInputs = { 'job-1': { id: 'signed', delivery: 'stop-1' } };
     routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
@@ -251,6 +253,7 @@ describe('PlanningService', () => {
 
     const service = createPlanningService(routePlans, routePlanGroups, routePlanStops, jobs, jobStops, vehicles, drivers, depots, routes, routeRunStops, routeAssignments);
     const result = await service.publish('plan-1', { userId: 'user-1', organizationId: 'org-1' });
+    expect(routeRunStops.items[0].proofRequired).toBe(true);
 
     expect(result.routePlan.status).toBe('PUBLISHED');
     expect(result.routeRuns).toHaveLength(1);
@@ -281,6 +284,8 @@ describe('PlanningService', () => {
     const plan = { id: 'plan-cargo', organizationId: 'org-1', serviceDate: '2030-01-01', status: 'READY', warnings: [verifiedRoadNetworkWarning],
       metrics: {cargoInputs: solvedCargoInputs([job]), vehicleShifts: testedShift('van', 'driver', '2030-01-01')}, publishDecisions: [{blockerCode: 'CARGO_CONFIRMATION_REQUIRED',
         decision: 'accepted_risk', jobId: job.id}] };
+    Object.assign(job, { signaturePolicy: { id: 'optional', delivery: false } });
+    Object.assign(plan.metrics, { signatureInputs: { [job.id]: { id: 'optional', delivery: 'js' } } });
     const jobs = createRepo([{...job, cargoConfirmation: null}]);
     const routes = createRepo();
     const service = createPlanningService(createRepo([plan]), createRepo([{id: 'lane', routePlanId: plan.id,
@@ -294,6 +299,10 @@ describe('PlanningService', () => {
     jobs.items[0] = job;
     expect((await service.getPublishReadiness(plan.id, actor)).ready).toBe(true);
     const read = jobs.find.getMockImplementation();
+    jobs.find.mockImplementation(async (options: any) => options.lock
+      ? [{ ...job, signaturePolicy: { id: 'changed', delivery: true } }] : read(options));
+    await expect(service.publish(plan.id, actor)).rejects.toThrow(/review stop signatures/i);
+    expect(routes.save).not.toHaveBeenCalled();
     jobs.find.mockImplementation(async (options: any) => options.lock
       ? [confirmedTestJob(job.id, 'org-1', {...job, quantity: 2})] : read(options));
     await expect(service.publish(plan.id, actor)).rejects.toMatchObject({ response: { code: 'CARGO_REOPTIMIZATION_REQUIRED' } });
@@ -428,6 +437,8 @@ describe('PlanningService', () => {
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
     jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
     routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    jobs.items[0].signaturePolicy = { id: 'optional', delivery: false };
+    routePlans.items[0].metrics.signatureInputs = { 'job-1': { id: 'optional', delivery: 'stop-1' } };
     routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
@@ -525,6 +536,8 @@ describe('PlanningService', () => {
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 32, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 60, palletWeightLb: 500, stackable: false } } }]);
     jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
     routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    jobs.items[0].signaturePolicy = { id: 'optional', delivery: false };
+    routePlans.items[0].metrics.signatureInputs = { 'job-1': { id: 'optional', delivery: 'stop-1' } };
     routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
@@ -563,6 +576,8 @@ describe('PlanningService', () => {
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'Glass Co', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: false } } }]);
     jobs.items[0] = confirmedTestJob('job-1', 'org-1', jobs.items[0]);
     routePlans.items[0].metrics.cargoInputs = solvedCargoInputs(jobs.items);
+    jobs.items[0].signaturePolicy = { id: 'optional', delivery: false };
+    routePlans.items[0].metrics.signatureInputs = { 'job-1': { id: 'optional', delivery: 'stop-1' } };
     routePlans.items[0].metrics.vehicleShifts = testedShift();
     const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);

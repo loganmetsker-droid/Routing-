@@ -55,21 +55,24 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     const vehicle = options.vehicleId ? await db.getRepository(Vehicle).findOneByOrFail({id:options.vehicleId, organizationId})
       : await db.getRepository(Vehicle).save({ organizationId,
       make: 'Synthetic', model: 'Van', year: 2026, licensePlate: randomUUID().slice(0, 12) });
+    const sourceStop = randomUUID();
     const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organizationId),
+      signaturePolicy: { id: 'optional', delivery: false },
       customerName: 'Synthetic planned job', status: 'pending',
-      pickupAddress: '100 Test Street', deliveryAddress: '200 Test Street',
+      pickupAddress: '', deliveryAddress: '200 Test Street',
       timeWindowStart: new Date('2030-01-01T10:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T11:00:00Z') });
     const plan = await db.getRepository(RoutePlan).save({ organizationId,
       serviceDate: '2030-01-01', status: 'READY', objective: 'distance', warnings: [warning],
-      metrics: { cargoInputs: testCargoInputs([job.id], organizationId), vehicleShifts: {
+      metrics: { signatureInputs: { [job.id]: { id: 'optional', delivery: sourceStop } },
+        cargoInputs: testCargoInputs([job.id], organizationId), vehicleShifts: {
         [vehicle.id]: {vehicleId: vehicle.id, driverId: options.driverId ?? null, shiftId: null, serviceTimezone: 'UTC', durationSeconds: 3600,
           start: '2030-01-01T08:00:00.000Z', end: '2030-01-01T16:00:00.000Z'},
       } } });
     const group = await db.getRepository(RoutePlanGroup).save({ routePlanId: plan.id,
       groupIndex: 1, label: 'Synthetic route', vehicleId: vehicle.id, driverId: options.driverId ?? null, totalDurationMinutes: 60 });
     const stop = await db.getRepository(RoutePlanStop).save({ routePlanId: plan.id,
-      routePlanGroupId: group.id, jobId: job.id, jobStopId: randomUUID(), stopSequence: 1 });
+      routePlanGroupId: group.id, jobId: job.id, jobStopId: sourceStop, stopSequence: 1 });
     const service = new PlanningService(
       db.getRepository(RoutePlan), db.getRepository(RoutePlanGroup), db.getRepository(RoutePlanStop),
       db.getRepository(Job), {} as any, db.getRepository(Vehicle), {} as any, {} as any,

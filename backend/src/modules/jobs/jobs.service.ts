@@ -43,6 +43,7 @@ import { AccessCodeCryptoService, maskJobAccessCode } from '../../common/securit
 import { Organization } from '../organizations/entities/organization.entity';
 import { assertOrganizationServiceActive } from '../organizations/service-access';
 import { AuditLog } from '../../common/audit/audit-log.entity';
+import { randomUUID } from 'node:crypto';
 import { FleetCargoProfile } from './entities/fleet-cargo-profile.entity';
 import { cleanCargoLoad, hasConfirmedCargo, makeCargoConfirmation, measuredCargo, measuredManifest } from './cargo-confirmation';
 
@@ -389,6 +390,36 @@ export class JobsService {
     });
   }
 
+  async setSignaturePolicy(id: string, body: Record<string, unknown>, actor?: Actor) {
+    const { organizationId, actorId } = this.cargoActor(actor, ['OWNER', 'ADMIN', 'DISPATCHER']);
+    if (!body || !Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 1 ||
+        typeof body.delivery !== 'boolean' ||
+        Object.keys(body).some(key => !['expectedRevision', 'delivery', 'pickup'].includes(key))) {
+      throw new BadRequestException('Choose whether a signature is required at each stop.');
+    }
+    const { delivery, pickup } = body;
+    return this.withActiveJobWrite(organizationId, async manager => {
+      const job = await this.findJobForWrite(manager, id, organizationId);
+      if (job.revision !== body.expectedRevision || job.assignedRouteId ||
+          ![JobStatus.PENDING, JobStatus.UNSCHEDULED].includes(job.status)) {
+        throw new ConflictException('Refresh and review the unassigned job before changing signatures.');
+      }
+      if (job.pickupAddress ? typeof pickup !== 'boolean' : pickup !== undefined) {
+        throw new BadRequestException('The signature choices must match the stops on this job.');
+      }
+      const previousValue = job.signaturePolicy ?? null;
+      if (previousValue?.delivery === delivery && previousValue.pickup === pickup) return this.withRoutingReadiness(job);
+      job.signaturePolicy = { id: randomUUID(), delivery, ...(typeof pickup === 'boolean' ? { pickup } : {}) };
+      const saved = await manager.getRepository(Job).save(job);
+      await manager.getRepository(AuditLog).insert({
+        organizationId, actorId, actorType: 'user', entityType: 'job', entityId: id, source: 'fleet',
+        action: 'job.signature-policy.confirmed', previousValue,
+        newValue: { ...saved.signaturePolicy, revision: saved.revision },
+      });
+      return this.withRoutingReadiness(saved);
+    });
+  }
+
   async confirmCargo(id: string, body: Record<string, unknown>, actor?: Actor) {
     const { organizationId, actorId } = this.cargoActor(actor, ['OWNER','ADMIN','DISPATCHER']);
     const source = body?.source;
@@ -578,6 +609,7 @@ export class JobsService {
       timeWindowEnd,
       routingRequirements,
       cargoConfirmation: null,
+      signaturePolicy: null,
       status: this.normalizeLifecycleStatus(createJobDto.status || JobStatus.PENDING),
       priority: createJobDto.priority || JobPriority.NORMAL,
     });
@@ -708,6 +740,7 @@ export class JobsService {
   }
 
   async update(id: string, updateJobDto: UpdateJobDto, actor?: Actor): Promise<Job> {
+    if ('signaturePolicy' in updateJobDto) throw new BadRequestException('Use the signature policy action.');
     if ('cargoConfirmation' in updateJobDto || 'cargoVerified' in updateJobDto) {
       throw new BadRequestException('Use the cargo confirmation action.');
     }
@@ -905,6 +938,9 @@ export class JobsService {
         throw new ConflictException('Save the cargo edit and confirm it before operational assignment.');
       }
       this.assertGenericJobRouteIntegrity(current, safeUpdateDto);
+      const addressChanged =
+        (safeUpdateDto.pickupAddress !== undefined && safeUpdateDto.pickupAddress !== current.pickupAddress) ||
+        (safeUpdateDto.deliveryAddress !== undefined && safeUpdateDto.deliveryAddress !== current.deliveryAddress);
       if (safeUpdateDto.status) {
         safeUpdateDto.status = this.ensureValidStatusTransition(current.status, safeUpdateDto.status);
       }
@@ -917,7 +953,7 @@ export class JobsService {
         const result = await manager.getRepository(Job)
           .createQueryBuilder()
           .update(Job)
-          .set(safeUpdateDto as any)
+          .set({ ...safeUpdateDto, ...(addressChanged ? { signaturePolicy: null } : {}) } as any)
           .where('id = :id', { id })
           .andWhere('organization_id = :organizationId', scope)
           .andWhere('status IN (:...editableStatuses)', {
@@ -936,6 +972,7 @@ export class JobsService {
         return { savedJob, previousStatus };
       }
       Object.assign(current, safeUpdateDto);
+      if (addressChanged) current.signaturePolicy = null;
       const savedJob = await manager.getRepository(Job).save(current);
       await this.stageJobWebhook(manager, savedJob, 'job.updated');
       return { savedJob, previousStatus };

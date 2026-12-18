@@ -73,6 +73,8 @@ import {
 } from './reroute-impact';
 import { validateRerouteActionPayload } from './reroute-action-validation';
 import { requireSolvedCargo, solvedCargoInputs } from './operational-cargo';
+import { signatureInputs, signatureMismatch, transferSignatureInput } from '../jobs/signature-policy';
+import { JobStop } from '../jobs/entities/job-stop.entity';
 import { assertSplitRouteConsistency, splitRouteJobIds } from './split-route';
 import { resolveAuthenticatedOverrideIdentity, validateRerouteOverride } from './reroute-override';
 import {
@@ -428,7 +430,36 @@ export class DispatchService {
       const jobsById = new Map(jobs.map((job) => [job.id, job]));
       for (const route of routes) {
         requireSolvedCargo(route.jobIds.map((id) => jobsById.get(id)!), route.routeData?.cargoInputs);
+        // The legacy optimizer represents one delivery per job. Never flatten a pickup
+        // and delivery into one stop or publish without the decision seen by the solver.
+        const solved = route.routeData?.solvedSignatureIds as Record<string, string | null> | undefined;
+        const ordered = route.jobIds.map(id => jobsById.get(id)!);
+        if (ordered.some(j => j.pickupAddress || !j.signaturePolicy?.id ||
+            typeof j.signaturePolicy.delivery !== 'boolean' || j.signaturePolicy.pickup !== undefined ||
+            j.signaturePolicy.id !== solved?.[j.id])) {
+          throw new BadRequestException('SIGNATURE_REVIEW_REQUIRED: Review signatures in Jobs and solve in Planning.');
+        }
+        const sources = manager.getRepository(JobStop);
+        const existing = await sources.find({ where: { organizationId, jobId: In(route.jobIds) },
+          lock: { mode: 'pessimistic_read' } });
+        const byJob = new Map<string, JobStop[]>();
+        for (const source of existing) byJob.set(source.jobId, [...(byJob.get(source.jobId) ?? []), source]);
+        for (const job of ordered) {
+          if (!byJob.has(job.id)) byJob.set(job.id, [await sources.save(sources.create({
+            organizationId, jobId: job.id, stopOrder: 1, stopType: 'DROPOFF', address: job.deliveryAddress,
+            location: job.deliveryLocation, timeWindowStart: job.timeWindowStart, timeWindowEnd: job.timeWindowEnd,
+            serviceDurationMinutes: Math.max(10, Math.round(Number(job.estimatedDuration)) || 15),
+            notes: job.specialInstructions || job.notes || null,
+          }))]);
+        }
+        const inputs = signatureInputs(ordered, byJob);
+        if (ordered.some(j => !inputs[j.id])) throw new BadRequestException('SIGNATURE_REVIEW_REQUIRED');
+        route.routeData = { ...route.routeData, signatureInputs: inputs };
         const savedRoute = await manager.getRepository(Route).save(route);
+        await manager.getRepository(RouteRunStop).save(ordered.map((job, index) => ({
+          organizationId, routeId: savedRoute.id, jobId: job.id, jobStopId: inputs[job.id].delivery,
+          stopSequence: index + 1, status: 'PENDING' as const, proofRequired: job.signaturePolicy!.delivery,
+        })));
         await this.seedPublishedRouteVersion(savedRoute, actor, manager);
         const claim = await manager.getRepository(Job).createQueryBuilder()
           .update()
@@ -826,6 +857,8 @@ export class DispatchService {
   ): RouteInfo {
     const start = this.getVehicleCoordinates(vehicle);
     return {
+      solvedSignatureIds: Object.fromEntries(route.ordered_stops.map(({ stop_id }) =>
+        [stop_id, jobsById.get(stop_id)?.signaturePolicy?.id ?? null])),
       cargoInputs: solvedCargoInputs(route.ordered_stops.flatMap((stop) => {
         const job = jobsById.get(stop.stop_id);
         return job ? [job] : [];
@@ -983,6 +1016,7 @@ export class DispatchService {
         success: true,
         route: mapped.route,
         cargoInputs: mapped.cargoInputs,
+        solvedSignatureIds: mapped.solvedSignatureIds,
         total_distance_km: mapped.total_distance_km,
         total_duration_minutes: mapped.total_duration_minutes,
         num_jobs: mapped.num_jobs,
@@ -1251,6 +1285,7 @@ export class DispatchService {
           success: true,
           route: routeInfo.route,
           cargoInputs: routeInfo.cargoInputs,
+          solvedSignatureIds: routeInfo.solvedSignatureIds,
           total_distance_km: routeInfo.total_distance_km,
           total_duration_minutes: routeInfo.total_duration_minutes,
           num_jobs: routeInfo.num_jobs,
@@ -1826,7 +1861,10 @@ export class DispatchService {
       ].includes(job.status))) {
         throw new BadRequestException('ROUTE_JOB_STATUS_CHANGED');
       }
-      await this.requireOperationalCargo(manager, route, currentJobs, snapshotRouteData.cargoInputs);
+      const activeStops = await this.requireOperationalCargo(manager, route, currentJobs, snapshotRouteData.cargoInputs);
+      if (currentJobs.some(job => signatureMismatch(job, snapshotRouteData.signatureInputs, activeStops))) {
+        throw new BadRequestException('SIGNATURE_REVIEW_REQUIRED: Review signatures in Jobs and solve in Planning.');
+      }
       if (nextJobIds.length > 0) {
         const claimed = await manager.getRepository(Job).createQueryBuilder()
           .update()
@@ -1933,15 +1971,19 @@ export class DispatchService {
     // Historical skipped stops are not current cargo. An outstanding stop that
     // is absent from the job manifest must not slip past the legacy start API.
     const activeStops = await manager.getRepository(RouteRunStop).find({
-      select: { jobId: true }, where: { routeId: route.id, organizationId: route.organizationId,
+      select: { jobId: true, jobStopId: true, proofRequired: true }, where: { routeId: route.id, organizationId: route.organizationId,
         status: In(['PENDING', 'DISPATCHED', 'ARRIVED']) },
     });
+    if (jobs.some(job => signatureMismatch(job, route.routeData?.signatureInputs, activeStops))) {
+      throw new BadRequestException('SIGNATURE_REVIEW_REQUIRED: Review stop signatures and replan.');
+    }
     // A draft may still be assembling its stops, but the start transition
     // must see every manifest job. A removed job's historical stop cannot count.
     const activeJobs = new Set(activeStops.map(stop => stop.jobId));
     if (activeStops.some(stop => !manifest.has(stop.jobId)) || (starting && activeJobs.size !== manifest.size)) {
       throw new BadRequestException('ROUTE_STOP_JOB_SET_CHANGED: Review the active stop manifest before dispatch.');
     }
+    return activeStops;
   }
 
   private async lockRouteJobsForMutation(
@@ -2874,6 +2916,9 @@ export class DispatchService {
         const beforeTarget = this.buildRouteSnapshot(lockedTarget);
         await this.ensurePlanningDraftVersion(lockedSource, actor, 'move_stop_to_route', manager);
         await this.ensurePlanningDraftVersion(lockedTarget, actor, 'move_stop_to_route', manager);
+        if (lockedSource.routeData && lockedTarget.routeData) {
+          transferSignatureInput(lockedSource.routeData, lockedTarget.routeData, payload.jobId);
+        }
         const updatedSourceRoute = await this.applyJobOrderToRoute(
           lockedSource, nextSourceOrder, undefined, sourceResponse, sourcePolyline, manager);
         const updatedTargetRoute = await this.applyJobOrderToRoute(
@@ -3243,6 +3288,10 @@ export class DispatchService {
     const childStops = await this.lockFutureRerouteStops(manager, route, childJobIds);
     const { route_version: _parentVersion, pending_reroute_request_id: _parentRequest,
       ...childRouteData } = route.routeData || {};
+    if (route.routeData?.signatureInputs) {
+      childRouteData.signatureInputs = {};
+      for (const id of childJobIds) transferSignatureInput(route.routeData, childRouteData, id);
+    }
 
     if (payload.childVehicleId) {
       const childVehicle = await manager.getRepository(Vehicle).findOne({
@@ -3827,6 +3876,10 @@ export class DispatchService {
         new Set([...(targetRoute.jobIds || []), effectivePayload.jobId]),
       );
       targetRoute.jobCount = targetRoute.jobIds.length;
+      if (route.routeData) {
+        targetRoute.routeData ??= {};
+        transferSignatureInput(route.routeData, targetRoute.routeData, effectivePayload.jobId);
+      }
       targetRoute.routeData = {
         ...(targetRoute.routeData || {}),
         data_quality: preserveDegradedOrSimulatedQuality(

@@ -57,6 +57,7 @@ import { AccessCodeCryptoService } from '../../common/security/access-code-crypt
 import { NoticeServiceVersionChangedError, PublicTrackingLifetimeService, TimedNoticeIneligibleError } from './services/public-tracking-lifetime.service';
 import { assertRouteOperationallyVerified, hasVerifiedRoadNetworkRouteEvidence } from './route-quality';
 import { cargoBlocker } from './operational-cargo';
+import { signatureMismatch } from '../jobs/signature-policy';
 import { hasDrawableSignature } from './signature-proof';
 import { reconcileRouteCompletion } from './route-completion';
 import { PROOF_UPLOAD_OPTIONS } from '../../common/files/proof-upload-options';
@@ -850,6 +851,10 @@ export class RouteRunsService {
       const cargo = cargoBlocker(job && job.organizationId === route.organizationId ? job : undefined,
         route.routeData?.cargoInputs);
       if (cargo) blockers.push({ ...cargo, jobId: id, severity: 'blocking', routeId });
+      if (job && signatureMismatch(job, route.routeData?.signatureInputs, stops.filter(s => this.isOutstandingStop(s)))) {
+        blockers.push({ code: 'SIGNATURE_REVIEW_REQUIRED', jobId: id, severity: 'blocking', routeId,
+          message: 'Stop signatures changed. Review the job and replan before dispatch.' });
+      }
     }
 
     exceptions

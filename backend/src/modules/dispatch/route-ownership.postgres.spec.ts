@@ -24,6 +24,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
   let db: DataSource; let app: INestApplication; let entities: any[];
   let Route: any; let Vehicle: any; let Driver: any; let Shift: any; let Job: any; let Customer: any;
   let Version: any; let Event: any; let Reroute: any; let Stop: any; let StopOutcome: any; let Proof: any;
+  let SourceStop: any;
   let Session: any; let User: any; let Membership: any; let DispatchService: any;
   let Organization: any; let Access: any; let optimizationJobs: any;
   const verifiedRouteData = {
@@ -63,6 +64,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     Event = compiled('modules/dispatch/entities/dispatch-event.entity.js').DispatchEvent;
     Reroute = compiled('modules/dispatch/entities/reroute-request.entity.js').RerouteRequest;
     Stop = compiled('modules/dispatch/entities/route-run-stop.entity.js').RouteRunStop;
+    SourceStop = compiled('modules/jobs/entities/job-stop.entity.js').JobStop;
     StopOutcome = compiled('modules/dispatch/entities/stop-event.entity.js').StopEvent;
     Proof = compiled('modules/dispatch/entities/proof-artifact.entity.js').ProofArtifact;
     User = compiled('modules/organizations/entities/app-user.entity.js').AppUser;
@@ -72,7 +74,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     optimizationJobs = new (compiled('modules/dispatch/services/optimization-job-lifecycle.service.js').OptimizationJobLifecycleService)();
     Organization = compiled('modules/organizations/entities/organization.entity.js').Organization;
     Access = compiled('modules/organizations/entities/organization-service-access.entity.js').OrganizationServiceAccess;
-    entities = [Route, Vehicle, Driver, Shift, Job, Customer, Version, Event, Reroute, Stop,
+    entities = [Route, Vehicle, Driver, Shift, Job, Customer, Version, Event, Reroute, Stop, SourceStop,
       StopOutcome, Proof, User, Session, Membership, Organization, Access];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query('CREATE SCHEMA IF NOT EXISTS trovan6_route_ownership');
@@ -475,6 +477,11 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
       .toMatchObject({ status: 'pending', assignedRouteId: null });
 
     await access.update({ organizationId: f.own.organizationId }, { status: 'active', version: 2 });
+    await expect((service() as any).persistOptimizedRoutes([candidate], f.own.organizationId, f.own))
+      .rejects.toThrow('SIGNATURE_REVIEW_REQUIRED');
+    const policy = { id: randomUUID(), delivery: true };
+    await db.getRepository(Job).update(f.ownJob.id, { pickupAddress: '', signaturePolicy: policy });
+    candidate.routeData = { ...candidate.routeData, solvedSignatureIds: { [f.ownJob.id]: policy.id } };
     const [published] = await (service() as any).persistOptimizedRoutes([candidate], f.own.organizationId, f.own);
     const fresh = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     try {
@@ -483,6 +490,8 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
       expect(await fresh.getRepository(Job).findOneByOrFail({ id: f.ownJob.id }))
         .toMatchObject({ status: 'assigned', assignedRouteId: published.id });
       expect(await fresh.getRepository(Version).countBy({ routeId: published.id })).toBe(1);
+      expect(await fresh.getRepository(Stop).findBy({ routeId: published.id }))
+        .toEqual([expect.objectContaining({ jobId: f.ownJob.id, proofRequired: true })]);
     } finally { await fresh.destroy(); }
   });
 

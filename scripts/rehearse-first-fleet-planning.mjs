@@ -174,6 +174,21 @@ export async function runPlanningJourney(stack, road) {
     assert.ok(pending.every(j => j.cargoVerified === false));
     const page = reader.page;
     const captureDir = process.env.FLEET_EVIDENCE_DIR && mkdtempSync(join(process.env.FLEET_EVIDENCE_DIR,'cargo-'));
+    const chooseSignature = async (id, required) => {
+      const before = (await ok('GET', 'jobs/' + id)).job;
+      assert.equal(before.signaturePolicy ?? null, null);
+      const malformed = await call('POST', 'jobs/' + id + '/signature-policy',
+        { expectedRevision: before.revision, delivery: 'false' });
+      assert.equal(malformed.status, 400);
+      const section = page.getByRole('region', { name: 'Stop signatures' });
+      await section.getByLabel('Delivery signature').selectOption(String(required));
+      await section.getByRole('button', { name: 'Save signature requirements' }).press('Enter');
+      await expect(section.getByRole('status')).toContainText('Signature requirements verified.');
+      if (captureDir) await section.screenshot({path: join(captureDir, 'signature-' + required + '.png')});
+      const changed = await call('POST', 'jobs/' + id + '/signature-policy',
+        { expectedRevision: before.revision, delivery: !required });
+      assert.equal(changed.status, 409);
+    };
     await page.getByRole('button', {name:'View job ' + ids[0],exact:true}).first().click();
     const panel = page.getByRole('region',{name:'Cargo confirmation'});
     await panel.getByRole('button',{name:'Enter measured cargo'}).click();
@@ -188,6 +203,7 @@ export async function runPlanningJourney(stack, road) {
     await panel.getByRole('button',{name:'Confirm measured cargo'}).press('Enter');
     await expect(panel).toContainText('Confirmed cargo was read back from Jobs');
     if (captureDir) await panel.screenshot({path:join(captureDir,'confirmed-measured.png'),animations:'disabled'});
+    await chooseSignature(ids[0], true);
     await page.keyboard.press('Escape');
     await page.getByRole('button',{name:'View job '+ids[1],exact:true}).first().click();
     await panel.getByRole('button',{name:'Use an approved fleet profile'}).click();
@@ -203,6 +219,7 @@ export async function runPlanningJourney(stack, road) {
     await panel.getByRole('button',{name:'Confirm cargo from profile'}).press('Enter');
     await expect(panel).toContainText('Confirmed cargo was read back from Jobs');
     if (captureDir) await panel.screenshot({path:join(captureDir,'confirmed-profile.png'),animations:'disabled'});
+    await chooseSignature(ids[1], false);
     await page.keyboard.press('Escape');
     assert.equal((await call('POST',confirm,decision)).status,409);
     const fresh = await signIn(browser,stack);
@@ -211,10 +228,12 @@ export async function runPlanningJourney(stack, road) {
       for (const id of ids) {
         const row = await request(fresh.page,stack.api,'GET','jobs/'+id);
         assert.equal(row.status,200); assert.equal(row.data.job.cargoVerified,true);
+        assert.equal(row.data.job.signaturePolicy.delivery, id === ids[0]);
         assert.equal(row.data.job.assignedRouteId ?? null,null);
       }
     } finally { await fresh.context.close(); }
     assert.equal(stack.checkDb("SELECT count(*) FROM audit_logs WHERE action='cargo.confirmed'"),'2');
+    assert.equal(stack.checkDb("SELECT count(*) FROM audit_logs WHERE action='job.signature-policy.confirmed' AND actor_id IS NOT NULL"),'2');
     console.log('PASS unconfirmed imports stayed draft-only; measured cargo confirmed by keyboard, fleet profile applied separately, stale retry rejected and both decisions read back after a new sign-in.');
     let view = readCollection(await ok('POST', 'route-plans/generate-draft', input), 'groups');
     assertPlan(view, ids, reader.organizationId);
@@ -283,12 +302,14 @@ export async function runPlanningJourney(stack, road) {
       previousEta = eta;
     }
     console.log('PASS canonical planning API returned verified road-network evidence for the imported jobs; published, dispatched and started one matching driver route.');
+    const early = await call('POST', 'route-runs/' + id + '/complete', {});
+    assert.ok([400, 409].includes(early.status), 'Route cannot be closed before service');
     await reader.context.close();
     const receipts = [];
     for (const stop of ordered) {
-      assert.equal(typeof stop.proofRequired, 'boolean');
+      assert.equal(stop.proofRequired, stop.jobId === ids[0]);
       const receipt = await proveDriverStop(stack, browser, { route: id, job: uuid(stop.jobId), stop: uuid(stop.id),
-        signatureRequired: stop.proofRequired, checkGlassRule: false });
+        signatureRequired: stop.jobId === ids[0], checkGlassRule: false });
       receipts.push({ ...receipt, plannedArrival: stop.plannedArrival });
       console.log('SAME_JOB_RECEIPT ' + JSON.stringify(receipts.at(-1)));
     }
@@ -305,6 +326,13 @@ export async function runPlanningJourney(stack, road) {
     assert.equal(closed.routeRun.status, 'completed');
     assert.ok(Date.parse(closed.routeRun.completedAt) >= actual);
     sameIds(closed.routeRun.jobIds, ids);
+    for (const { jobId, stopId } of receipts) {
+      const stop = closed.stops.find(s => s.id === stopId && s.jobId === jobId);
+      assert.equal(stop.status, 'SERVICED');
+      assert.equal(stop.proofRequired, jobId === ids[0]);
+      assert.deepEqual(closed.proofArtifacts.filter(p => p.routeRunStopId === stopId).map(p => p.type).sort(),
+        jobId === ids[0] ? ['BOL', 'DOCUMENT', 'SIGNATURE'] : ['BOL', 'DOCUMENT']);
+    }
     for (const jobId of ids) {
       const result = await signedApi(after.page, stack.api, 'jobs/' + jobId);
       assert.equal(result.job.id, jobId);
@@ -313,6 +341,23 @@ export async function runPlanningJourney(stack, road) {
     }
     await after.context.close();
     console.log('PASS route closure and both original completed jobs read back in a new dispatcher session.');
+    // As in the shared-browser rehearsal, local-config creates new accounts in
+    // "default". Reserve A's slug first, without changing jobs or memberships.
+    assert.equal(stack.checkDb("WITH renamed AS (UPDATE organizations SET slug='signature-fleet-a' WHERE id='" +
+      uuid(reader.organizationId) + "' AND slug='default' RETURNING id) SELECT count(*) FROM renamed"), '1');
+    await stack.useActor('secondOwner');
+    const foreign = await signIn(browser, { ...stack, ownerEmail: stack.secondOwnerEmail });
+    try {
+      assert.notEqual(foreign.organizationId, reader.organizationId);
+      for (const jobId of ids) {
+        const rejected = await request(foreign.page, stack.api, 'POST', 'jobs/' + jobId + '/signature-policy',
+          { expectedRevision: 1, delivery: false });
+        assert.equal(rejected.status, 404);
+      }
+      assert.equal((await request(foreign.page, stack.api, 'GET', 'route-runs/' + id)).status, 404);
+      assert.equal(stack.checkDb("SELECT count(*) FROM audit_logs WHERE action='job.signature-policy.confirmed'"), '2');
+      console.log('PASS independent fleet could neither read the route nor change either signature requirement.');
+    } finally { await foreign.context.close(); }
     if (process.env.FLEET_EVIDENCE_DIR) {
       const dir = mkdtempSync(join(process.env.FLEET_EVIDENCE_DIR, 'same-job-'));
       writeFileSync(join(dir, 'receipts.json'), JSON.stringify({source:'unchanged-customer-download', serviceDay,
