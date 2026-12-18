@@ -3,6 +3,7 @@
     "deploymentEnabled": {
       "product/fleet-desk-refresh": false,
       "review/fleet-desk-paid": false,
+      "review/jobs-driver-browser-20261218": false,
       "release/first-fleet-polished-20261208": false
     }
   },

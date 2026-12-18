@@ -730,6 +730,12 @@ export default function JobsPageEnhancedV2() {
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const [inspectedJobId, setInspectedJobId] = useState<string | null>(null);
+  function openJobDetails(id: string, trigger: HTMLElement) {
+    // WebKit doesn't focus clicked buttons. Give Dialog the right return target
+    // before it takes focus, without scrolling the operator's queue.
+    trigger.focus({ preventScroll: true });
+    setInspectedJobId(id);
+  }
   const [activeMobileLane, setActiveMobileLane] = useState<OperationalJobLane>('needs');
   const mobileLaneRefs = useRef<Record<OperationalJobLane, HTMLButtonElement | null>>({
     needs: null,
@@ -1341,7 +1347,7 @@ export default function JobsPageEnhancedV2() {
                       : route?.driverId ? 'Driver name unavailable'
                       : route ? 'On route · Driver not assigned' : 'Driver details unavailable';
                     return <article key={job.id} className="jobs-board-card" data-selected={selectedJobIds.includes(job.id)}>
-                      <button className="jobs-card-open" aria-label={`View job ${job.id}`} onClick={() => setInspectedJobId(job.id)}>
+                      <button className="jobs-card-open" aria-label={`View job ${job.id}`} onClick={(event) => openJobDetails(job.id, event.currentTarget)}>
                         <h3>{job.customerName || 'Customer not specified'}</h3>
                         <p className="jobs-card-address">{job.deliveryAddress || 'Delivery address pending'}</p>
                         {lane.id !== 'assigned' && <span className={`jobs-card-status ${lane.id}`}>{lane.id === 'ready' ? '✓ Ready for planning' : jobAttentionLabel(job)}</span>}
@@ -1458,12 +1464,12 @@ export default function JobsPageEnhancedV2() {
                   selected={job.id ? selectedJobIds.includes(job.id) : false}
                   tabIndex={0}
                   aria-label={`View job ${job.id || 'job'}`}
-                  onClick={() => job.id && setInspectedJobId(job.id)}
+                  onClick={(event) => job.id && openJobDetails(job.id, event.currentTarget)}
                   onKeyDown={(event) => {
                     if (event.target !== event.currentTarget) return;
                     if ((event.key === 'Enter' || event.key === ' ') && job.id) {
                       event.preventDefault();
-                      setInspectedJobId(job.id);
+                      openJobDetails(job.id, event.currentTarget);
                     }
                   }}
                   sx={{
@@ -1555,7 +1561,7 @@ export default function JobsPageEnhancedV2() {
                       onClick={(event) => {
                         event.stopPropagation();
                         if (!job.id) return;
-                        setInspectedJobId(job.id);
+                        openJobDetails(job.id, event.currentTarget);
                       }}
                     >
                       <MoreHoriz fontSize="small" />
