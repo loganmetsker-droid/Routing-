@@ -51,13 +51,19 @@ async function expectNoHorizontalOverflow(page: Page) {
 test.describe('driver document location policy', () => {
   test.use({ serviceWorkers: 'block', geolocation: { latitude: 39.1, longitude: -94.6 } });
   for (const granted of [true, false]) {
-    test(`explicit location sharing with browser permission ${granted ? 'allowed' : 'denied'}`, async ({ page, context, baseURL }) => {
+    test(`explicit location sharing with browser permission ${granted ? 'allowed' : 'denied'}`, async ({ page, context, baseURL, browserName }) => {
       test.skip(!baseURL || !['127.0.0.1', 'localhost'].includes(new URL(baseURL).hostname) || !!authToken,
         'Synthetic permissions are local only');
       await page.setViewportSize(granted ? { width: 390, height: 844 } : { width: 1280, height: 850 });
       await context.grantPermissions(granted ? ['geolocation'] : [], { origin: baseURL });
       const { default: worker } = await import('../workers/customer.mjs');
       const policy = readFileSync('frontend/public/_headers', 'utf8').match(/^  Permissions-Policy: (.+)$/m)![1];
+      const documentPolicies = new Map<string, string | undefined>();
+      page.on('response', response => {
+        if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) {
+          documentPolicies.set(new URL(response.url()).pathname, response.headers()['permissions-policy']);
+        }
+      });
       // Pass the compiled local HTML through the real edge handler, never contact a hosted Worker.
       await page.route('**/driver**', async route => {
         if (!route.request().isNavigationRequest()) return route.continue();
@@ -70,21 +76,28 @@ test.describe('driver document location policy', () => {
         });
         await route.fulfill({ response: local, headers: { ...local.headers(), ...Object.fromEntries(result.headers) } });
       });
-      const permitted = () => page.evaluate(() => (document as Document & {
-        featurePolicy: { allowsFeature(feature: string): boolean };
-      }).featurePolicy.allowsFeature('geolocation'));
+      async function expectLocationPolicy(allowed: boolean) {
+        const header = documentPolicies.get(new URL(page.url()).pathname);
+        expect(header).toBe(allowed ? policy.replace('geolocation=()', 'geolocation=(self)') : policy);
+        // WebKit lacks Chromium's introspection API. Both engines must also
+        // exercise the real permission outcome through the Location button.
+        const effective = await page.evaluate(() => (document as Document & {
+          featurePolicy?: { allowsFeature(feature: string): boolean };
+        }).featurePolicy?.allowsFeature('geolocation'));
+        if (browserName === 'chromium' || effective !== undefined) expect(effective).toBe(allowed);
+      }
       await gotoReady(page, '/driver');
-      expect(await permitted()).toBe(false);
+      await expectLocationPolicy(false);
       await page.getByRole('link', { name: /start stop flow/i }).first().click();
       const share = page.getByRole('button', { name: 'Location', exact: true });
       await expect(share).toBeVisible();
-      expect(await permitted()).toBe(true);
+      await expectLocationPolicy(true);
       await share.click();
       await expect(page.getByText(granted ? /Location shared with dispatch/i : /Location permission denied/i)).toBeVisible();
       if (!granted) await expect(page.getByText(/Location shared with dispatch/i)).toHaveCount(0);
       await page.goBack();
       await expect(page.getByRole('link', { name: /start stop flow/i }).first()).toBeVisible();
-      expect(await permitted()).toBe(false);
+      await expectLocationPolicy(false);
     });
   }
 });

@@ -46,6 +46,12 @@ for (const mode of ['light', 'dark']) {
     await page.getByRole('button', { name: 'Close details' }).click();
     await expect(jobOpen).toBeFocused();
     await expect(board.getByRole('tabpanel')).toBeVisible();
+    await jobOpen.press('Enter');
+    await expect(page.getByRole('dialog', { name: 'Job details' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Job details' })).toBeHidden();
+    await expect(jobOpen).toBeFocused();
+    await expect(search).toHaveValue('Riverfront');
 
     await page.screenshot({ path: `.tmp/playwright/jobs-mobile-lanes-${mode}.png`, fullPage: true, animations: 'disabled' });
   });
