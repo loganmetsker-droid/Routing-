@@ -25,6 +25,12 @@
 		<key>NSAllowsArbitraryLoadsInWebContent</key>
 		<false/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Take a photo to attach proof of delivery to your stop.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Trovan shares your location with dispatch while you use an active route so your fleet can follow your progress.</string>
+	<key>TrovanDriverURL</key>
+	<string>https://$(TROVAN_DRIVER_HOST)/driver</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -35,5 +41,12 @@
 		<key>UIColorName</key>
 		<string>LaunchBackground</string>
 	</dict>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
 </dict>
 </plist>

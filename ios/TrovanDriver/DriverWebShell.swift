@@ -4,56 +4,27 @@ import WebKit
 struct DriverWebShell: View {
     @State private var reloadToken = UUID()
     @State private var loadError: String?
-    @State private var activeURLIndex = 0
-
-    private let driverURLs = Self.makeDriverURLs()
+    private let driverURL = DriverWorkspace.entryURL(
+        bundled: Bundle.main.object(forInfoDictionaryKey: "TrovanDriverURL") as? String,
+        environment: ProcessInfo.processInfo.environment
+    )
 
     var body: some View {
         ZStack {
-            if driverURLs.isEmpty {
-                DriverShellMessage(
-                    message: "Trovan Driver requires a configured HTTPS TROVAN_DRIVER_URL."
-                )
+            if let driverURL {
+                DriverWebView(url: driverURL, reloadToken: reloadToken, loadError: $loadError)
             } else {
-                DriverWebView(
-                    url: driverURLs[activeURLIndex],
-                    reloadToken: reloadToken,
-                    loadError: $loadError,
-                    activeURLIndex: $activeURLIndex,
-                    urlCount: driverURLs.count
-                )
+                DriverShellMessage(message: "This build has no valid Trovan driver workspace. Contact your fleet administrator.")
             }
 
             if let loadError {
                 DriverShellMessage(message: loadError) {
                     self.loadError = nil
-                    activeURLIndex = 0
                     reloadToken = UUID()
                 }
             }
         }
         .background(Color(red: 0.06, green: 0.05, blue: 0.04))
-    }
-
-    private static func makeDriverURLs() -> [URL] {
-        let configuredURL = ProcessInfo.processInfo.environment["TROVAN_DRIVER_URL"]
-        let candidates = [configuredURL].compactMap { value -> String? in
-            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return nil
-            }
-            guard let url = URL(string: value), url.scheme?.lowercased() == "https" else {
-                return nil
-            }
-            return value
-        }
-
-        var seen = Set<String>()
-        return candidates.compactMap { rawValue in
-            guard seen.insert(rawValue).inserted else {
-                return nil
-            }
-            return URL(string: rawValue)
-        }
     }
 }
 
@@ -88,11 +59,9 @@ struct DriverWebView: UIViewRepresentable {
     let url: URL
     let reloadToken: UUID
     @Binding var loadError: String?
-    @Binding var activeURLIndex: Int
-    let urlCount: Int
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(loadError: $loadError, activeURLIndex: $activeURLIndex, urlCount: urlCount)
+        Coordinator(loadError: $loadError, entry: url)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -110,6 +79,7 @@ struct DriverWebView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.keyboardDismissMode = .interactive
+        context.coordinator.lastReloadToken = reloadToken
         context.coordinator.lastURL = url
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.requestTimeout))
         return webView
@@ -128,13 +98,11 @@ struct DriverWebView: UIViewRepresentable {
         var lastReloadToken: UUID?
         var lastURL: URL?
         private var loadError: Binding<String?>
-        private var activeURLIndex: Binding<Int>
-        private let urlCount: Int
+        private let entry: URL
 
-        init(loadError: Binding<String?>, activeURLIndex: Binding<Int>, urlCount: Int) {
+        init(loadError: Binding<String?>, entry: URL) {
             self.loadError = loadError
-            self.activeURLIndex = activeURLIndex
-            self.urlCount = urlCount
+            self.entry = entry
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -142,10 +110,7 @@ struct DriverWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            if activeURLIndex.wrappedValue + 1 < urlCount {
-                activeURLIndex.wrappedValue += 1
-                return
-            }
+            guard (error as? URLError)?.code != .cancelled else { return }
 
             loadError.wrappedValue = "Trovan Driver could not reach the configured HTTPS workspace. \(error.localizedDescription)"
         }
@@ -156,23 +121,22 @@ struct DriverWebView: UIViewRepresentable {
                 return
             }
 
-            if navigationAction.targetFrame == nil {
-                webView.load(URLRequest(url: url))
-                decisionHandler(.cancel)
-                return
-            }
-
             if shouldOpenOutsideApp(url) {
                 UIApplication.shared.open(url)
                 decisionHandler(.cancel)
                 return
             }
 
-            if shouldForceDriverHome(url) {
-                if let driverURL = driverHomeURL(from: url) {
-                    webView.load(URLRequest(url: driverURL))
-                }
+            if navigationAction.targetFrame?.isMainFrame != false,
+               DriverWorkspace.needsDriverHome(url, entry: entry) {
                 decisionHandler(.cancel)
+                webView.load(URLRequest(url: entry))
+                return
+            }
+
+            if navigationAction.targetFrame == nil {
+                decisionHandler(.cancel)
+                webView.load(navigationAction.request)
                 return
             }
 
@@ -196,30 +160,6 @@ struct DriverWebView: UIViewRepresentable {
                 }
             }
             return false
-        }
-
-        private func shouldForceDriverHome(_ url: URL) -> Bool {
-            guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
-                return false
-            }
-            guard isKnownDriverHost(url) else {
-                return false
-            }
-            return !url.path.hasPrefix("/driver")
-        }
-
-        private func driverHomeURL(from url: URL) -> URL? {
-            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            components?.path = "/driver"
-            components?.query = nil
-            components?.fragment = nil
-            return components?.url
-        }
-
-        private func isKnownDriverHost(_ url: URL) -> Bool {
-            let host = url.host?.lowercased() ?? ""
-            let activeHost = lastURL?.host?.lowercased()
-            return activeHost == host
         }
     }
 }
