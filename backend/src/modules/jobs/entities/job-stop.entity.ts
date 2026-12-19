@@ -3,7 +3,7 @@ import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, Update
 export type JobStopType = 'PICKUP' | 'DROPOFF' | 'SERVICE';
 
 @Entity('job_stops')
-@Index(['jobId', 'stopOrder'], { unique: true })
+@Index('idx_job_stops_current_order', ['jobId', 'stopOrder'], { unique: true, where: 'superseded_at IS NULL' })
 export class JobStop {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -16,6 +16,10 @@ export class JobStop {
 
   @Column({ name: 'stop_order', type: 'int' })
   stopOrder: number;
+
+  // Historical plans and runs retain their original foreign keys and stop data.
+  @Column({ name: 'superseded_at', type: 'timestamptz', nullable: true })
+  supersededAt?: Date | null;
 
   @Column({ name: 'stop_type', type: 'varchar', length: 24, default: 'DROPOFF' })
   stopType: JobStopType;

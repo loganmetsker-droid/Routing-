@@ -8,7 +8,7 @@ import { withFirstFleetLocalStack } from './first-fleet-local-stack.mjs';
 import { signIn } from './rehearse-first-fleet-import.mjs';
 
 const uuid = value => { assert.match(value, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i); return value; };
-export async function signedApi(page, api, path, data) {
+async function signedRequest(page, api, path, data) {
   const result = await page.evaluate(async ({api, path, data}) => {
     const res = await fetch(api + '/api/' + path, {
       method: data === undefined ? 'GET' : 'POST',
@@ -18,6 +18,11 @@ export async function signedApi(page, api, path, data) {
     const json = await res.json();
     return res.ok ? { ok: true, value: json.data } : { ok: false, status: res.status, message: json.error?.message };
   }, { api, path, data });
+  return result;
+}
+
+export async function signedApi(page, api, path, data) {
+  const result = await signedRequest(page, api, path, data);
   assert.ok(result.ok, path + ': ' + result.status + ' ' + (result.message || '')); return result.value;
 }
 
@@ -90,17 +95,40 @@ export async function proveDriverStop(stack, browser, { route, stop, job, signat
   await page.getByRole('button', { name: /^Arrive$/i }).click();
   await expect(page.getByText('Arrival recorded.', { exact: true })).toBeVisible();
   assert.equal(stack.checkDb("SELECT status FROM route_run_stops WHERE id='" + stop + "'"), 'ARRIVED');
+  assert.equal((await signedRequest(page, stack.api, 'jobs/' + job + '/signature-policy',
+    {expectedRevision: 1, delivery: false})).status, 403);
   if (signatureRequired) {
-  await page.getByRole('button', { name: /capture signature/i }).click();
-  await page.getByLabel(/signer name/i).fill('Synthetic Receiver');
-  const canvas = page.getByLabel(/signature canvas/i); await expect(canvas).toBeVisible();
-  const box = await canvas.boundingBox(); assert.ok(box && box.width > 0);
-  await page.mouse.move(box.x + box.width * .15, box.y + box.height * .65);
-  await page.mouse.down();
-  for (const [x,y] of [[.28,.30],[.49,.7],[.72,.4]]) await page.mouse.move(box.x + box.width*x, box.y + box.height*y);
-  await page.mouse.up();
-  await page.getByRole('button', { name: /accept signature/i }).click();
-  await expect(page.getByText('Signature captured.', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: /^Depart$/i })).toHaveCount(0);
+    await capture(page, 'mobile-required-signature');
+    const point = { x: .2, y: .3 };
+    const path = 'route-run-stops/' + stop;
+    const waiver = await signedRequest(page, stack.api, path + '/proof-decision',
+      { type: 'SIGNATURE', required: false, reason: 'Synthetic waiver' });
+    assert.equal(waiver.status, 400);
+    for (const strokes of [undefined, [], [[point]], [[point, point]]]) {
+      const invalid = await signedRequest(page, stack.api, path + '/proof', {
+        type: 'SIGNATURE', uri: 'inline-signature', metadata: { signerName: 'Synthetic Receiver', strokes },
+      });
+      assert.equal(invalid.status, 400);
+      assert.match(invalid.message, /drawn trace/i);
+    }
+    const missing = await signedRequest(page, stack.api, path + '/serviced', {});
+    assert.equal(missing.status, 400);
+    assert.match(missing.message, /Signature proof is required/i);
+    assert.equal(stack.checkDb("SELECT count(*) FROM proof_artifacts WHERE route_run_stop_id='" + stop + "'"), '0');
+    assert.equal(stack.checkDb("SELECT count(*) FROM stop_events WHERE route_run_stop_id='" + stop + "' AND event_type='SERVICED'"), '0');
+    assert.equal(stack.checkDb("SELECT status FROM route_run_stops WHERE id='" + stop + "'"), 'ARRIVED');
+    console.log('PASS unsigned departure, typed, empty, single and duplicate points refused.');
+    await page.getByRole('button', { name: /capture signature/i }).click();
+    await page.getByLabel(/signer name/i).fill('Synthetic Receiver');
+    const canvas = page.getByLabel(/signature canvas/i); await expect(canvas).toBeVisible();
+    const box = await canvas.boundingBox(); assert.ok(box && box.width > 0);
+    await page.mouse.move(box.x + box.width * .15, box.y + box.height * .65);
+    await page.mouse.down();
+    for (const [x,y] of [[.28,.30],[.49,.7],[.72,.4]]) await page.mouse.move(box.x + box.width*x, box.y + box.height*y);
+    await page.mouse.up();
+    await page.getByRole('button', { name: /accept signature/i }).click();
+    await expect(page.getByText('Signature captured.', { exact: true })).toBeVisible();
   }
   const contents = name => '%PDF-1.4\n% Synthetic first fleet proof: ' + job + '/' + stop + '/' + name + '\n%%EOF\n';
   for (const [label, name, feedback] of [[/BOL file/i, 'synthetic-bol.pdf', 'BOL uploaded.'],
@@ -153,7 +181,8 @@ export async function proveDriverStop(stack, browser, { route, stop, job, signat
   }
   await dispatcher.context.close();
   console.log('PASS fresh dispatcher authenticated, read exact serviced stop and ' + proofs.length + ' proofs, downloaded original synthetic PDF bytes.');
-  return { jobId: job, stopId: stop, routeId: route, status: 'SERVICED', files };
+  return { jobId: job, stopId: stop, routeId: route, status: 'SERVICED', signatureRequired,
+    signatureCaptured: proofs.some(p => p.type === 'SIGNATURE'), files };
 }
 
 async function existingRouteRun(stack) {

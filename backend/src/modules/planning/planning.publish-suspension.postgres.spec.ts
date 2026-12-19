@@ -17,7 +17,7 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
   let Organization: any; let ServiceAccess: any;
   let RoutePlan: any; let RoutePlanGroup: any; let RoutePlanStop: any;
   let Job: any; let Vehicle: any; let Route: any; let RouteRunStop: any; let RouteAssignment: any;
-  let PlanningService: any;
+  let PlanningService: any; let JobStop: any;
 
   beforeAll(async () => {
     const target = new URL(url!);
@@ -39,8 +39,9 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     const Customer = compiled('modules/customers/entities/customer.entity.js').Customer;
     const Shift = compiled('modules/drivers/entities/shift.entity.js').Shift;
     const Driver = compiled('modules/drivers/entities/driver.entity.js').Driver;
-    entities = [Organization, ServiceAccess, RoutePlan, RoutePlanGroup, RoutePlanStop, Shift, Driver,
-      Job, Customer, Vehicle, Route, RouteRunStop, RouteAssignment];
+    JobStop = compiled('modules/jobs/entities/job-stop.entity.js').JobStop;
+    entities = [Organization, ServiceAccess, JobStop, RoutePlan, RoutePlanGroup, RoutePlanStop, Shift, Driver,
+      Job, Customer, Vehicle, Route, RouteRunStop, RouteAssignment, compiled('common/audit/audit-log.entity.js').AuditLog];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
     await db.synchronize();
@@ -55,24 +56,29 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     const vehicle = options.vehicleId ? await db.getRepository(Vehicle).findOneByOrFail({id:options.vehicleId, organizationId})
       : await db.getRepository(Vehicle).save({ organizationId,
       make: 'Synthetic', model: 'Van', year: 2026, licensePlate: randomUUID().slice(0, 12) });
+    const sourceStop = randomUUID();
     const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organizationId),
+      signaturePolicy: { id: 'optional', delivery: false },
       customerName: 'Synthetic planned job', status: 'pending',
-      pickupAddress: '100 Test Street', deliveryAddress: '200 Test Street',
+      pickupAddress: '', deliveryAddress: '200 Test Street', deliveryLocation: { lat: 39.1, lng: -94.5 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T11:00:00Z') });
+    await db.getRepository(JobStop).save({ id: sourceStop, organizationId, jobId: job.id,
+      stopType: 'DROPOFF', stopOrder: 1, address: job.deliveryAddress, location: job.deliveryLocation });
     const plan = await db.getRepository(RoutePlan).save({ organizationId,
       serviceDate: '2030-01-01', status: 'READY', objective: 'distance', warnings: [warning],
-      metrics: { cargoInputs: testCargoInputs([job.id], organizationId), vehicleShifts: {
+      metrics: { signatureInputs: { [job.id]: { id: 'optional', delivery: sourceStop } },
+        cargoInputs: testCargoInputs([job.id], organizationId), vehicleShifts: {
         [vehicle.id]: {vehicleId: vehicle.id, driverId: options.driverId ?? null, shiftId: null, serviceTimezone: 'UTC', durationSeconds: 3600,
           start: '2030-01-01T08:00:00.000Z', end: '2030-01-01T16:00:00.000Z'},
       } } });
     const group = await db.getRepository(RoutePlanGroup).save({ routePlanId: plan.id,
       groupIndex: 1, label: 'Synthetic route', vehicleId: vehicle.id, driverId: options.driverId ?? null, totalDurationMinutes: 60 });
     const stop = await db.getRepository(RoutePlanStop).save({ routePlanId: plan.id,
-      routePlanGroupId: group.id, jobId: job.id, jobStopId: randomUUID(), stopSequence: 1 });
+      routePlanGroupId: group.id, jobId: job.id, jobStopId: sourceStop, stopSequence: 1 });
     const service = new PlanningService(
       db.getRepository(RoutePlan), db.getRepository(RoutePlanGroup), db.getRepository(RoutePlanStop),
-      db.getRepository(Job), {} as any, db.getRepository(Vehicle), {} as any, {} as any,
+      db.getRepository(Job), db.getRepository(JobStop), db.getRepository(Vehicle), {} as any, {} as any,
       db.getRepository(Route), db.getRepository(RouteRunStop), db.getRepository(RouteAssignment),
       db, {} as any, { get: () => undefined } as any, { record: vi.fn() } as any,
     );
@@ -99,6 +105,71 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
       await fresh.destroy();
     }
   }
+
+  it.each(['address', 'pin'])('rejects a stale %s at publication and replans from the persisted correction', async kind => {
+    const f = await fixture();
+    const actor = { organizationId: f.organizationId, userId: randomUUID(), roles: ['DISPATCHER'] };
+    const Jobs = compiled('modules/jobs/jobs.service.js').JobsService;
+    const jobs = new Jobs(db.getRepository(Job), db.getRepository(compiled('modules/customers/entities/customer.entity.js').Customer));
+    const original = await db.getRepository(JobStop).findOneByOrFail({ jobId: f.job.id });
+    const point = { lat: 39.11, lng: -94.58 };
+    const address = kind === 'address' ? 'Corrected dock' : f.job.deliveryAddress;
+    const edited = await jobs.update(f.job.id, { deliveryAddress: address, deliveryLocation: point,
+      expectedRevision: f.job.revision }, actor);
+    if (kind === 'address') {
+      expect(edited.signaturePolicy).toBeNull();
+      await jobs.setSignaturePolicy(f.job.id, { expectedRevision: edited.revision, delivery: true }, actor);
+    } else {
+      expect(edited.signaturePolicy).toEqual(f.job.signaturePolicy);
+    }
+    // Even with the preflight forced green in this fixture, the locked write must refuse.
+    await expect(f.service.publish(f.plan.id, actor)).rejects.toThrow(/reoptimize/i);
+    const fresh = await freshState(f);
+    expect(fresh.routes).toHaveLength(0);
+    expect(fresh.job).toMatchObject({ deliveryAddress: address, deliveryLocation: point, assignedRouteId: null });
+    await expect(f.service.ensureJobStopsForJobs([f.job], f.organizationId)).rejects.toThrow(/changed/);
+    const replan = () => f.service.ensureJobStopsForJobs([fresh.job], f.organizationId);
+    const [first, second] = await Promise.all([replan(), replan()]);
+    const [replacement] = first.get(f.job.id);
+    expect(second.get(f.job.id)).toEqual([expect.objectContaining({ id: replacement.id, address, location: point })]);
+    expect(replacement.id).not.toBe(original.id);
+    const policy = compiled('modules/jobs/signature-policy.js');
+    const input = policy.signatureInputs([fresh.job], first);
+    expect(policy.signatureFlags(fresh.job, input, [{ jobId: f.job.id, jobStopId: replacement.id }])
+      .get(replacement.id)).toBe(kind === 'address');
+    await expect(f.service.publish(f.plan.id, actor)).rejects.toThrow(/reoptimize/i);
+    const connection = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
+    try {
+      const retained = await connection.getRepository(JobStop).findOneByOrFail({ id: original.id });
+      expect(retained).toMatchObject({ address: original.address, location: original.location, supersededAt: expect.any(Date) });
+      expect(await connection.getRepository(JobStop).countBy({ jobId: f.job.id })).toBe(2);
+      expect(await connection.getRepository(RoutePlanStop).findOneByOrFail({ routePlanId: f.plan.id }))
+        .toMatchObject({ jobStopId: original.id });
+    } finally { await connection.destroy(); }
+  });
+
+  it('does not reuse an old delivery pin or substitute a pickup when geocoding fails', async () => {
+    const f = await fixture();
+    const Jobs = compiled('modules/jobs/jobs.service.js').JobsService;
+    const jobs = new Jobs(db.getRepository(Job), db.getRepository(compiled('modules/customers/entities/customer.entity.js').Customer));
+    vi.spyOn(jobs, 'geocodeAddress').mockResolvedValue(undefined);
+    const actor = { organizationId: f.organizationId, userId: randomUUID(), roles: ['DISPATCHER'] };
+    await jobs.update(f.job.id, { deliveryAddress: 'No confirmed coordinates', pickupAddress: 'Origin',
+      pickupLocation: { lat: 38, lng: -94 }, expectedRevision: f.job.revision }, actor);
+    const { job } = await freshState(f);
+    expect(job.deliveryLocation).toBeNull();
+    expect(job.signaturePolicy).toBeNull();
+    const stops = await f.service.ensureJobStopsForJobs([job], f.organizationId);
+    expect(stops.get(job.id).map((s: any) => s.stopType)).toEqual(['PICKUP', 'DROPOFF']);
+    expect(() => f.service.buildJobBundles([job], stops, new Map())).toThrow(/missing planner coordinates/);
+    await jobs.update(job.id, { pickupAddress: '', deliveryLocation: { lat: 39, lng: -94 },
+      expectedRevision: job.revision }, actor);
+    const updated = (await freshState(f)).job;
+    expect(updated.pickupLocation).toBeNull();
+    const delivery = await f.service.ensureJobStopsForJobs([updated], f.organizationId);
+    expect(delivery.get(job.id)).toEqual([expect.objectContaining({ stopType: 'DROPOFF', stopOrder: 1,
+      location: { lat: 39, lng: -94 } })]);
+  });
 
   it('waits for suspension and leaves every operational record unchanged', async () => {
     const f = await fixture();

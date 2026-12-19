@@ -74,7 +74,10 @@ function snapshotOptimizer() {
       writeFileSync(join(path, name + '.py'), data, { flag:'wx', mode:0o444 });
     }
     return { path, sha: digest.digest('hex') };
-  } catch (error) { rmSync(path, { recursive:true, force:true }); throw error; }
+  } catch (error) {
+    if (process.env.FLEET_RETAIN_FIXTURES !== '1') rmSync(path, { recursive:true, force:true });
+    throw error;
+  }
 }
 
 // Pass one socket over docker exec's stdio. The only possible destination is
@@ -141,7 +144,8 @@ export async function withReviewedRoadFixture(callback, {candidateOptimizer = fa
   const snapshot = candidateOptimizer ? snapshotOptimizer() : null;
   try {
     for (const kind of ['road', 'optimizer']) {
-      const args = roadLaunchArgs(kind, owned[0], owner);
+      const args = roadLaunchArgs(kind, owned[0], owner)
+        .filter(arg => arg !== '--rm' || process.env.FLEET_RETAIN_FIXTURES !== '1');
       if (snapshot && kind === 'optimizer') {
         assert.ok(/^trovan-solver-[a-zA-Z0-9]+$/.test(basename(snapshot.path)) && !snapshot.path.includes(','));
         args.splice(-1, 0, '--mount', 'type=bind,src=' + snapshot.path + ',dst=/app/app,readonly',
@@ -179,7 +183,7 @@ export async function withReviewedRoadFixture(callback, {candidateOptimizer = fa
         client(['stop', '--time', '3', id]);
       } catch { failures.push(name); }
     }
-    if (snapshot && !failures.length) rmSync(snapshot.path, {recursive:true, force:true});
+    if (snapshot && !failures.length && process.env.FLEET_RETAIN_FIXTURES !== '1') rmSync(snapshot.path, {recursive:true, force:true});
     if (failures.length) throw Error((failure ? 'Fixture failed. ' : '') + 'Inspect these local fixture resources; cleanup did not verify: ' + failures.join(', '), { cause: failure });
   }
 }

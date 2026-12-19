@@ -19,6 +19,7 @@ import { startStaffSupportSession, type StaffSupportHandle, type SupportActivity
 const supportUiEnabled = import.meta.env.VITE_STAFF_SUPPORT_UI_ENABLED === 'true';
 const supportWritesUiEnabled = supportUiEnabled && import.meta.env.VITE_STAFF_SUPPORT_WRITES_UI_ENABLED === 'true';
 const supportNavButtonSx = {
+  '&[aria-disabled="true"]': { opacity: .6, pointerEvents: 'none' },
   textTransform: 'none', color: '#286847', borderColor: '#9BB3A3',
   '&.MuiButton-contained': { bgcolor: '#286847', color: '#fff', boxShadow: 'none' },
   '&.MuiButton-contained:hover': { bgcolor: '#20583B', boxShadow: 'none' },
@@ -235,6 +236,8 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
 
   const load = async (kind: 'overview' | 'activity' | 'jobs' | 'customers' | 'routes' | 'exceptions' | 'drivers' | 'vehicles') => {
     const active = activeRef.current;
+    // Keep focus inside the dialog while a read is pending. Native disabled
+    // moves focus to the document, where Escape cannot reach the dialog.
     if (!active || busy) return;
     setActiveSection(kind === 'drivers' || kind === 'vehicles' ? 'roster' : kind);
     if (kind === 'drivers' || kind === 'vehicles') setRosterView(kind);
@@ -674,26 +677,26 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         <Button variant={activeSection === 'overview' ? 'contained' : 'outlined'} aria-current={activeSection === 'overview' ? 'page' : undefined}
           sx={supportNavButtonSx} disabled={busy} onClick={() => { setActiveSection('overview'); setError(null); }}>Overview</Button>
         <Button variant={activeSection === 'activity' ? 'contained' : 'outlined'} aria-current={activeSection === 'activity' ? 'page' : undefined}
-          sx={supportNavButtonSx} disabled={busy} onClick={() => void load('activity')}>Session activity</Button>
+          sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('activity')}>Session activity</Button>
         <Button variant={activeSection === 'routes' ? 'contained' : 'outlined'} aria-current={activeSection === 'routes' ? 'page' : undefined}
-          sx={supportNavButtonSx} disabled={busy} onClick={() => void load('routes')}>Read recent routes</Button>
+          sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('routes')}>Read recent routes</Button>
         <Button variant={activeSection === 'exceptions' ? 'contained' : 'outlined'} aria-current={activeSection === 'exceptions' ? 'page' : undefined}
-          sx={supportNavButtonSx} disabled={busy} onClick={() => void load('exceptions')}>Read unresolved exceptions</Button>
+          sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('exceptions')}>Read unresolved exceptions</Button>
         <Button variant={activeSection === 'jobs' ? 'contained' : 'outlined'} aria-current={activeSection === 'jobs' ? 'page' : undefined}
-          sx={supportNavButtonSx} disabled={busy} onClick={() => void load('jobs')}>Read recent jobs</Button>
+          sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('jobs')}>Read recent jobs</Button>
         <Button variant={activeSection === 'customers' ? 'contained' : 'outlined'} aria-current={activeSection === 'customers' ? 'page' : undefined}
-          sx={supportNavButtonSx} disabled={busy} onClick={() => void load('customers')}>Read recent customers</Button>
+          sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('customers')}>Read recent customers</Button>
         <Button variant={activeSection === 'roster' && rosterView === 'drivers' ? 'contained' : 'outlined'} aria-current={activeSection === 'roster' && rosterView === 'drivers' ? 'page' : undefined}
-          sx={supportNavButtonSx} disabled={busy} onClick={() => void load('drivers')}>Read drivers</Button>
+          sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('drivers')}>Read drivers</Button>
         <Button variant={activeSection === 'roster' && rosterView === 'vehicles' ? 'contained' : 'outlined'}
           aria-current={activeSection === 'roster' && rosterView === 'vehicles' ? 'page' : undefined}
-          sx={supportNavButtonSx} disabled={busy} onClick={() => void load('vehicles')}>Read vehicles</Button>
+          sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('vehicles')}>Read vehicles</Button>
       </Stack>
       {activeSection === 'overview' && <Box component="section" aria-label="Support operational overview" sx={{ mt: 4 }}>
         <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" alignItems={{ sm: 'center' }} gap={2}>
           <Box><Typography variant="h5" fontWeight={700}>Operational snapshot</Typography>
             <Typography color="text.secondary" sx={{ mt: .5, maxWidth: 760 }}>Recent route, job and exception records for {organization.name}, read through this audited support session.</Typography></Box>
-          <Button variant="outlined" sx={supportNavButtonSx} disabled={busy} onClick={() => void load('overview')}>
+          <Button variant="outlined" sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('overview')}>
             {overview ? 'Refresh operational snapshot' : 'Load operational snapshot'}
           </Button>
         </Stack>

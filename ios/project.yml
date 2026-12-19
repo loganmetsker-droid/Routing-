@@ -23,6 +23,14 @@ targets:
         CFBundleDisplayName: Trovan Driver
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        TrovanDriverURL: "https://$(TROVAN_DRIVER_HOST)/driver"
+        NSLocationWhenInUseUsageDescription: "Trovan shares your location with dispatch while you use an active route so your fleet can follow your progress."
+        NSCameraUsageDescription: "Take a photo to attach proof of delivery to your stop."
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UILaunchScreen:
           UIColorName: LaunchBackground
         UIApplicationSceneManifest:
@@ -30,6 +38,11 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoadsInWebContent: false
     settings:
+      configs:
+        Debug:
+          TROVAN_DRIVER_HOST: customer-stage.trytrovan.com
+        Release:
+          TROVAN_DRIVER_HOST: app.trytrovan.com
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.trovan.routing.driver
         PRODUCT_NAME: Trovan Driver

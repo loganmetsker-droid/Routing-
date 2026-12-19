@@ -214,6 +214,9 @@ export class Job {
   @Column({name:'cargo_confirmation',type:'jsonb',nullable:true})
   cargoConfirmation?: CargoConfirmation | null;
 
+  @Column({ name: 'signature_policy', type: 'jsonb', nullable: true })
+  signaturePolicy?: { id: string; delivery: boolean; pickup?: boolean } | null;
+
   @Field(() => Boolean, { nullable: true })
   cargoVerified?: boolean;
 

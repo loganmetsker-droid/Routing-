@@ -45,6 +45,7 @@ export class JobInRoute {
 }
 
 export class RoutingServiceResponse {
+  solvedSignatureIds?: Record<string, string | null>;
   cargoInputs?: Record<string, string | null>;
   success: boolean;
   route: JobInRoute[];
@@ -73,6 +74,7 @@ export class GlobalRoutingServiceRequest {
 }
 
 export class RouteInfo {
+  solvedSignatureIds?: Record<string, string | null>;
   cargoInputs?: Record<string, string | null>;
   route: JobInRoute[];
   total_distance_km: number;

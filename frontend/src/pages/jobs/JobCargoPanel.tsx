@@ -2,6 +2,7 @@ import { useRef, useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Alert, Box, Button, MenuItem, Stack, TextField, Typography } from '@mui/material';
 import { SurfacePanel } from '../../components/SurfacePanel';
+import JobSignaturePanel from './JobSignaturePanel';
 import { ApiError } from '../../services/apiClient';
 import { getSession } from '../../services/api.session';
 import { isPreview } from '../../services/api.preview';
@@ -141,7 +142,7 @@ export default function JobCargoPanel({ job, readJob }: Props) {
     } finally { busy.current = false; setPending(false); }
   }
 
-  return <SurfacePanel variant="muted" padding={1}>
+  return <><SurfacePanel variant="muted" padding={1}>
     <Stack spacing={1} component="section" aria-label="Cargo confirmation">
       <Typography variant="subtitle2" component="h3">Cargo confirmation</Typography>
       <Typography variant="body2">{preview ? 'Preview only — cargo cannot be confirmed here.' :
@@ -201,5 +202,7 @@ export default function JobCargoPanel({ job, readJob }: Props) {
         </Stack>
       </Stack>}
     </Stack>
-  </SurfacePanel>;
+  </SurfacePanel>
+    {!preview && <JobSignaturePanel key={job.id} job={job} readJob={readJob} editable={editable && !mode && !pending} />}
+  </>;
 }

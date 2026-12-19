@@ -675,6 +675,8 @@ export default function MultiRouteMap({
       <MapContainer
         ref={mapRef}
         attributionControl
+        // Leaflet retains a fading popup for 200 ms. Stop selection must replace it immediately.
+        fadeAnimation={!showStopSelector}
         center={getMapCenter()}
         zoom={12}
         style={{ height: '100%', width: '100%' }}

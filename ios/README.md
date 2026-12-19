@@ -1,26 +1,41 @@
-# Trovan Driver iOS Wrapper
+# Trovan Driver • iOS 17+
 
-This target runs the driver PWA inside a small WKWebView shell for simulator and Xcode testing.
+The SwiftUI shell loads the signed-in driver web workspace. It does not inject a preview flag or use a local HTTP fallback.
 
-## Run
+| Configuration | Packaged entry |
+| --- | --- |
+| Debug | https://customer-stage.trytrovan.com/driver |
+| Release | https://app.trytrovan.com/driver |
 
-From the repo root:
+The customer Worker manifest owns these hosts. Verify DNS, Access and authentication before testing on a device. A build is not evidence that either service is online. For a protected, release-mode rehearsal, override **TROVAN_DRIVER_HOST=customer-stage.trytrovan.com** at build time and use a dedicated test device. Never distribute that test build. No URL or secret must be entered at launch. Release ignores scheme/environment overrides. Debug accepts only the exact staging URL if TROVAN_DRIVER_URL is set; remove stale scheme entries. Invalid destinations stop instead of falling back to a different fleet.
 
-```sh
-(cd frontend && PATH="/Users/logan/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin:$PATH" ../node_modules/.bin/vite build)
-PATH="/Users/logan/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin:$PATH" DEMO_PREVIEW_HOST=0.0.0.0 DEMO_PREVIEW_ALLOW_NETWORK=1 DEMO_PREVIEW_PORT=5186 node scripts/demo-preview-server.mjs
-xcodegen generate --spec ios/project.yml
-open ios/TrovanDriver.xcodeproj
-```
+## Local verification
 
-The app tries `TROVAN_DRIVER_URL` first when set, then the `opshub` Tailscale preview server, then `http://127.0.0.1:5186/driver` for simulator use. The bundled private-dev build injects the local demo preview flag so the driver workspace can open without a production account.
-
-For physical iPhone testing, the preview runs on the Tailscale server:
+Open TrovanDriver.xcodeproj in Xcode. Keep project.yml, the checked-in project and Info.plist synchronized. Run these commands from the repository root with Xcode selected. Use a fresh output path for each run.
 
 ```sh
-ssh opshub 'systemctl --user status trovan-driver-preview.service --no-pager'
-curl -fsS http://opshub.tail75017b.ts.net:5186/healthz
-curl -fsS http://100.124.206.21:5186/healthz
+driverQA=$(mktemp -d)
+xcodebuild -quiet -project ios/TrovanDriver.xcodeproj -scheme TrovanDriver -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$driverQA" CODE_SIGNING_ALLOWED=NO build
+swiftc ios/TrovanDriver/DriverWorkspace.swift ios/Tests/DriverWorkspaceChecks.swift -o "$driverQA/check-release"
+"$driverQA/check-release" "$driverQA/Build/Products/Release-iphoneos/Trovan Driver.app/Info.plist"
+xcodebuild -quiet -project ios/TrovanDriver.xcodeproj -scheme TrovanDriver -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath "$driverQA" CODE_SIGNING_ALLOWED=NO build
+swiftc -D DEBUG ios/TrovanDriver/DriverWorkspace.swift ios/Tests/DriverWorkspaceChecks.swift -o "$driverQA/check-debug"
+"$driverQA/check-debug" "$driverQA/Build/Products/Debug-iphonesimulator/Trovan Driver.app/Info.plist"
 ```
 
-For away-from-home use, keep Tailscale running on the server and iPhone. The Mac is only needed to rebuild/reinstall the app, not to serve the driver UI.
+For the protected rehearsal, test the actual **Release** archive settings separately from Debug. Use a fresh output directory, an isolated test device and no signing or installation in this check:
+
+```sh
+stageQA=$(mktemp -d)
+xcodebuild -quiet -project ios/TrovanDriver.xcodeproj -scheme TrovanDriver -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$stageQA" TROVAN_DRIVER_HOST=customer-stage.trytrovan.com CODE_SIGNING_ALLOWED=NO build
+swiftc -D STAGING_REHEARSAL ios/TrovanDriver/DriverWorkspace.swift ios/Tests/DriverWorkspaceChecks.swift -o "$stageQA/check-stage"
+"$stageQA/check-stage" "$stageQA/Build/Products/Release-iphoneos/Trovan Driver.app/Info.plist"
+```
+
+The flag is only for the checker, not the app. This build uses the same bundle ID as the live client. Do not install over an existing driver installation.
+
+## Separate physical-device gate
+
+Use a signed staging build, a protected synthetic tenant and a linked test driver. Do not test with a live fleet. Launch from the home screen without Xcode. Check Access, login, WorkOS callback, return to driver manifest, logout and revoked-session behavior. No duplicate callback exchange or forced return to the manifest mid-login. Check retry after loss of connectivity.
+
+On an active run, verify foreground location grant, denial and recovery; no tracking before consent or after stop. Capture a proof photo using the file picker, cancel once, retry, attach a signature, exercise offline replay and confirm the same proof after a fresh dispatcher login. No background location, microphone or broad Photo Library entitlement is requested. Confirm orientation and file capture on hardware. If the identity provider disallows embedded login, stop and review a system authentication session; do not bypass the restriction.

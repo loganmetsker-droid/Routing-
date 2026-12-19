@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		ADFF91194DE2E7D28A06D548 /* DriverWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A7B7D8B6D3FDF2B2EAD752E /* DriverWorkspace.swift */; };
 		C908ACB02FA88BCAB0F96159 /* TrovanDriverApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B4C0F96EF0A0BDAD458ECF3 /* TrovanDriverApp.swift */; };
 		D65DBA6716D6A92469A3C043 /* DriverWebShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1037849B1027D61DE42D771B /* DriverWebShell.swift */; };
 		F871B563864A95CAD2AACE60 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 38A6620E41C609384F7B8264 /* Assets.xcassets */; };
@@ -17,6 +18,7 @@
 		1037849B1027D61DE42D771B /* DriverWebShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriverWebShell.swift; sourceTree = "<group>"; };
 		38A6620E41C609384F7B8264 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		6424961F1FF42CAA4DAEBFCC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		6A7B7D8B6D3FDF2B2EAD752E /* DriverWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriverWorkspace.swift; sourceTree = "<group>"; };
 		D84EBA8399669E00242C7A47 /* TrovanDriver.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = TrovanDriver.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -42,6 +44,7 @@
 			children = (
 				38A6620E41C609384F7B8264 /* Assets.xcassets */,
 				1037849B1027D61DE42D771B /* DriverWebShell.swift */,
+				6A7B7D8B6D3FDF2B2EAD752E /* DriverWorkspace.swift */,
 				6424961F1FF42CAA4DAEBFCC /* Info.plist */,
 				0B4C0F96EF0A0BDAD458ECF3 /* TrovanDriverApp.swift */,
 			);
@@ -116,6 +119,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				D65DBA6716D6A92469A3C043 /* DriverWebShell.swift in Sources */,
+				ADFF91194DE2E7D28A06D548 /* DriverWorkspace.swift in Sources */,
 				C908ACB02FA88BCAB0F96159 /* TrovanDriverApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -260,6 +264,7 @@
 				PRODUCT_NAME = "Trovan Driver";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
+				TROVAN_DRIVER_HOST = app.trytrovan.com;
 			};
 			name = Release;
 		};
@@ -277,6 +282,7 @@
 				PRODUCT_NAME = "Trovan Driver";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
+				TROVAN_DRIVER_HOST = "customer-stage.trytrovan.com";
 			};
 			name = Debug;
 		};

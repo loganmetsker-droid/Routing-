@@ -102,6 +102,11 @@ export const sanitizeJob = (job: unknown): JobRecord => {
     updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : undefined,
     revision: typeof value.revision === 'number' ? value.revision : undefined,
     cargoVerified: value.cargoVerified === true,
+    signaturePolicy: isRecord(value.signaturePolicy) && typeof value.signaturePolicy.id === 'string' &&
+      typeof value.signaturePolicy.delivery === 'boolean' &&
+      (value.signaturePolicy.pickup === undefined || typeof value.signaturePolicy.pickup === 'boolean')
+      ? { id: value.signaturePolicy.id, delivery: value.signaturePolicy.delivery, pickup: value.signaturePolicy.pickup }
+      : undefined,
   };
 };
 

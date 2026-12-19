@@ -6,6 +6,8 @@ Start with the [first-fleet staging decision sheet](runbooks/first-fleet-staging
 
 ## Provisioning
 
+Before enabling any database ingress, follow the [database network review and offline check](runbooks/staging-db-network.md). Match the independently approved target and exact service outbound ranges to provider readback. A matching plan does not authorize provisioning or establish connectivity.
+
 1. Confirm the staging-only budget and exact account charges with the owner first. Do **not** import the production-oriented `render.yaml` into the staging workspace; it creates web services and attaches a migration hook.
 2. Use a separate workspace and region-local private network with new empty Postgres, persistent Redis-compatible Key Value with no eviction, and private API, optimizer, and OSRM services. Keep external Postgres access closed until you can restrict its certificate-verified hostname to the required staging source networks. Do not share production credentials, storage, or data.
 3. Create the API as a [Git-backed Render private service](https://render.com/docs/private-services) with Docker context `.`, Dockerfile `backend/Dockerfile.render`, and nonsecret `TROVAN_IMAGE_MODE=staging`. [Render passes Docker environment settings as build arguments](https://render.com/docs/docker#environment-variable-translation). Keep auto-deploy off and pre-deploy and first-deploy commands empty. Keep the image's start command and use **bootstrap** below; even the initial deploy must not start the API or run migrations.

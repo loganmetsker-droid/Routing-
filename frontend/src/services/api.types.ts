@@ -61,6 +61,7 @@ export type JobRecord = Omit<
   stopSequence?: number | null;
   revision?: number;
   cargoVerified?: boolean;
+  signaturePolicy?: { id: string; delivery: boolean; pickup?: boolean };
 };
 
 export type RouteStopLocation = {
