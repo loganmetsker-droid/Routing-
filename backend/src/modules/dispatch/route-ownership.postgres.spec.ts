@@ -481,7 +481,11 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
       .rejects.toThrow('SIGNATURE_REVIEW_REQUIRED');
     const policy = { id: randomUUID(), delivery: true };
     await db.getRepository(Job).update(f.ownJob.id, { pickupAddress: '', signaturePolicy: policy });
-    candidate.routeData = { ...candidate.routeData, solvedSignatureIds: { [f.ownJob.id]: policy.id } };
+    candidate.routeData = { ...candidate.routeData, solvedSignatureIds: { [f.ownJob.id]: policy.id },
+      route: [{ job_id: f.ownJob.id, location: { latitude: 3, longitude: 5 } }] };
+    await expect((service() as any).persistOptimizedRoutes([candidate], f.own.organizationId, f.own))
+      .rejects.toThrow('STOP_REOPTIMIZATION_REQUIRED');
+    candidate.routeData.route[0].location.longitude = 4;
     const [published] = await (service() as any).persistOptimizedRoutes([candidate], f.own.organizationId, f.own);
     const fresh = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     try {

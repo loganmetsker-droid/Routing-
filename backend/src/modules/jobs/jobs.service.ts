@@ -840,29 +840,22 @@ export class JobsService {
     if (safeUpdateDto.pickupLocation !== undefined) {
       safeUpdateDto.pickupLocation = this.normalizeCoordinate(
         safeUpdateDto.pickupLocation,
-      );
+      ) ?? null;
     } else if (
-      safeUpdateDto.pickupAddress !== undefined ||
-      safeUpdateDto.pickupAddressStructured !== undefined
+      safeUpdateDto.pickupAddress !== undefined && safeUpdateDto.pickupAddress !== job.pickupAddress
     ) {
-      safeUpdateDto.pickupLocation = await this.resolveLocation(
-        undefined,
-        safeUpdateDto.pickupAddress ?? job.pickupAddress,
-      );
+      safeUpdateDto.pickupLocation = (await this.resolveLocation(undefined, safeUpdateDto.pickupAddress)) ?? null;
     }
 
     if (safeUpdateDto.deliveryLocation !== undefined) {
       safeUpdateDto.deliveryLocation = this.normalizeCoordinate(
         safeUpdateDto.deliveryLocation,
-      );
+      ) ?? null;
     } else if (
-      safeUpdateDto.deliveryAddress !== undefined ||
-      safeUpdateDto.deliveryAddressStructured !== undefined
+      safeUpdateDto.deliveryAddress !== undefined && safeUpdateDto.deliveryAddress !== job.deliveryAddress
     ) {
-      safeUpdateDto.deliveryLocation = await this.resolveLocation(
-        undefined,
-        safeUpdateDto.deliveryAddress ?? job.deliveryAddress,
-      );
+      // TypeORM skips undefined updates. An unresolved address must not retain the old pin.
+      safeUpdateDto.deliveryLocation = (await this.resolveLocation(undefined, safeUpdateDto.deliveryAddress)) ?? null;
     }
 
     if (safeUpdateDto.status) {

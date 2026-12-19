@@ -43,6 +43,7 @@ describe('PlanningService', () => {
         if (where) {
           out = out.filter((item) => Object.entries(where).every(([key, val]: [string, any]) => {
             if (val && typeof val === 'object' && '_value' in val) {
+              if (val._type === 'isNull') return item[key] == null;
               return val._value.includes(item[key]);
             }
             return item[key] === val;
@@ -138,6 +139,37 @@ describe('PlanningService', () => {
       audit,
     );
   }
+
+  it.each(['address', 'pin'])('replans a corrected %s without changing historical stop evidence', async edit => {
+    const job = { id: 'j', organizationId: 'org-1', status: 'pending', revision: 1,
+      deliveryAddress: 'Original', deliveryLocation: { lat: 39.1, lng: -94.5 },
+      signaturePolicy: { id: 'first', delivery: true } };
+    const jobs = createRepo([job]);
+    const sources = createRepo();
+    const service = createPlanningService(createRepo(), createRepo(), createRepo(), jobs, sources,
+      createRepo(), createRepo(), createRepo(), createRepo(), createRepo(), createRepo());
+    const prepare = async () => {
+      const byJob = await service['ensureJobStopsForJobs']([job as any], 'org-1');
+      return service['buildJobBundles']([job as any], byJob, new Map())[0];
+    };
+    const original = (await prepare()).stops[0];
+    if (edit === 'address') {
+      job.deliveryAddress = 'Corrected';
+      job.signaturePolicy = { id: 'reviewed', delivery: true };
+    }
+    job.deliveryLocation = { lat: 39.2, lng: -94.6 };
+    job.revision++;
+    const corrected = await prepare();
+    expect(corrected.location).toEqual(job.deliveryLocation);
+    expect(corrected.stops).toEqual([expect.objectContaining({
+      address: job.deliveryAddress, location: job.deliveryLocation,
+    })]);
+    expect(corrected.stops[0].id).not.toBe(original.id);
+    expect((await prepare()).stops.map(s => s.id)).toEqual([corrected.stops[0].id]);
+    expect(sources.items.find((s: any) => s.id === original.id)).toMatchObject({
+      address: 'Original', location: { lat: 39.1, lng: -94.5 },
+    });
+  });
 
   it('generates a deterministic draft plan with grouped stops', async () => {
     const routePlans = createRepo();
@@ -243,7 +275,7 @@ describe('PlanningService', () => {
     jobs.items[0].signaturePolicy = { id: 'signed', delivery: true };
     routePlans.items[0].metrics.signatureInputs = { 'job-1': { id: 'signed', delivery: 'stop-1' } };
     routePlans.items[0].metrics.vehicleShifts = testedShift();
-    const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
+    const jobStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
     const depots = createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, name: 'Main', address: 'HQ', location: { lat: 39.0997, lng: -94.5786 } }]);
@@ -290,7 +322,8 @@ describe('PlanningService', () => {
     const routes = createRepo();
     const service = createPlanningService(createRepo([plan]), createRepo([{id: 'lane', routePlanId: plan.id,
       driverId: 'driver', vehicleId: 'van', totalDurationMinutes:60}]), createRepo([{id: 'stop', routePlanId: plan.id, jobId: job.id,
-      routePlanGroupId: 'lane', jobStopId: 'js', stopSequence: 1}]), jobs, createRepo(), createRepo([{id:'van',organizationId:'org-1'}]),
+      routePlanGroupId: 'lane', jobStopId: 'js', stopSequence: 1}]), jobs,
+      createRepo([{ id: 'js', organizationId: 'org-1', jobId: job.id, stopOrder: 1, stopType: 'DROPOFF', address: job.deliveryAddress }]), createRepo([{id:'van',organizationId:'org-1'}]),
       createRepo(), createRepo(), routes, createRepo(), createRepo());
     const actor = { organizationId: 'org-1' };
     await expect(service.publish(plan.id, actor)).rejects.toMatchObject({ response: { blockers: expect.arrayContaining([
@@ -408,7 +441,7 @@ describe('PlanningService', () => {
     const routeAssignments = createRepo();
     const service = createPlanningService(
       routePlans, groups, stops, jobs,
-      createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]),
+      createRepo([{ id: 'stop-1', organizationId: 'org-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]),
       createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available' }]),
       createRepo([{ id: 'drv-1', organizationId: 'org-1' }]),
       createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, location: { lat: 39.0997, lng: -94.5786 } }]),
@@ -440,7 +473,7 @@ describe('PlanningService', () => {
     jobs.items[0].signaturePolicy = { id: 'optional', delivery: false };
     routePlans.items[0].metrics.signatureInputs = { 'job-1': { id: 'optional', delivery: 'stop-1' } };
     routePlans.items[0].metrics.vehicleShifts = testedShift();
-    const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
+    const jobStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
     const depots = createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, name: 'Main', address: 'HQ', location: { lat: 39.0997, lng: -94.5786 } }]);
@@ -461,7 +494,7 @@ describe('PlanningService', () => {
     const routePlanGroups = createRepo([]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'missing-group', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
-    const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
+    const jobStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
     const depots = createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, name: 'Main', address: 'HQ', location: { lat: 39.0997, lng: -94.5786 } }]);
@@ -486,7 +519,7 @@ describe('PlanningService', () => {
     const routePlanGroups = createRepo([{ id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1', vehicleId: 'veh-1', driverId: null, totalDistanceKm: 12, totalDurationMinutes: 60 }]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 1, palletLengthIn: 48, palletWidthIn: 40, palletHeightIn: 48, palletWeightLb: 300, stackable: true } } }]);
-    const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
+    const jobStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
     const depots = createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, name: 'Main', address: 'HQ', location: { lat: 39.0997, lng: -94.5786 } }]);
@@ -510,7 +543,7 @@ describe('PlanningService', () => {
     const routePlanGroups = createRepo([{ id: 'group-1', routePlanId: 'plan-1', groupIndex: 1, label: 'Route 1', vehicleId: 'veh-1', driverId: 'drv-1', totalDistanceKm: 12, totalDurationMinutes: 60 }]);
     const routePlanStops = createRepo([{ id: 'rps-1', routePlanId: 'plan-1', routePlanGroupId: 'group-1', jobId: 'job-1', jobStopId: 'stop-1', stopSequence: 1, isLocked: false, plannedArrival: new Date('2026-04-10T09:00:00Z') }]);
     const jobs = createRepo([{ id: 'job-1', organizationId: 'org-1', customerName: 'A', deliveryAddress: 'A St', status: 'pending', timeWindowStart: new Date('2026-04-10T09:00:00Z'), timeWindowEnd: new Date('2026-04-10T10:00:00Z'), estimatedDuration: 30, routingRequirements: { load: { palletCount: 2, palletWeightLb: 500 } } }]);
-    const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
+    const jobStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
     const depots = createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, name: 'Main', address: 'HQ', location: { lat: 39.0997, lng: -94.5786 } }]);
@@ -539,7 +572,7 @@ describe('PlanningService', () => {
     jobs.items[0].signaturePolicy = { id: 'optional', delivery: false };
     routePlans.items[0].metrics.signatureInputs = { 'job-1': { id: 'optional', delivery: 'stop-1' } };
     routePlans.items[0].metrics.vehicleShifts = testedShift();
-    const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
+    const jobStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
     const depots = createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, name: 'Main', address: 'HQ', location: { lat: 39.0997, lng: -94.5786 } }]);
@@ -579,7 +612,7 @@ describe('PlanningService', () => {
     jobs.items[0].signaturePolicy = { id: 'optional', delivery: false };
     routePlans.items[0].metrics.signatureInputs = { 'job-1': { id: 'optional', delivery: 'stop-1' } };
     routePlans.items[0].metrics.vehicleShifts = testedShift();
-    const jobStops = createRepo([{ id: 'stop-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
+    const jobStops = createRepo([{ id: 'stop-1', organizationId: 'org-1', jobId: 'job-1', stopOrder: 1, stopType: 'DROPOFF', address: 'A St', serviceDurationMinutes: 10 }]);
     const vehicles = createRepo([{ id: 'veh-1', organizationId: 'org-1', status: 'available', licensePlate: 'TRK-1' }]);
     const drivers = createRepo([{ id: 'drv-1', organizationId: 'org-1' }]);
     const depots = createRepo([{ id: 'dep-1', organizationId: 'org-1', isPrimary: true, name: 'Main', address: 'HQ', location: { lat: 39.0997, lng: -94.5786 } }]);

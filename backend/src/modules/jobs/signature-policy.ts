@@ -1,5 +1,6 @@
 import type { Job } from './entities/job.entity';
 import type { JobStop } from './entities/job-stop.entity';
+import { samePoint } from './current-job-stops';
 
 type Input = { id: string; delivery: string; pickup?: string };
 type Stop = { jobId: string; jobStopId: string };
@@ -22,6 +23,8 @@ export function signatureInputs(jobs: Job[], byJob: Map<string, JobStop[]>) {
     const delivery = stops.find(s => s.stopType === 'DROPOFF' || s.stopType === 'SERVICE');
     const pickup = stops.find(s => s.stopType === 'PICKUP');
     if (!policy || !delivery || delivery.address !== job.deliveryAddress ||
+        !samePoint(delivery.location, job.deliveryLocation) ||
+        (pickup && !samePoint(pickup.location, job.pickupLocation)) ||
         stops.some(s => s.organizationId !== job.organizationId || s.jobId !== job.id) ||
         stops.length !== (job.pickupAddress ? 2 : 1) ||
         (job.pickupAddress ? pickup?.address !== job.pickupAddress : !!pickup)) continue;

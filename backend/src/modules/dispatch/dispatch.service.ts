@@ -74,7 +74,7 @@ import {
 import { validateRerouteActionPayload } from './reroute-action-validation';
 import { requireSolvedCargo, solvedCargoInputs } from './operational-cargo';
 import { signatureInputs, signatureMismatch, transferSignatureInput } from '../jobs/signature-policy';
-import { JobStop } from '../jobs/entities/job-stop.entity';
+import { currentJobStops } from '../jobs/current-job-stops';
 import { assertSplitRouteConsistency, splitRouteJobIds } from './split-route';
 import { resolveAuthenticatedOverrideIdentity, validateRerouteOverride } from './reroute-override';
 import {
@@ -439,19 +439,17 @@ export class DispatchService {
             j.signaturePolicy.id !== solved?.[j.id])) {
           throw new BadRequestException('SIGNATURE_REVIEW_REQUIRED: Review signatures in Jobs and solve in Planning.');
         }
-        const sources = manager.getRepository(JobStop);
-        const existing = await sources.find({ where: { organizationId, jobId: In(route.jobIds) },
-          lock: { mode: 'pessimistic_read' } });
-        const byJob = new Map<string, JobStop[]>();
-        for (const source of existing) byJob.set(source.jobId, [...(byJob.get(source.jobId) ?? []), source]);
-        for (const job of ordered) {
-          if (!byJob.has(job.id)) byJob.set(job.id, [await sources.save(sources.create({
-            organizationId, jobId: job.id, stopOrder: 1, stopType: 'DROPOFF', address: job.deliveryAddress,
-            location: job.deliveryLocation, timeWindowStart: job.timeWindowStart, timeWindowEnd: job.timeWindowEnd,
-            serviceDurationMinutes: Math.max(10, Math.round(Number(job.estimatedDuration)) || 15),
-            notes: job.specialInstructions || job.notes || null,
-          }))]);
+        const solvedStops = route.routeData?.route;
+        if (!Array.isArray(solvedStops) || solvedStops.length !== ordered.length ||
+            ordered.some((job, index) => {
+              const stop = solvedStops[index];
+              return stop?.job_id !== job.id || !job.deliveryLocation ||
+                stop.location?.latitude !== job.deliveryLocation.lat ||
+                stop.location?.longitude !== job.deliveryLocation.lng;
+            })) {
+          throw new BadRequestException('STOP_REOPTIMIZATION_REQUIRED');
         }
+        const byJob = await currentJobStops(manager, ordered, organizationId);
         const inputs = signatureInputs(ordered, byJob);
         if (ordered.some(j => !inputs[j.id])) throw new BadRequestException('SIGNATURE_REVIEW_REQUIRED');
         route.routeData = { ...route.routeData, signatureInputs: inputs };
