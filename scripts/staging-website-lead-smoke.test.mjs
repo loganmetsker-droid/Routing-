@@ -16,6 +16,13 @@ test('strict smoke hands the public-site origin to the lead acceptance check', (
   assert.equal(stage.if, "steps.release_plan.outputs.verify_staging == 'true'");
   assert.equal(stage.env.STAGING_WEBSITE_LEAD_EXERCISE, '${{ vars.STAGING_WEBSITE_LEAD_EXERCISE }}');
   assert.equal(stage.env.STAGING_LEAD_VERIFIED_INBOX, '${{ secrets.STAGING_LEAD_VERIFIED_INBOX }}');
+  const preflight = workflow.jobs.promote.steps.find(step => step.name?.startsWith('Require strict staging smoke'));
+  for (const step of [preflight, stage]) {
+    assert.equal(step.env.LEAD_INTAKE_EMAIL, '${{ secrets.LEAD_INTAKE_EMAIL }}');
+    assert.equal(step.env.STAGING_LEAD_VERIFIED_INBOX, '${{ secrets.STAGING_LEAD_VERIFIED_INBOX }}');
+  }
+  const boundary = workflow.jobs.promote.steps.find(step => step.name === 'Prove frontend artifact separation');
+  assert.equal(boundary.env.TROVAN_RELEASE_TARGET, '${{ inputs.target }}');
 });
 
 const frontendUrl = 'https://website.staging.example.test';

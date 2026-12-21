@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   commonReleaseEnvironmentNames,
@@ -10,6 +11,28 @@ import {
 
 const configuredEnvironment = (names) =>
   Object.fromEntries(names.map((name) => [name, `configured-${name}`]));
+
+test('the name inventory accounts for every protected workflow input and keeps staging out of production', () => {
+  const yaml = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
+  const referenced = new Set([...yaml.matchAll(/\b(?:vars|secrets)\.([A-Z][A-Z0-9_]+)/g)].map(match => match[1]));
+  const listed = [...commonReleaseEnvironmentNames, ...stagingReleaseEnvironmentNames,
+    ...productionReleaseEnvironmentNames, 'TROVAN_STAGING_INITIAL_ACTIVATION_SHA', 'WEBSOCKET_URL'];
+  assert.equal(new Set(listed).size, listed.length, 'each input needs exactly one classification');
+  assert.deepEqual(new Set(listed), referenced);
+  for (const key of ['STAGING_OPERATOR_AUTH_TOKEN', 'STAGING_LEAD_VERIFIED_INBOX',
+    'TROVAN_STAGING_STAFF_ACCESS_SESSION', 'TROVAN_ALLOW_STAGING_PERSISTENCE_WRITES']) {
+    assert.ok(validateReleaseEnvironment('staging', {}).missing.includes(key));
+    assert.ok(!validateReleaseEnvironment('production', {}).missing.includes(key));
+  }
+});
+
+test('the socket override is optional but the API origin, Staff origin and maps key are not', () => {
+  for (const target of ['staging', 'production']) {
+    const missing = validateReleaseEnvironment(target, { WEBSOCKET_URL: 'https://socket.example.test' }).missing;
+    for (const key of ['BACKEND_URL', 'STAFF_FRONTEND_URL', 'ESRI_BASEMAP_BROWSER_KEY']) assert.ok(missing.includes(key));
+    assert.ok(!validateReleaseEnvironment(target, {}).missing.includes('WEBSOCKET_URL'));
+  }
+});
 
 test('accepts a complete staging release environment without returning values', () => {
   const environment = configuredEnvironment([
