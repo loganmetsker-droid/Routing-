@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -20,6 +20,42 @@ async function fixture(customerCode = 'Customer dashboard', staffCode = 'Website
 
 test('accepts separate customer and staff artifacts', async () => {
   await assert.doesNotReject(verifyStaffArtifactBoundary(await fixture()));
+});
+
+for (const [side, file, marker] of [
+  ['customerDir', 'unused.js', 'x-trovan-support-capability'],
+  ['customerDir', 'unused.mjs', '/api/staff/support-sessions'],
+  ['customerDir', 'main.js.map', 'enrollment.fixture_first_owner'],
+  ['staffDir', 'unused.js', 'Staff workspace · synthetic fixture'],
+  ['staffDir', 'unused.bin', 'TROVAN_FIRST_OWNER_FIXTURE_ENABLED'],
+  ['staffDir', 'enroll-first-owner-fixture.mjs', ''],
+  ['customerDir', 'unused.bin', 'TROVAN_PROTECTED_REHEARSAL'],
+  ['staffDir', 'unused.js', 'Simulated WorkOS code'],
+  ['staffDir', 'desk.html', 'Trovan Staff · Local rehearsal'],
+  ['customerDir', 'operator.js', 'rehearsal.staff_bound'],
+  ['staffDir', 'desk.mjs', 'trovan_local_'],
+  ['customerDir', 'identity.js', 'https://workos.example.test'],
+]) {
+  test(`rejects out-of-scope ${file} in ${side} even when unreferenced`, async () => {
+    const dirs = await fixture();
+    await writeFile(path.join(dirs[side], 'assets', file), marker);
+    for (const target of ['production', 'staging']) {
+      await assert.rejects(verifyStaffArtifactBoundary({ ...dirs, target }), /staff-only|fixture|source map/);
+    }
+  });
+}
+
+test('allows Staff support reads only in explicitly selected staging artifacts', async () => {
+  const dirs = await fixture(undefined, 'Website requests /api/staff/organizations /api/staff/support-sessions');
+  await assert.rejects(verifyStaffArtifactBoundary(dirs), /production/);
+  await assert.rejects(verifyStaffArtifactBoundary({ ...dirs, target: 'preview' }), /target/);
+  await assert.doesNotReject(verifyStaffArtifactBoundary({ ...dirs, target: 'staging' }));
+});
+
+test('rejects symlinks rather than skipping or following extra content', async () => {
+  const dirs = await fixture();
+  await symlink('main.js', path.join(dirs.staffDir, 'assets', 'linked.js'));
+  await assert.rejects(verifyStaffArtifactBoundary(dirs), /symbolic link/);
 });
 
 test('rejects staff-only lead and organization code in the customer artifact', async () => {

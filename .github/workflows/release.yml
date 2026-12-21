@@ -316,6 +316,8 @@ jobs:
         run: npm run build:staff --workspace=frontend -- --mode staff-release-production
 
       - name: Prove frontend artifact separation
+        env:
+          TROVAN_RELEASE_TARGET: ${{ inputs.target }}
         run: |
           npm run release:verify-staff-boundary
           node --test scripts/staff-build-headers.test.mjs

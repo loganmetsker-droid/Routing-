@@ -4,19 +4,40 @@ import { fileURLToPath } from 'node:url';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const frontendRoot = path.resolve(path.dirname(scriptPath), '../frontend');
-const textAsset = /\.(?:html|js|css|json)$/i;
+const fixtureMarkers = [
+  'TROVAN_PROTECTED_REHEARSAL', 'TROVAN_REHEARSAL_BROWSER', 'rehearsal.staff_bound',
+  'Simulated WorkOS code', 'Trovan Staff · Local rehearsal', 'trovan_local_',
+  'workos.example.test', 'protected-rehearsal', 'synthetic-workos',
+  'TROVAN_FIRST_OWNER_FIXTURE_ENABLED', 'enrollment.fixture_first_owner', 'fixture-enrollment-001',
+  'trovan-synthetic-only', 'trovan-synthetic-enrollment-001', 'first-owner-fixture',
+  'Staff workspace areas', 'Staff workspace · synthetic fixture', 'VITE_STAFF_WORKSPACE_FIXTURE',
+  'Review jobs and correct an unstarted job label',
+];
+const supportMarkers = [
+  'x-trovan-support-capability', '/api/staff/support-sessions', 'Support workspace views', 'support_session.start',
+];
+const bridgeMarkers = [
+  'TROVAN_WEBSITE_LEAD_BRIDGE_SECRET', 'X-Trovan-Bridge-Token', 'intake-bridge-stage.trytrovan.com',
+];
 
-async function readTextAssets(root) {
+// Inspect unreferenced chunks and static downloads too. Keep only the marker
+// results in memory, not a concatenated copy of the entire media bundle.
+async function scanAssets(root, rules, required = new Set()) {
   const entries = await readdir(root, { withFileTypes: true });
-  const result = [];
   for (const entry of entries) {
     const target = path.join(root, entry.name);
-    if (entry.isDirectory()) result.push(...await readTextAssets(target));
-    else if (entry.isFile() && textAsset.test(entry.name)) {
-      result.push({ path: target, content: await readFile(target, 'utf8') });
+    if (entry.isSymbolicLink()) throw new Error('browser artifact contains a symbolic link');
+    if (!entry.isDirectory() && !entry.isFile()) throw new Error('unexpected browser artifact entry');
+    if (/\.map$/i.test(entry.name)) throw new Error('browser artifact contains a source map');
+    const content = entry.isFile() ? await readFile(target) : null;
+    for (const [markers, message] of rules) {
+      if (markers.some(marker => entry.name.includes(marker) || content?.includes(marker))) throw new Error(message);
+    }
+    if (entry.isDirectory()) await scanAssets(target, rules, required);
+    else if (/\.(?:html|m?js)$/i.test(entry.name)) {
+      for (const marker of required) if (content.includes(marker)) required.delete(marker);
     }
   }
-  return result;
 }
 
 /**
@@ -26,12 +47,31 @@ async function readTextAssets(root) {
 export async function verifyStaffArtifactBoundary({
   customerDir = path.join(frontendRoot, 'dist'),
   staffDir = path.join(frontendRoot, 'dist-staff'),
+  target = 'production',
 } = {}) {
-  const [customerIndex, staffIndex, customerAssets, staffAssets] = await Promise.all([
+  if (!['production', 'staging'].includes(target)) throw new Error('invalid artifact target');
+  const common = [
+    [fixtureMarkers, 'browser artifact contains local fixture code'],
+    [bridgeMarkers, 'browser artifacts contain private website lead bridge configuration'],
+  ];
+  const required = new Set(['Website requests', '/api/staff/organizations']);
+  const staffRules = [
+    ...common,
+    [['DispatchBoardOpsPage', 'DriverWorkspacePage', 'RoutingWorkspacePage', 'JobsPageEnhancedV2'],
+      'staff artifact contains customer workspace code'],
+    [['preview-auth-bypass', 'preview-data-mode'], 'staff artifact contains preview-only code'],
+  ];
+  if (target === 'production') staffRules.push([supportMarkers, 'production staff artifact contains support code']);
+  await Promise.all([
+    scanAssets(customerDir, [...common, [
+      ['Website requests', 'Website receipt ID', '/api/marketing-leads/website/', '/api/staff/',
+        'Trovan Company Operations', ...supportMarkers], 'customer artifact contains staff-only code',
+    ]]),
+    scanAssets(staffDir, staffRules, required),
+  ]);
+  const [customerIndex, staffIndex] = await Promise.all([
     readFile(path.join(customerDir, 'index.html'), 'utf8'),
     readFile(path.join(staffDir, 'index.html'), 'utf8'),
-    readTextAssets(customerDir),
-    readTextAssets(staffDir),
   ]);
   if (!customerIndex.includes('<title>TryTrovan')) {
     throw new Error('customer artifact is not the expected TryTrovan build');
@@ -43,32 +83,14 @@ export async function verifyStaffArtifactBoundary({
     throw new Error('staff artifact must be noindex');
   }
 
-  const customerContent = customerAssets.map((asset) => asset.content).join('\n');
-  const staffContent = staffAssets.map((asset) => asset.content).join('\n');
-  if (['Website requests', 'Website receipt ID', '/api/marketing-leads/website/', '/api/staff/organizations', 'Trovan Company Operations']
-    .some((marker) => customerContent.includes(marker))) {
-    throw new Error('customer artifact contains staff-only code');
-  }
-  if (!staffContent.includes('Website requests') ||
-      !staffContent.includes('/api/staff/organizations')) {
+  if (required.size) {
     throw new Error('staff artifact is missing required operator code');
-  }
-  if (['DispatchBoardOpsPage', 'DriverWorkspacePage', 'RoutingWorkspacePage', 'JobsPageEnhancedV2']
-    .some((marker) => staffContent.includes(marker))) {
-    throw new Error('staff artifact contains customer workspace code');
-  }
-  if (['preview-auth-bypass', 'preview-data-mode'].some((marker) => staffContent.includes(marker))) {
-    throw new Error('staff artifact contains preview-only code');
-  }
-  if (['TROVAN_WEBSITE_LEAD_BRIDGE_SECRET', 'X-Trovan-Bridge-Token', 'intake-bridge-stage.trytrovan.com']
-    .some(marker => staffContent.includes(marker) || customerContent.includes(marker))) {
-    throw new Error('browser artifacts contain private website lead bridge configuration');
   }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
   try {
-    await verifyStaffArtifactBoundary();
+    await verifyStaffArtifactBoundary({ target: process.env.TROVAN_RELEASE_TARGET });
     process.stdout.write('Separate staff/customer artifact boundary passed.\n');
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);

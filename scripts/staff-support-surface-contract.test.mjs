@@ -78,13 +78,15 @@ test('new or removed staff support writes require explicit allowlist review', ()
 });
 
 test('workspace and production staff support flags must stay fail-closed', () => {
-  const vite = 'assertStaffBuildPolicy({ mode, env });';
+  const vite = 'assertStaffBuildPolicy({ mode, env, command });';
   const env = 'TROVAN_SUPPORT_WRITES_ENABLED=false\n';
   assert.doesNotThrow(() => assertStaffWorkspaceFailClosed('workspaceAccessEnabled: false', vite, env));
   assert.throws(() => assertStaffWorkspaceFailClosed('workspaceAccessEnabled: true', vite, env), /workspace access/);
   assert.throws(() => assertStaffWorkspaceFailClosed('workspaceAccessEnabled: false', vite,
     'TROVAN_SUPPORT_WRITES_ENABLED=true'), /default support writes off/);
   assert.throws(() => assertStaffWorkspaceFailClosed('workspaceAccessEnabled: false', '', env), /production staff build/);
+  assert.throws(() => assertStaffWorkspaceFailClosed('workspaceAccessEnabled: false',
+    'assertStaffBuildPolicy({ mode, env });', env), /production staff build/);
 });
 
 test('backend support session entry and data reads require an explicit default-off gate', () => {

@@ -51,7 +51,13 @@ export async function withFirstFleetLocalStack(callback, { reviewedRoad = false,
   return runIsolated(callback);
 }
 
-async function runIsolated(callback, road) {
+export async function withFirstOwnerDatabase(callback) {
+  const { requireFirstOwnerFixture, runFirstOwnerFixture } = await import('./first-owner-fixture.mjs');
+  requireFirstOwnerFixture();
+  return runIsolated(callback, undefined, runFirstOwnerFixture);
+}
+
+async function runIsolated(callback, road, enrollFixture) {
   const main = join(root, 'backend/dist/backend/src/main.js');
   assert.ok(existsSync(main), 'Build the backend before starting the rehearsal');
   for (const dir of [root, join(root, 'frontend'), join(root, 'backend')]) {
@@ -120,7 +126,7 @@ async function runIsolated(callback, road) {
   }
   let offline;
   try {
-    if (!road) {
+    if (!road && !enrollFixture) {
       offline = createServer((_req, res) => { res.writeHead(503); res.end('Local optimizer deliberately unavailable'); });
       await new Promise((ok, fail) => offline.once('error', fail).listen(offlinePort, loopback, ok));
     }
@@ -151,6 +157,12 @@ async function runIsolated(callback, road) {
     run(process.execPath, [migrationCli, 'migration:run', '-d', join(dirname(main), 'data-source.js')], runtime);
     assert.match(checkDb('SELECT postgis_lib_version()'), /^3\./);
     console.log('Local empty database migrated; PostGIS verified.');
+    if (enrollFixture) {
+      return await callback({
+        checkDb,
+        enrollSyntheticFirstOwner: options => enrollFixture({ port: pgPort, database: dbName, password: pw }, options),
+      });
+    }
     const redisConfig = join(scratch, 'redis.conf');
     writeFileSync(redisConfig, ['bind 127.0.0.1', 'port ' + redisPort, 'protected-mode yes', 'requirepass ' + redisPw,
       'save ""', 'appendonly no', 'dir "' + work + '"'].join('\n'), { mode: 0o600 });

@@ -1,0 +1,37 @@
+* { box-sizing: border-box }
+body { margin:0; font: 1rem/1.55 system-ui,sans-serif; color:#162c25; background:#fafbf9 }
+header { display:flex; flex-wrap:wrap; gap:12px 22px; align-items:center; padding:16px 5%; background:#192f2a; color:white }
+header span { color:#d6e5dd; font-size:.875rem }
+header button { margin-left:auto }
+main { max-width:800px; margin:auto; padding:32px 5% 80px; box-sizing:content-box }
+h1,h2 { text-wrap:balance; line-height:1.2; margin:0 0 12px; letter-spacing:-.025em }
+h1 { font-size:1.875rem }
+h2 { font-size:1.125rem }
+p { max-width:68ch; margin:8px 0 20px; color:#455950 }
+dl { display:grid; grid-template-columns: 10rem minmax(0,1fr); margin:24px 0 }
+dt,dd { margin:0; border-top:1px solid #d2dcd6; padding:8px 0; overflow-wrap:anywhere }
+dt { color:#455950 }
+dd { font-weight:500 }
+form { padding:24px 0; border-top:1px solid #d2dcd6 }
+label { display:block; font-weight:550; margin:0 0 14px }
+input:not([type=checkbox]) { display:block; padding:10px 12px; margin-top:5px; width:100%; max-width:32rem; border:1px solid #81978b; border-radius:6px; font:inherit; color:inherit; caret-color:#286847 }
+input[type=checkbox] { margin:0 9px 0 0; height:18px; width:18px; vertical-align:middle; accent-color:#286847 }
+button { border-radius:6px; border:1px solid #789384; font:inherit; font-weight:600; color:#20583b; background:white; min-height:44px; padding:8px 14px; cursor:pointer; margin:3px 8px 3px 0 }
+button:hover { background:#edf5ef }
+button[type=submit] { background:#286847; color:white; border-color:#286847 }
+button[type=submit]:hover { background:#20583b }
+button:active { transform:translateY(1px) }
+button:disabled { opacity:.6; cursor:wait }
+:focus-visible { outline:3px solid #197657; outline-offset:3px }
+header :focus-visible { outline-color:white }
+::selection { color:#162c25; background:#c4e9d4 }
+#status { font-variant-numeric:tabular-nums; color:#286847 }
+#status:not(:empty) { margin-bottom:16px }
+#error { color:#922934; font-weight:600 }
+@media(max-width:560px) {
+  header span { order:3; width:100% }
+  dl { display:block }
+  dt { padding-bottom:0; font-size:.875rem }
+  dd { border:0; padding-top:0 }
+  main { padding-top:24px }
+}
