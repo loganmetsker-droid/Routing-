@@ -6,6 +6,40 @@ from app.solver import build_time_matrix, solve_optimize_request
 
 
 class SolverContractTest(unittest.TestCase):
+    def pair_request(self, **pickup):
+        return OptimizeRequest(
+            plan_date=datetime(2030, 1, 1, 8),
+            vehicles=[dict(id=v, start_lat=39.1, start_lng=-94.5, max_route_minutes=90)
+                      for v in ("a", "b")],
+            stops=[
+                dict(id="delivery", pickup_id="pickup", lat=39.1, lng=-94.5,
+                     service_minutes=15, allowed_vehicle_ids=["a"]),
+                {**dict(id="pickup", lat=39.12, lng=-94.52, service_minutes=10,
+                        tw_start=datetime(2030, 1, 1, 8, 15)), **pickup},
+            ],
+        )
+
+    def test_pair_visits_origin_before_nearer_delivery_and_accounts_for_travel(self):
+        result = solve_optimize_request(self.pair_request())
+        route, = [r for r in result.routes if r.ordered_stops]
+        self.assertEqual(route.vehicle_id, "a")
+        self.assertEqual([s.stop_id for s in route.ordered_stops], ["pickup", "delivery"])
+        self.assertGreater(route.total_distance_m, 4000)
+        self.assertGreater(route.total_duration_s, (15 + 10 + 15) * 60)
+
+    def test_pair_drops_together_for_distance_split_or_missed_window(self):
+        for change in [dict(lat=43), dict(allowed_vehicle_ids=["b"]),
+                       dict(tw_end=datetime(2030, 1, 1, 7, 55))]:
+            with self.subTest(change=change):
+                result = solve_optimize_request(self.pair_request(**change))
+                self.assertCountEqual(result.unassigned_stop_ids, ["pickup", "delivery"])
+                self.assertFalse(any(r.ordered_stops for r in result.routes))
+
+    def test_rejects_unresolvable_and_duplicate_leg_ids(self):
+        for change in [dict(id="delivery"), dict(id="other"), dict(pickup_id="delivery")]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.pair_request(**change)
+
     def test_build_time_matrix_returns_square_matrix(self):
         matrix = build_time_matrix([(39.1, -94.5), (39.2, -94.6), (39.3, -94.7)])
 

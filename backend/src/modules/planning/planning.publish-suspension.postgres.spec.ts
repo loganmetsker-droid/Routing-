@@ -64,7 +64,8 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
       timeWindowStart: new Date('2030-01-01T10:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T11:00:00Z') });
     await db.getRepository(JobStop).save({ id: sourceStop, organizationId, jobId: job.id,
-      stopType: 'DROPOFF', stopOrder: 1, address: job.deliveryAddress, location: job.deliveryLocation });
+      stopType: 'DROPOFF', stopOrder: 1, address: job.deliveryAddress, location: job.deliveryLocation,
+      timeWindowStart: job.timeWindowStart, timeWindowEnd: job.timeWindowEnd, serviceDurationMinutes: 15 });
     const plan = await db.getRepository(RoutePlan).save({ organizationId,
       serviceDate: '2030-01-01', status: 'READY', objective: 'distance', warnings: [warning],
       metrics: { signatureInputs: { [job.id]: { id: 'optional', delivery: sourceStop } },
@@ -261,12 +262,114 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     expect(state.job).toMatchObject({ status: 'scheduled', assignedRouteId: state.routes[0].id });
   });
 
-  it.each(['driver', 'vehicle'])('allows exactly one of two competing publications sharing a %s', async resource => {
+  it.each(['cancelled', 'archived', 'in_progress', 'scheduled', 'failed', 'archivedAt', 'assignedRouteId'])(
+    'does not reclaim a job changed after preflight: %s', async field => {
+      const f = await fixture();
+      const change = field === 'archivedAt' ? { archivedAt: new Date() } :
+        field === 'assignedRouteId' ? { assignedRouteId: randomUUID() } : { status: field };
+      await db.getRepository(Job).update(f.job.id, change);
+      await expect(f.service.publish(f.plan.id, { organizationId: f.organizationId })).rejects.toThrow(/no longer available/);
+      const state = await freshState(f);
+      expect(state.job).toMatchObject(change);
+      expect(state.plan.status).toBe('READY');
+      expect([state.routes, state.stops, state.assignments]).toEqual([[], [], []]);
+    });
+
+  it('refuses a legacy pickup expansion, then publishes both solved visits with distinct proof and times', async () => {
+    const f = await fixture({ driverId: randomUUID() });
+    const actor = { organizationId: f.organizationId };
+    const policy = { id: randomUUID(), pickup: false, delivery: true };
+    await db.getRepository(Job).update(f.job.id, {
+      pickupAddress: 'Origin', pickupLocation: { lat: 39.15, lng: -94.55 }, signaturePolicy: policy,
+    });
+    const { job } = await freshState(f);
+    const byJob = await f.service.ensureJobStopsForJobs([job], f.organizationId);
+    const [origin, dock] = byJob.get(job.id);
+    const stops = db.getRepository(RoutePlanStop);
+    const first = await stops.findOneByOrFail({ routePlanId: f.plan.id });
+    const start = job.timeWindowStart;
+    const end = new Date(start.getTime() + 20 * 60000);
+    await stops.update(first.id, { jobStopId: origin.id, plannedArrival: start });
+    await stops.save({ routePlanId: f.plan.id, routePlanGroupId: first.routePlanGroupId,
+      jobId: job.id, jobStopId: dock.id, stopSequence: 2, plannedArrival: end });
+    await db.getRepository(RoutePlanGroup).update(first.routePlanGroupId, { totalDurationMinutes: 180 });
+    const metrics = { ...f.plan.metrics,
+      vehicleShifts: { [f.vehicle.id]: { ...f.plan.metrics.vehicleShifts[f.vehicle.id], durationSeconds: 10800 } },
+      signatureInputs: { [job.id]: {
+      id: policy.id, pickup: origin.id, delivery: dock.id,
+    } } };
+    const plans = db.getRepository(RoutePlan);
+    for (const order of [null, [dock.id], [dock.id, origin.id]]) {
+      await plans.update(f.plan.id, { metrics: { ...metrics, solvedStopIds: { [f.vehicle.id]: order } } });
+      await expect(f.service.publish(f.plan.id, actor)).rejects.toThrow(/must be solved together/);
+      expect((await freshState(f)).routes).toHaveLength(0);
+    }
+    const solved = [origin.id, dock.id];
+    await plans.update(f.plan.id, { metrics: { ...metrics, solvedStopIds: { [f.vehicle.id]: solved } } });
+    await f.service.publish(f.plan.id, actor);
+    const state = await freshState(f);
+    expect(state.routes).toMatchObject([{ jobIds: [job.id], routeData: { solvedStopIds: solved } }]);
+    expect(state.stops.sort((a, b) => a.stopSequence - b.stopSequence)).toMatchObject([
+      { jobStopId: origin.id, plannedArrival: start, proofRequired: false },
+      { jobStopId: dock.id, plannedArrival: end, proofRequired: true },
+    ]);
+  });
+
+  it('rolls back the full batch when one member was cancelled', async () => {
+    const f = await fixture();
+    const stale = await fixture({ organizationId: f.organizationId });
+    const lane = await db.getRepository(RoutePlanGroup).findOneByOrFail({ routePlanId: f.plan.id });
+    const source = await db.getRepository(JobStop).findOneByOrFail({ jobId: stale.job.id });
+    await db.getRepository(RoutePlanStop).save({ routePlanId: f.plan.id, routePlanGroupId: lane.id,
+      jobId: stale.job.id, jobStopId: source.id, stopSequence: 2 });
+    await db.getRepository(RoutePlan).update(f.plan.id, { metrics: { ...f.plan.metrics,
+      cargoInputs: { ...f.plan.metrics.cargoInputs, ...stale.plan.metrics.cargoInputs },
+      signatureInputs: { ...f.plan.metrics.signatureInputs, ...stale.plan.metrics.signatureInputs } } });
+    await db.getRepository(Job).update(stale.job.id, { status: 'cancelled' });
+    await expect(f.service.publish(f.plan.id, { organizationId: f.organizationId })).rejects.toThrow(/no longer available/);
+    const state = await freshState(f);
+    expect(state.job).toMatchObject({ status: 'pending', assignedRouteId: null });
+    expect((await freshState(stale)).job).toMatchObject({ status: 'cancelled', assignedRouteId: null });
+    expect([state.routes, state.stops, state.assignments]).toEqual([[], [], []]);
+  });
+
+  it.each(['timeWindowStart', 'timeWindowEnd', 'estimatedDuration'])(
+    'refuses a changed %s under lock and retains the original stop when re-solving', async field => {
+      const f = await fixture();
+      const actor = { organizationId: f.organizationId, userId: randomUUID(), roles: ['DISPATCHER'] };
+      const original = await db.getRepository(JobStop).findOneByOrFail({ jobId: f.job.id });
+      const Jobs = compiled('modules/jobs/jobs.service.js').JobsService;
+      const jobs = new Jobs(db.getRepository(Job), db.getRepository(compiled('modules/customers/entities/customer.entity.js').Customer));
+      const value = field === 'estimatedDuration' ? 60 :
+        field === 'timeWindowStart' ? '2030-01-01T10:15:00Z' : '2030-01-01T10:45:00Z';
+      await jobs.update(f.job.id, { [field]: value, expectedRevision: f.job.revision }, actor);
+      await expect(f.service.publish(f.plan.id, actor)).rejects.toThrow(/appointment or service duration/i);
+      const state = await freshState(f);
+      expect(state.routes).toHaveLength(0);
+      const current = await f.service.ensureJobStopsForJobs([state.job], f.organizationId);
+      const [replacement] = current.get(f.job.id);
+      expect(replacement.id).not.toBe(original.id);
+      expect(replacement).toMatchObject({ timeWindowStart: state.job.timeWindowStart, timeWindowEnd: state.job.timeWindowEnd,
+        serviceDurationMinutes: field === 'estimatedDuration' ? 60 : 15 });
+      const before = await db.getRepository(JobStop).findOneByOrFail({ id: original.id });
+      expect(before).toMatchObject({ timeWindowStart: original.timeWindowStart, timeWindowEnd: original.timeWindowEnd,
+        serviceDurationMinutes: 15, supersededAt: expect.any(Date) });
+      await expect(f.service.publish(f.plan.id, actor)).rejects.toThrow(/reoptimize/i);
+    });
+
+  it.each(['driver', 'vehicle', 'job'])('allows exactly one of two competing publications sharing a %s', async resource => {
     const driver = randomUUID();
     const one = await fixture({driverId:driver});
     const two = await fixture({organizationId:one.organizationId,
       vehicleId:resource === 'vehicle' ? one.vehicle.id : undefined, driverId:resource === 'driver' ? driver : randomUUID()});
-    // Both plans, jobs and the nonshared resource are different. Hold the same
+    if (resource === 'job') {
+      const source = await db.getRepository(JobStop).findOneByOrFail({ jobId: one.job.id });
+      await db.getRepository(RoutePlanStop).update({ routePlanId: two.plan.id },
+        { jobId: one.job.id, jobStopId: source.id });
+      await db.getRepository(RoutePlan).update(two.plan.id, { metrics: { ...two.plan.metrics,
+        cargoInputs: one.plan.metrics.cargoInputs, signatureInputs: one.plan.metrics.signatureInputs } });
+    }
+    // Both plans and nonshared resources are different. Hold the same
     // physical organization's row until both write transactions are waiting.
     const blocker = db.createQueryRunner();
     await blocker.connect(); await blocker.startTransaction();
@@ -288,6 +391,19 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
       await blocker.commitTransaction();
       const results=await requests;
       expect(results.filter(r=>r.status==='fulfilled')).toHaveLength(1);
+      if (resource === 'job') {
+        expect(results.find(r => r.status === 'rejected')).toMatchObject({ reason: { message: expect.stringMatching(/no longer available/) } });
+        const [winner, loser] = results[0].status === 'fulfilled' ? [one, two] : [two, one];
+        const retry = await winner.service.publish(winner.plan.id, { organizationId: one.organizationId });
+        const state = await freshState(one);
+        const routeId = retry.routeRuns[0].id;
+        expect(state.routes).toMatchObject([{ id: routeId, vehicleId: winner.vehicle.id, jobIds: [one.job.id] }]);
+        expect(state.job).toMatchObject({ assignedRouteId: routeId, status: 'scheduled' });
+        expect(state.stops).toMatchObject([{ routeId, jobId: one.job.id }]);
+        expect(state.assignments).toMatchObject([{ routeId, vehicleId: winner.vehicle.id }]);
+        expect((await freshState(loser)).plan.status).toBe('READY');
+        return;
+      }
       expect(results.find(r=>r.status==='rejected')).toMatchObject({reason:{response:{code:'RESOURCE_ALREADY_BOOKED'}}});
       const winner=results[0].status==='fulfilled'?one:two, loser=winner===one?two:one;
       const state=await freshState(loser);

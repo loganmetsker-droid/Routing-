@@ -58,6 +58,7 @@ import { NoticeServiceVersionChangedError, PublicTrackingLifetimeService, TimedN
 import { assertRouteOperationallyVerified, hasVerifiedRoadNetworkRouteEvidence } from './route-quality';
 import { cargoBlocker } from './operational-cargo';
 import { signatureMismatch } from '../jobs/signature-policy';
+import { coversPickups } from '../jobs/solved-pickups';
 import { hasDrawableSignature } from './signature-proof';
 import { reconcileRouteCompletion } from './route-completion';
 import { PROOF_UPLOAD_OPTIONS } from '../../common/files/proof-upload-options';
@@ -96,6 +97,12 @@ type CompletionLocationEvidence = {
   telemetryAt: string | null;
   reason: string | null;
 };
+
+function pairedStops(route: Route, jobId: string) {
+  const inputs = route.routeData?.signatureInputs as Record<string, { pickup?: string; delivery: string }> | undefined;
+  const input = inputs?.[jobId];
+  return input?.pickup ? { pickup: input.pickup, delivery: input.delivery } : undefined;
+}
 
 const TERMINAL_STOP_STATUSES = new Set([
   'SERVICED',
@@ -841,8 +848,16 @@ export class RouteRunsService {
     }
 
     const manifest = new Set(route.jobIds || []);
-    const activeJobs = new Set(stops.filter(stop => this.isOutstandingStop(stop)).map(stop => stop.jobId));
-    for (const id of this.cargoJobIds(route, stops)) {
+    const activeStops = stops.filter(stop => this.isOutstandingStop(stop));
+    const activeJobs = new Set(activeStops.map(stop => stop.jobId));
+    const cargoIds = this.cargoJobIds(route, stops);
+    const laneJobs = cargoIds.flatMap(id => cargoJobs.get(id) ?? []);
+    if (!coversPickups(laneJobs, activeStops,
+        route.routeData?.solvedStopIds, route.routeData?.signatureInputs)) {
+      blockers.push({ code: 'PICKUP_SOLVE_REQUIRED', severity: 'blocking', routeId,
+        message: 'Reoptimize pickup and delivery together in Planning before dispatch.' });
+    }
+    for (const id of cargoIds) {
       if (!manifest.has(id) || !activeJobs.has(id)) {
         blockers.push({ code: 'ROUTE_STOP_JOB_SET_CHANGED',
           message: 'Review the active stop manifest before dispatch.', jobId: id, severity: 'blocking', routeId });
@@ -851,7 +866,7 @@ export class RouteRunsService {
       const cargo = cargoBlocker(job && job.organizationId === route.organizationId ? job : undefined,
         route.routeData?.cargoInputs);
       if (cargo) blockers.push({ ...cargo, jobId: id, severity: 'blocking', routeId });
-      if (job && signatureMismatch(job, route.routeData?.signatureInputs, stops.filter(s => this.isOutstandingStop(s)))) {
+      if (job && signatureMismatch(job, route.routeData?.signatureInputs, activeStops)) {
         blockers.push({ code: 'SIGNATURE_REVIEW_REQUIRED', jobId: id, severity: 'blocking', routeId,
           message: 'Stop signatures changed. Review the job and replan before dispatch.' });
       }
@@ -1190,6 +1205,9 @@ export class RouteRunsService {
     let created = 0;
     for (const [index, stop] of stops.entries()) {
       if (TERMINAL_STOP_STATUSES.has(stop.status) || !stop.plannedArrival) continue;
+      const pair = pairedStops(route, stop.jobId);
+      if (pair && (stop.jobStopId !== pair.delivery || !stops.slice(0, index).some(previous =>
+        previous.jobId === stop.jobId && previous.jobStopId === pair.pickup && previous.status === 'SERVICED'))) continue;
       const minutesUntilArrival =
         (new Date(stop.plannedArrival).getTime() - now.getTime()) / 60_000;
       if (minutesUntilArrival > policy.onTheWayMinutesBefore) continue;
@@ -1521,7 +1539,7 @@ export class RouteRunsService {
     relatedWrite?: (stop: RouteRunStop, manager: EntityManager) => Promise<void>,
     webhook?: (stop: RouteRunStop) => RouteWebhookEvent,
   ) {
-    const { stop, serviceAccessVersion } = await this.withActiveStopMutation(stopId, actor,
+    const { stop, serviceAccessVersion, isPickup } = await this.withActiveStopMutation(stopId, actor,
       async (current, manager, route, serviceAccessVersion) => {
       if (route.status !== RouteStatus.IN_PROGRESS) {
         throw new BadRequestException(`Route has not started: ${route.status}`);
@@ -1531,6 +1549,17 @@ export class RouteRunsService {
       }
       if (nextStatus === 'ARRIVED' && current.status === 'ARRIVED') {
         throw new BadRequestException('Stop is already arrived');
+      }
+      const pair = pairedStops(route, current.jobId);
+      const isPickup = !!pair && current.jobStopId === pair.pickup;
+      if (pair && !isPickup && (nextStatus === 'ARRIVED' || nextStatus === 'SERVICED')) {
+        const pickup = await manager.getRepository(RouteRunStop).findOne({
+          where: { organizationId: route.organizationId, routeId: route.id, jobId: current.jobId, jobStopId: pair.pickup },
+          lock: { mode: 'pessimistic_read' },
+        });
+        if (current.jobStopId !== pair.delivery || pickup?.status !== 'SERVICED' || pickup.stopSequence >= current.stopSequence) {
+          throw new BadRequestException('Complete the pickup before arriving at or servicing the delivery.');
+        }
       }
       current.status = nextStatus;
       if (nextStatus === 'ARRIVED') current.actualArrival = routeEventTime();
@@ -1549,7 +1578,7 @@ export class RouteRunsService {
         const event = webhook(current);
         await this.stageWebhookEvent(manager, route.organizationId, event.eventType, event.payload);
       }
-      return { stop: current, serviceAccessVersion };
+      return { stop: current, serviceAccessVersion, isPickup };
     });
     this.audit.record({
       actorId: actor?.userId || 'system',
@@ -1567,12 +1596,13 @@ export class RouteRunsService {
       },
       metadata: { organizationId: stop.organizationId || actor?.organizationId },
     });
-    return { stop, serviceAccessVersion };
+    return { stop, serviceAccessVersion, isPickup };
   }
 
   async markArrived(stopId: string, actor?: Actor) {
-    const { stop, serviceAccessVersion } = await this.transitionStop(stopId, 'ARRIVED', actor, {}, undefined,
+    const { stop, serviceAccessVersion, isPickup } = await this.transitionStop(stopId, 'ARRIVED', actor, {}, undefined,
       (saved) => ({ eventType: 'stop.arrived', payload: { stop: saved } }));
+    if (isPickup) return { ok: true, stop };
     const route = await this.getRoute(
       stop.routeId,
       stop.organizationId || actor?.organizationId || undefined,
@@ -1599,7 +1629,7 @@ export class RouteRunsService {
       route,
       completedAt,
     );
-    const { stop, serviceAccessVersion } = await this.transitionStop(stopId, 'SERVICED', actor, {
+    const { stop, serviceAccessVersion, isPickup } = await this.transitionStop(stopId, 'SERVICED', actor, {
       completionLocationEvidence,
     }, async (current, manager) => {
       if (completionLocationEvidence.status === 'attention') {
@@ -1614,7 +1644,7 @@ export class RouteRunsService {
         }));
       }
     }, (saved) => ({ eventType: 'stop.serviced', payload: { stop: saved } }));
-    await this.notifyRouteJobs(
+    if (!isPickup) await this.notifyRouteJobs(
       route,
       'delivered',
       { routeRunStopId: stop.id, jobId: stop.jobId, expectedServiceAccessVersion: serviceAccessVersion },

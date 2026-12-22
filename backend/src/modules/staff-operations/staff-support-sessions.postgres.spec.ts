@@ -107,7 +107,7 @@ describe.skipIf(!url)('staff support-session persistence with isolated PostgreSQ
       firstName: 'Test', lastName: 'Driver', email: `${randomUUID()}@example.test`, phone: '555-0101',
       licenseNumber: `TEST-${randomUUID()}`, licenseExpiryDate: new Date('2031-01-01') });
     const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), f.customer.id),
-      customerName: 'Synthetic assignment job', pickupAddress: 'Synthetic pickup',
+      customerName: 'Synthetic assignment job', pickupAddress: '',
       deliveryAddress: 'Synthetic delivery', timeWindowStart: new Date('2030-01-01T12:00:00Z'),
       timeWindowEnd: new Date('2030-01-01T14:00:00Z') });
     const route = await db.getRepository(Route).save({ organizationId: f.customer.id,

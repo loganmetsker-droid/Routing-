@@ -69,7 +69,7 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
       employmentStatus: 'active', status: 'available',
     });
     const job = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organization.id),
-      customerName: 'Synthetic cargo', pickupAddress: 'Test pickup', deliveryAddress: 'Test dock',
+      customerName: 'Synthetic cargo', pickupAddress: '', deliveryAddress: 'Test dock',
       timeWindowStart: new Date('2030-01-01T10:00Z'), timeWindowEnd: new Date('2030-01-01T11:00Z') });
     const route = await db.getRepository(Route).save({ organizationId: organization.id, vehicleId: vehicle.id, totalDurationMinutes:60,
       driverId: driver.id, jobIds: [job.id], jobCount: 1,
@@ -426,6 +426,87 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     await expect(f.service.dispatchRoute(f.route.id,{},f.actor)).resolves.toMatchObject({ok:true});
     await expect(f.service.startRoute(f.route.id,f.actor)).rejects.toMatchObject({response:{code:'SHIFT_RESERVATION_CONFLICT'}});
     expect((await repo.findOneByOrFail({id:f.route.id})).actualStart).toBeNull();
+  });
+
+  async function runningPair() {
+    const f = await stopFixture();
+    const pickup = f.stop.jobStopId, delivery = randomUUID(), jobId = f.stop.jobId;
+    const policy = { id: randomUUID(), pickup: false, delivery: false };
+    await db.getRepository(Job).update(jobId, { pickupAddress: 'Origin', signaturePolicy: policy });
+    const drop = await db.getRepository(RouteRunStop).save({ organizationId: f.organization.id,
+      routeId: f.route.id, jobId, jobStopId: delivery, stopSequence: 2, status: 'DISPATCHED', proofRequired: false });
+    await db.getRepository(Route).update(f.route.id, { status: 'in_progress', workflowStatus: 'in_progress',
+      routeData: { ...f.route.routeData, solvedStopIds: [pickup, delivery],
+        signatureInputs: { [jobId]: { id: policy.id, pickup, delivery } } } });
+    const notice = vi.spyOn(f.service, 'notifyRouteJobs').mockResolvedValue(undefined);
+    return { ...f, drop, notice };
+  }
+
+  it('issues a delivered notice only for the completed delivery, never for pickup', async () => {
+    const f = await runningPair();
+    await f.service.markArrived(f.stop.id, f.actor);
+    await f.service.markServiced(f.stop.id, f.actor);
+    expect(f.notice).not.toHaveBeenCalled();
+    await f.service.markArrived(f.drop.id, f.actor);
+    await f.service.markServiced(f.drop.id, f.actor);
+    expect(f.notice.mock.calls.map(call => call[1])).toEqual(['arriving_soon', 'delivered']);
+    expect(f.notice.mock.calls[1][2]).toMatchObject({ routeRunStopId: f.drop.id });
+  });
+
+  it('times delivery notices from the dropoff only after its pickup even without global sequencing', async () => {
+    const f = await runningPair();
+    const now = new Date();
+    await db.getRepository(RouteRunStop).update({ routeId: f.route.id }, { plannedArrival: now });
+    Object.assign(f.service, { notificationsService: {
+      getCustomerNotificationPolicy: async () => ({
+        onTheWayEnabled: true, onTheWayMinutesBefore: 30, onTheWayRequirePreviousCompletion: false,
+      }),
+    } });
+    await f.service.processTimedCustomerNotifications(now);
+    expect(f.notice.mock.calls.filter(([route]) => route.id === f.route.id)).toHaveLength(0);
+    await f.service.markServiced(f.stop.id, f.actor);
+    const notices = f.notice.mock.calls.filter(([route]) => route.id === f.route.id);
+    expect(notices).toHaveLength(1);
+    expect(notices[0][1]).toBe('en_route');
+    expect(notices[0][2]).toMatchObject({ routeRunStopId: f.drop.id });
+    await f.service.markServiced(f.drop.id, f.actor);
+  });
+
+  it.each(['DISPATCHED', 'FAILED', 'RESCHEDULED', 'SKIPPED'])(
+    'blocks delivery events until pickup is serviced, including %s pickup', async status => {
+      const f = await runningPair();
+      await db.getRepository(RouteRunStop).update(f.stop.id, { status });
+      const before = await db.getRepository(RouteRunStop).findOneByOrFail({ id: f.drop.id });
+      await expect(f.service.markArrived(f.drop.id, f.actor)).rejects.toThrow(/pickup/i);
+      await expect(f.service.markServiced(f.drop.id, f.actor)).rejects.toThrow(/pickup/i);
+      expect(await db.getRepository(RouteRunStop).findOneByOrFail({ id: f.drop.id })).toEqual(before);
+      expect(await db.getRepository(StopEvent).countBy({ routeRunStopId: f.drop.id })).toBe(0);
+      expect(f.notice).not.toHaveBeenCalled();
+    });
+
+  it.each(['dispatch', 'start'])('requires ordered pickup evidence and both signature flags at %s', async action => {
+    const f = await stopFixture();
+    const pickup = f.stop.jobStopId;
+    const delivery = randomUUID();
+    const jobId = f.stop.jobId;
+    const policy = { id: randomUUID(), delivery: true, pickup: false };
+    await db.getRepository(Job).update(jobId, { pickupAddress: 'Origin', signaturePolicy: policy });
+    await db.getRepository(RouteRunStop).save({ organizationId: f.organization.id, routeId: f.route.id,
+      jobId, jobStopId: delivery, stopSequence: 2, status: 'DISPATCHED', proofRequired: true });
+    const routeData = { ...f.route.routeData, signatureInputs: { [jobId]: { id: policy.id, pickup, delivery } } };
+    const routes = db.getRepository(Route);
+    const attempt = () => action === 'start' ? f.service.startRoute(f.route.id, f.actor) :
+      f.service.dispatchRoute(f.route.id, {}, f.actor);
+    for (const solvedStopIds of [null, [delivery], [pickup, pickup], [delivery, pickup]]) {
+      await routes.update(f.route.id, { routeData: { ...routeData, solvedStopIds } });
+      const before = await routes.findOneByOrFail({ id: f.route.id });
+      await expect(attempt()).rejects.toMatchObject({ response: { blockers: expect.arrayContaining([
+        expect.objectContaining({ code: 'PICKUP_SOLVE_REQUIRED' }),
+      ]) } });
+      expect(await routes.findOneByOrFail({ id: f.route.id })).toEqual(before);
+    }
+    await routes.update(f.route.id, { routeData: { ...routeData, solvedStopIds: [pickup, delivery] } });
+    await expect(attempt()).resolves.toMatchObject({ ok: true });
   });
 
   it.each(['dispatch','start'])('rejects a missing second stop before %s even when both jobs have solved cargo', async action => {

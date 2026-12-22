@@ -112,7 +112,7 @@ describe.skipIf(!url)('domain mutations stage webhook deliveries atomically', ()
         planner_diagnostics: { provenance: { matrix_mode: 'road_network', fallback_used: false } } },
     });
     await db.getRepository(Job).save(jobIds.map((id) => ({
-      ...confirmedTestJob(id, organizationId), ...draft(), assignedRouteId: route.id, status: 'scheduled',
+      ...confirmedTestJob(id, organizationId), ...draft(), pickupAddress: '', assignedRouteId: route.id, status: 'scheduled',
     })));
     const stop = await db.getRepository(RouteRunStop).save({
       organizationId, routeId: route.id, jobId: jobIds[0], jobStopId: randomUUID(),

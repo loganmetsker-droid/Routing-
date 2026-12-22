@@ -30,8 +30,9 @@ import { fleetDay, laneShift, reserve, verifySolvedShift, type FleetDay, type La
 import { activeRouteReservations, bookingsConflict, type ResourceReservation } from './route-reservation';
 import { Job, JobPriority, JobStatus } from '../jobs/entities/job.entity';
 import { JobStop } from '../jobs/entities/job-stop.entity';
-import { currentJobStops, readCurrentStops } from '../jobs/current-job-stops';
+import { canClaimJob, currentJobStops, matchesAppointment, plannableStatuses, readCurrentStops } from '../jobs/current-job-stops';
 import { signatureFlags, signatureInputs } from '../jobs/signature-policy';
+import { coversPickups } from '../jobs/solved-pickups';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Route, RouteStatus, RouteWorkflowStatus } from '../dispatch/entities/route.entity';
 import { verifiedRoadNetworkPlanProvenance } from '../dispatch/route-quality';
@@ -78,8 +79,6 @@ type PlannedJobBundle = {
   volume: number;
   serviceMinutes: number;
   location: { lat: number; lng: number };
-  windowStart: Date | null;
-  windowEnd: Date | null;
   lockedVehicleId?: string | null;
   sortKey: string;
 };
@@ -257,7 +256,7 @@ export class PlanningService {
         order: { id: 'ASC' }, lock: { mode: 'pessimistic_write' },
       });
       const revisions = new Map(current.map(job => [job.id, job.revision]));
-      if (jobs.some(job => !revisions.has(job.id) || revisions.get(job.id) !== job.revision)) {
+      if (!current.every(canClaimJob) || jobs.some(job => !revisions.has(job.id) || revisions.get(job.id) !== job.revision)) {
         throw new ConflictException('Job changed during planning; refresh and reoptimize.');
       }
       return currentJobStops(manager, current, organizationId);
@@ -272,18 +271,6 @@ export class PlanningService {
     return jobs.map((job) => {
       const stops = (stopsByJob.get(job.id) || []).slice().sort((a, b) => a.stopOrder - b.stopOrder);
       const firstWindow = stops[0]?.timeWindowStart || job.timeWindowStart || null;
-      const windowStart = stops.reduce<Date | null>((current, stop) => {
-        const candidate = stop.timeWindowStart || null;
-        if (!candidate) return current;
-        if (!current || candidate < current) return candidate;
-        return current;
-      }, job.timeWindowStart || null);
-      const windowEnd = stops.reduce<Date | null>((current, stop) => {
-        const candidate = stop.timeWindowEnd || null;
-        if (!candidate) return current;
-        if (!current || candidate > current) return candidate;
-        return current;
-      }, job.timeWindowEnd || null);
       // A missing delivery pin must not silently route a driver to the pickup.
       const location = job.deliveryLocation;
       if (
@@ -302,12 +289,7 @@ export class PlanningService {
         weight: demand.weightKg,
         volume: demand.volumeM3,
         serviceMinutes: stops.reduce((sum, stop) => sum + Math.max(1, stop.serviceDurationMinutes || 0), 0),
-        location: {
-          lat: Number(location.lat),
-          lng: Number(location.lng),
-        },
-        windowStart,
-        windowEnd,
+        location: { lat: Number(location.lat), lng: Number(location.lng) },
         lockedVehicleId: lockedVehicleByJobId.get(job.id) || null,
         sortKey: [
           10 - priorityWeight(job.priority),
@@ -469,7 +451,7 @@ export class PlanningService {
           max_route_minutes: (Date.parse(window.end) - Date.parse(window.start)) / 60000,
         };
       }),
-      stops: params.bundles.map((bundle) => {
+      stops: params.bundles.flatMap((bundle) => {
         const fits = params.vehicles.map((vehicle) => ({
           vehicle,
           fit: fitFor(vehicle, bundle),
@@ -478,24 +460,36 @@ export class PlanningService {
         const lockedEligible = bundle.lockedVehicleId
           ? eligible.filter(({ vehicle }) => vehicle.id === bundle.lockedVehicleId)
           : eligible;
-        return {
-          id: bundle.job.id,
-          lat: bundle.location.lat,
-          lng: bundle.location.lng,
-          service_minutes: Math.max(1, Math.round(bundle.serviceMinutes)),
-          tw_start: bundle.windowStart?.toISOString(),
-          tw_end: bundle.windowEnd?.toISOString(),
-          priority: priorityWeight(bundle.job.priority),
-          weight: bundle.weight,
-          volume: bundle.volume,
-          locked_vehicle_id: bundle.lockedVehicleId || null,
-          allowed_vehicle_ids: lockedEligible.map(({ vehicle }) => vehicle.id),
-          pallet_positions: eligible.length
-            ? Math.min(...eligible.map(({ fit }) => fit.totals.floorPositionsNeeded))
-            : 0,
-          sequence_constraint:
-            bundle.job.routingRequirements?.sequence?.position || 'any',
-        };
+        const pickup = bundle.stops.find(stop => stop.stopType === 'PICKUP');
+        if (Boolean(pickup) !== Boolean(bundle.job.pickupAddress) || bundle.stops.length !== (pickup ? 2 : 1)) {
+          throw new Error('Missing source stop. Review pickup and delivery before optimizing.');
+        }
+        return bundle.stops.map(stop => {
+          const location = stop.stopType === 'PICKUP' ? stop.location : bundle.location;
+          if (!location || !Number.isFinite(location.lat) || !Number.isFinite(location.lng)) {
+            throw new Error('Missing ' + stop.stopType + ' coordinates. Correct the pin and reoptimize.');
+          }
+          const unload = !!pickup && stop !== pickup;
+          const position = bundle.job.routingRequirements?.sequence?.position || 'any';
+          return {
+            id: pickup ? stop.id : bundle.job.id,
+            ...(unload ? { pickup_id: pickup.id } : {}),
+            lat: location.lat, lng: location.lng,
+            service_minutes: stop.serviceDurationMinutes,
+            tw_start: stop.timeWindowStart?.toISOString(),
+            tw_end: stop.timeWindowEnd?.toISOString(),
+            priority: priorityWeight(bundle.job.priority),
+            weight: unload ? 0 : bundle.weight,
+            volume: unload ? 0 : bundle.volume,
+            locked_vehicle_id: bundle.lockedVehicleId || null,
+            allowed_vehicle_ids: lockedEligible.map(({ vehicle }) => vehicle.id),
+            pallet_positions: !unload && eligible.length
+              ? Math.min(...eligible.map(({ fit }) => fit.totals.floorPositionsNeeded))
+              : 0,
+            sequence_constraint: (unload && position === 'first') || (stop === pickup && position === 'last')
+              ? 'any' as const : position,
+          };
+        });
       }),
     };
   }
@@ -579,22 +573,52 @@ export class PlanningService {
         .filter((group) => group.entity.vehicleId)
         .map((group) => [group.entity.vehicleId as string, group]),
     );
-    const bundleByJobId = new Map(
-      params.bundles.map((bundle) => [bundle.job.id, bundle]),
-    );
+    const legs = new Map(params.bundles.flatMap(bundle => bundle.stops.map(stop =>
+      [bundle.job.pickupAddress ? stop.id : bundle.job.id, { bundle, stop }] as const)));
+    const solvedStopIds: Record<string, string[]> = {};
+    const unserved = new Set(optimizeResponse.unassigned_stop_ids);
+    const seen = new Set<string>();
     const assignedJobIds = new Set<string>();
 
     for (const route of optimizeResponse.routes) {
       const targetGroup = groupByVehicleId.get(route.vehicle_id);
-      if (!targetGroup) continue;
+      if (!targetGroup || solvedStopIds[route.vehicle_id]) throw new Error('Unexpected optimizer vehicle.');
+      const ordered: string[] = [];
+      solvedStopIds[route.vehicle_id] = ordered;
+      const departure = epoch + (route.start_offset_seconds ?? 0) * 1000;
+      let earliestArrival = departure;
       targetGroup.entity.totalDistanceKm = Number(
         (route.total_distance_m / 1000).toFixed(2),
       );
       targetGroup.entity.totalDurationMinutes = toWholeMinutes(route.total_duration_s / 60);
       targetGroup.entity.warnings = [];
       for (const orderedStop of route.ordered_stops) {
-        const bundle = bundleByJobId.get(orderedStop.stop_id);
-        if (!bundle || assignedJobIds.has(bundle.job.id)) continue;
+        const leg = legs.get(orderedStop.stop_id);
+        if (!leg || seen.has(orderedStop.stop_id) || unserved.has(orderedStop.stop_id) ||
+            orderedStop.sequence !== ordered.length + 1) {
+          throw new Error('Invalid, duplicate or out-of-order optimizer stop.');
+        }
+        const { bundle, stop } = leg;
+        const eta = Date.parse(orderedStop.eta!);
+        if (eta < earliestArrival || (stop.timeWindowStart && eta < stop.timeWindowStart.getTime()) ||
+            (stop.timeWindowEnd && eta > stop.timeWindowEnd.getTime())) {
+          throw new Error('Solved stop does not fit the appointment. Review and reoptimize.');
+        }
+        earliestArrival = eta + stop.serviceDurationMinutes * 60000;
+        if (earliestArrival > departure + route.total_duration_s * 1000) {
+          throw new Error('Solved route does not include all service time.');
+        }
+        const pickup = bundle.stops.find(s => s.stopType === 'PICKUP');
+        if (pickup && stop !== pickup && !ordered.includes(pickup.id)) {
+          throw new Error('Pickup must be solved before delivery on the same vehicle.');
+        }
+        const lock = params.lockedStops.get(stop.id);
+        if (lock && lock.stopSequence !== ordered.length + 1) {
+          throw new Error('Solved order conflicts with a locked stop. Review and reoptimize.');
+        }
+        seen.add(orderedStop.stop_id);
+        ordered.push(stop.id);
+        if (assignedJobIds.has(bundle.job.id)) continue;
         assignedJobIds.add(bundle.job.id);
         targetGroup.bundles.push(bundle);
         targetGroup.weight += bundle.weight;
@@ -603,6 +627,12 @@ export class PlanningService {
       }
     }
 
+    for (const bundle of params.bundles) {
+      if (bundle.job.pickupAddress && assignedJobIds.has(bundle.job.id) &&
+          !bundle.stops.every(stop => seen.has(stop.id))) {
+        throw new Error('Incomplete pickup and delivery solve. Reoptimize before publishing.');
+      }
+    }
     const savedGroups = await this.routePlanGroups.save(
       groups.map((group) => ({
         ...group.entity,
@@ -636,45 +666,20 @@ export class PlanningService {
     for (const route of optimizeResponse.routes) {
       const savedGroup = savedGroupByVehicleId.get(route.vehicle_id);
       if (!savedGroup) continue;
-      let sequence = 1;
-      const usedSequences = new Set<number>();
       for (const orderedStop of route.ordered_stops) {
-        const bundle = bundleByJobId.get(orderedStop.stop_id);
-        if (!bundle) continue;
-        for (const stop of bundle.stops) {
-          const locked = params.lockedStops.get(stop.id);
-          const stopSequence = this.resolveStopSequence(
-            locked?.stopSequence,
-            usedSequences,
-            sequence,
-          );
-          planStops.push(
-            this.routePlanStops.create({
-              routePlanId: params.plan.id,
-              routePlanGroupId: savedGroup.id,
-              jobId: bundle.job.id,
-              jobStopId: stop.id,
-              stopSequence,
-              isLocked: Boolean(locked?.isLocked),
-              plannedArrival:
-                (bundle.stops.length === 1 ? new Date(orderedStop.eta!) : null) ||
-                locked?.plannedArrival ||
-                stop.timeWindowStart ||
-                bundle.windowStart,
-              plannedDeparture:
-                (bundle.stops.length === 1 ? new Date(Date.parse(orderedStop.eta!) + bundle.serviceMinutes * 60000) : null) ||
-                locked?.plannedDeparture ||
-                stop.timeWindowEnd ||
-                bundle.windowEnd,
-              metadata: {
-                stopType: stop.stopType,
-                address: stop.address,
-                objective: objectiveUsed,
-              },
-            }),
-          );
-          sequence = Math.max(sequence + 1, stopSequence + 1);
-        }
+        const { bundle, stop } = legs.get(orderedStop.stop_id)!;
+        const locked = params.lockedStops.get(stop.id);
+        planStops.push(this.routePlanStops.create({
+          routePlanId: params.plan.id,
+          routePlanGroupId: savedGroup.id,
+          jobId: bundle.job.id,
+          jobStopId: stop.id,
+          stopSequence: orderedStop.sequence,
+          isLocked: Boolean(locked?.isLocked),
+          plannedArrival: new Date(orderedStop.eta!),
+          plannedDeparture: new Date(Date.parse(orderedStop.eta!) + stop.serviceDurationMinutes * 60000),
+          metadata: { stopType: stop.stopType, address: stop.address, objective: objectiveUsed },
+        }));
       }
     }
 
@@ -682,7 +687,7 @@ export class PlanningService {
       .filter((bundle) => !assignedJobIds.has(bundle.job.id))
       .map((bundle) => {
         const reasonCodes =
-          optimizeResponse.unassigned_reasons?.[bundle.job.id] || [
+          optimizeResponse.unassigned_reasons?.[bundle.job.pickupAddress ? bundle.stops[0].id : bundle.job.id] || [
             'NO_FEASIBLE_ROUTE',
           ];
         const reasonLabels: Record<string, string> = {
@@ -702,6 +707,7 @@ export class PlanningService {
       groups: savedGroups,
       stops: planStops,
       metrics: {
+        solvedStopIds,
         vehicleShifts: Object.fromEntries(optimizeResponse.routes.filter(r => r.ordered_stops.length).map(r =>
           [r.vehicle_id, {...windows.get(r.vehicle_id)!, durationSeconds: r.total_duration_s}])),
         routeCount: optimizeResponse.routes.filter(
@@ -1126,8 +1132,8 @@ export class PlanningService {
         })
       : [];
     const plannedJobById = new Map(plannedJobs.map((job) => [job.id, job]));
-    const currentInputs = signatureInputs(plannedJobs,
-      await readCurrentStops(this.jobStops, plannedJobs, routePlan.organizationId));
+    const sources = await readCurrentStops(this.jobStops, plannedJobs, routePlan.organizationId);
+    const currentInputs = signatureInputs(plannedJobs, sources);
     const blockers: PublishBlocker[] = [];
 
     if (verifiedRoadNetworkPlanProvenance(routePlan.warnings)) {
@@ -1173,6 +1179,12 @@ export class PlanningService {
     for (const group of groups) {
       const groupStops = stops.filter((stop) => stop.routePlanGroupId === group.id);
       if (!groupStops.length) continue;
+      const groupJobs = plannedJobs.filter(job => groupStops.some(stop => stop.jobId === job.id));
+      const solved = (routePlan.metrics?.solvedStopIds as Record<string, unknown>)?.[group.vehicleId ?? ''];
+      if (!coversPickups(groupJobs, groupStops, solved, routePlan.metrics?.signatureInputs)) {
+        blockers.push({ code: 'PICKUP_SOLVE_REQUIRED', severity: 'blocking', canAcceptRisk: false,
+          groupId: group.id, message: 'Reoptimize pickup and delivery together on the same vehicle before publishing.' });
+      }
       if (!group.vehicleId) {
         blockers.push({
           code: 'MISSING_VEHICLE',
@@ -1274,6 +1286,14 @@ export class PlanningService {
         });
         continue;
       }
+      if (!canClaimJob(job)) {
+        blockers.push({ code: 'JOB_NO_LONGER_AVAILABLE', jobId, severity: 'blocking', canAcceptRisk: false,
+          message: (job.customerName || job.id) + ': Job is no longer available. Refresh and reoptimize.' });
+      }
+      if (sources.get(jobId)?.some(stop => !matchesAppointment(job, stop))) {
+        blockers.push({ code: 'APPOINTMENT_CHANGED', jobId, severity: 'blocking', canAcceptRisk: false,
+          message: (job.customerName || job.id) + ': Appointment or service duration changed. Reoptimize.' });
+      }
       const cargo = cargoBlocker(job, routePlan.metrics?.cargoInputs);
       if (!signatureFlags(job, routePlan.metrics?.signatureInputs, stops)) {
         blockers.push({ code: 'SIGNATURE_REVIEW_REQUIRED', jobId, severity: 'blocking', canAcceptRisk: false,
@@ -1321,8 +1341,7 @@ export class PlanningService {
     });
     sameOrgJobs
       .filter((job) => !plannedJobIdSet.has(job.id))
-      .filter((job) => ![JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.ARCHIVED].includes(job.status))
-      .filter((job) => !job.assignedRouteId)
+      .filter(canClaimJob)
       .forEach((job) => {
         blockers.push({
           code: 'UNASSIGNED_JOB',
@@ -1454,7 +1473,7 @@ export class PlanningService {
       },
       order: { createdAt: 'ASC' },
     });
-    const candidateJobs = jobs.filter((job) => ![JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.ARCHIVED].includes(job.status));
+    const candidateJobs = jobs.filter(canClaimJob);
     const stopsByJob = await this.ensureJobStopsForJobs(candidateJobs, organizationId);
     for (const [id, locked] of lockedStops) {
       if (!stopsByJob.get(locked.jobId)?.some(stop => stop.id === id)) {
@@ -2330,14 +2349,10 @@ export class PlanningService {
       if (!job || job.archivedAt) {
         throw new NotFoundException(`Job not found: ${dto.jobId}`);
       }
-      if (
-        [JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.ARCHIVED].includes(
-          job.status,
-        )
-      ) {
+      if (!job.assignedRouteId && !canClaimJob(job)) {
         throw new BadRequestException({
           code: 'ROUTE_INSERTION_JOB_INACTIVE',
-          message: 'Completed, cancelled, or archived jobs cannot be inserted.',
+          message: 'Only pending or unscheduled jobs can be inserted.',
         });
       }
       if (job.assignedRouteId) {
@@ -2671,11 +2686,17 @@ export class PlanningService {
       if (lockedJobs.length !== plannedIds.length) {
         throw new ConflictException('Route plan job set changed during publication; refresh and review');
       }
+      if (!lockedJobs.every(canClaimJob)) {
+        throw new ConflictException('Job is no longer available; refresh and reoptimize before publishing.');
+      }
       requireSolvedCargo(lockedJobs, currentPlan.metrics?.cargoInputs);
-      const currentInputs = signatureInputs(lockedJobs,
-        await readCurrentStops(manager.getRepository(JobStop), lockedJobs, currentPlan.organizationId));
+      const sources = await readCurrentStops(manager.getRepository(JobStop), lockedJobs, currentPlan.organizationId);
+      const currentInputs = signatureInputs(lockedJobs, sources);
       const signatures = new Map<string, Map<string, boolean>>();
       for (const job of lockedJobs) {
+        if (sources.get(job.id)?.some(stop => !matchesAppointment(job, stop))) {
+          throw new ConflictException('Appointment or service duration changed; reoptimize before publishing.');
+        }
         const flags = signatureFlags(job, currentPlan.metrics?.signatureInputs, currentStops);
         if (!flags) throw new ConflictException('Review stop signatures and reoptimize before publishing.');
         if (!signatureFlags(job, currentInputs, currentStops)) {
@@ -2695,6 +2716,11 @@ export class PlanningService {
         if (!group.vehicleId) continue;
         const groupStops = (byGroup.get(group.id) || []).sort((a, b) => a.stopSequence - b.stopSequence);
         const jobIds = Array.from(new Set(groupStops.map((stop) => stop.jobId)));
+        const groupJobs = jobIds.map(id => currentJobs.get(id)!);
+        const solvedStopIds = (currentPlan.metrics?.solvedStopIds as Record<string, unknown>)?.[group.vehicleId];
+        if (!coversPickups(groupJobs, groupStops, solvedStopIds, currentPlan.metrics?.signatureInputs)) {
+          throw new ConflictException('Pickup and delivery must be solved together. Reoptimize before publishing.');
+        }
         const route = await routeRepository.save(routeRepository.create({
           organizationId: currentPlan.organizationId,
           vehicleId: group.vehicleId,
@@ -2706,7 +2732,8 @@ export class PlanningService {
             publishedAt: new Date().toISOString(),
             solvedDurationSeconds: shifts.get(group.id)!.durationSeconds,
             optimizer_provenance: publishedOptimizerProvenance,
-            cargoInputs: solvedCargoInputs(jobIds.map((id) => currentJobs.get(id)!)),
+            cargoInputs: solvedCargoInputs(groupJobs),
+            ...(groupJobs.some(job => job.pickupAddress) ? { solvedStopIds } : {}),
             signatureInputs: Object.fromEntries(jobIds.map(id => [id,
               (currentPlan.metrics.signatureInputs as Record<string, unknown>)[id]])),
           },
@@ -2748,6 +2775,7 @@ export class PlanningService {
             .set({ assignedRouteId: route.id, status: JobStatus.SCHEDULED })
             .whereInIds(jobIds)
             .andWhere('organization_id = :organizationId', { organizationId: currentPlan.organizationId })
+            .andWhere('assigned_route_id IS NULL AND archived_at IS NULL AND status IN (:...plannableStatuses)', { plannableStatuses })
             .execute();
           if (update.affected !== jobIds.length) {
             throw new ConflictException('Route plan job set changed during publication; refresh and review');
