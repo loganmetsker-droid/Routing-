@@ -138,16 +138,19 @@ export function assertStaffWorkspaceFailClosed(serviceSource, staffViteSource, e
   if (!/^TROVAN_SUPPORT_WRITES_ENABLED=false\s*$/m.test(envExample)) {
     throw new Error('The backend example must default support writes off');
   }
-  if (!staffViteSource.includes('assertStaffBuildPolicy({ mode, env })')) {
+  if (!staffViteSource.includes('assertStaffBuildPolicy({ mode, env, command })')) {
     throw new Error('The production staff build must enforce the shared support policy');
   }
-  for (const flag of ['VITE_STAFF_SUPPORT_UI_ENABLED', 'VITE_STAFF_SUPPORT_WRITES_UI_ENABLED']) {
+  for (const [flag, expected] of [
+    ['VITE_STAFF_SUPPORT_UI_ENABLED', /support UI/i],
+    ['VITE_STAFF_SUPPORT_WRITES_UI_ENABLED', /support writes/i],
+    ['VITE_STAFF_WORKSPACE_FIXTURE', /cannot be built/i],
+  ]) {
     try {
-      assertStaffBuildPolicy({ mode: 'production', env: {
+      assertStaffBuildPolicy({ mode: 'production', command: 'build', env: {
         VITE_REST_API_URL: 'https://example.test', [flag]: 'true',
       } });
     } catch (error) {
-      const expected = flag === 'VITE_STAFF_SUPPORT_UI_ENABLED' ? /support UI/i : /support writes/i;
       if (error instanceof Error && expected.test(error.message)) continue;
     }
     throw new Error(`${flag} must remain blocked in the production staff build`);

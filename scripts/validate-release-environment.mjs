@@ -1,10 +1,14 @@
 import { pathToFileURL } from 'node:url';
 
+// Name inventory for a full deploy-and-verify run, not authorization or
+// value validation. Initial activation is a separate, SHA-pinned operation.
+// Staging sockets use BACKEND_URL; production can optionally override it.
 export const commonReleaseEnvironmentNames = [
   'BACKEND_URL',
   'FRONTEND_URL',
+  'STAFF_FRONTEND_URL',
   'ROUTING_SERVICE_URL',
-  'WEBSOCKET_URL',
+  'ESRI_BASEMAP_BROWSER_KEY',
   'CLOUDFLARE_API_TOKEN',
   'CLOUDFLARE_ACCOUNT_ID',
   'RENDER_API_KEY',
@@ -13,7 +17,20 @@ export const commonReleaseEnvironmentNames = [
 ];
 
 export const stagingReleaseEnvironmentNames = [
+  'RENDER_STAGING_WORKSPACE_ID',
+  'TROVAN_STAGING_ACCESS_ORIGINS',
+  'TROVAN_STAGING_ACCESS_CLIENT_ID',
+  'TROVAN_STAGING_ACCESS_CLIENT_SECRET',
+  'TROVAN_STAGING_CALLBACK_ORIGIN',
+  'TROVAN_STAGING_CUSTOMER_ACCESS_SESSION',
+  'TROVAN_STAGING_STAFF_ACCESS_SESSION',
+  'TROVAN_STAGING_API_ACCESS_SESSION',
+  'TROVAN_ALLOW_STAGING_PERSISTENCE_WRITES',
+  'STAGING_FIXTURE_PRIMARY_ORG_ID',
+  'STAGING_FIXTURE_SECOND_ORG_ID',
+  'STAGING_FIXTURE_STAFF_ORG_ID',
   'STAGING_AUTH_TOKEN',
+  'STAGING_OPERATOR_AUTH_TOKEN',
   'STAGING_SECOND_ORG_AUTH_TOKEN',
   'STAGING_DRIVER_AUTH_TOKEN',
   'STAGING_EXPIRED_AUTH_TOKEN',
@@ -21,6 +38,10 @@ export const stagingReleaseEnvironmentNames = [
   'ROUTING_SERVICE_INTERNAL_TOKEN',
   'WORKOS_TEST_EMAIL',
   'WORKOS_TEST_PASSWORD',
+  'WORKOS_TEST_AUTH_ORIGIN',
+  'STAFF_WORKOS_TEST_AUTH_ORIGIN',
+  'STAFF_WORKOS_TEST_EMAIL',
+  'STAFF_WORKOS_TEST_PASSWORD',
   'WORKOS_CLIENT_ID',
   'WORKOS_API_KEY',
   'WORKOS_REDIRECT_URI',
@@ -30,6 +51,8 @@ export const stagingReleaseEnvironmentNames = [
   'ROUTING_MATRIX_TOKEN',
   'TROVAN_SOLVER_VERSION',
   'GEOCODING_API_KEY',
+  'GEOCODING_MONTHLY_REQUEST_LIMIT',
+  'GEOCODING_PERMANENT_ENABLED',
   'ERROR_MONITORING_WEBHOOK_URL',
   'ERROR_MONITORING_WEBHOOK_TOKEN',
   'ERROR_MONITORING_TEST_READBACK_URL',
@@ -44,6 +67,9 @@ export const stagingReleaseEnvironmentNames = [
   'POSTMARK_SERVER_TOKEN',
   'POSTMARK_FROM_EMAIL',
   'LEAD_INTAKE_EMAIL',
+  'STAGING_LEAD_VERIFIED_INBOX',
+  'STAGING_WEBSITE_LEAD_EXERCISE',
+  'STAGING_LEAD_THROTTLE_EXERCISE',
   'LEAD_INTAKE_FROM_EMAIL',
   'POSTMARK_BOUNCE_WEBHOOK_URL',
   'POSTMARK_WEBHOOK_USERNAME',
@@ -82,7 +108,7 @@ export function validateReleaseEnvironment(target, environment = process.env) {
     target,
     missing,
     issues: missing.length
-      ? ['Configure every missing name in the protected GitHub environment or an authorized repository/organization scope.']
+      ? ['Review missing names in the protected target environment. Do not enable exercises without separate approval.']
       : [],
   };
 }

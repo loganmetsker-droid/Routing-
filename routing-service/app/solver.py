@@ -340,6 +340,23 @@ def solve_optimize_request(request: OptimizeRequest) -> OptimizeResponse:
                     routing.solver().Sum(end_matches) == routing.ActiveVar(index)
                 )
 
+    indices = {
+        stop.id: manager.NodeToIndex(num_vehicles + i)
+        for i, stop in enumerate(request.stops)
+    }
+    for delivery in request.stops:
+        if delivery.pickup_id is None:
+            continue
+        pickup, drop = indices[delivery.pickup_id], indices[delivery.id]
+        routing.AddPickupAndDelivery(pickup, drop)
+        routing.solver().Add(routing.VehicleVar(pickup) == routing.VehicleVar(drop))
+        routing.solver().Add(routing.ActiveVar(pickup) == routing.ActiveVar(drop))
+        # Strict precedence even for colocated stops, without forcing a dropped pair.
+        routing.solver().Add(
+            stop_sequence_dimension.CumulVar(pickup) + routing.ActiveVar(pickup)
+            <= stop_sequence_dimension.CumulVar(drop)
+        )
+
     search_parameters = pywrapcp.DefaultRoutingSearchParameters()
     search_parameters.first_solution_strategy = (
         routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC

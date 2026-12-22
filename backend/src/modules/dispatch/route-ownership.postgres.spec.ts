@@ -121,7 +121,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01') });
     const ownDriver = await driver(own.organizationId); const otherDriver = await driver(foreign.organizationId);
     const job = (organizationId: string) => db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), organizationId), customerName: 'Synthetic customer',
-      pickupAddress: 'Synthetic pickup', deliveryAddress: 'Synthetic delivery',
+      pickupAddress: '', deliveryAddress: 'Synthetic delivery',
       deliveryLocation: { lat: 3, lng: 4 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'), timeWindowEnd: new Date('2030-01-01T12:00:00Z') });
     const ownJob = await job(own.organizationId); const otherJob = await job(foreign.organizationId);
@@ -482,10 +482,16 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     const policy = { id: randomUUID(), delivery: true };
     await db.getRepository(Job).update(f.ownJob.id, { pickupAddress: '', signaturePolicy: policy });
     candidate.routeData = { ...candidate.routeData, solvedSignatureIds: { [f.ownJob.id]: policy.id },
-      route: [{ job_id: f.ownJob.id, location: { latitude: 3, longitude: 5 } }] };
+      route: [{ job_id: f.ownJob.id, location: { latitude: 3, longitude: 5 },
+        solvedAppointment: JSON.stringify([f.ownJob.timeWindowStart.getTime(), f.ownJob.timeWindowEnd.getTime(), 15]) }] };
     await expect((service() as any).persistOptimizedRoutes([candidate], f.own.organizationId, f.own))
       .rejects.toThrow('STOP_REOPTIMIZATION_REQUIRED');
     candidate.routeData.route[0].location.longitude = 4;
+    await db.getRepository(Job).update(f.ownJob.id, { estimatedDuration: 60 });
+    await expect((service() as any).persistOptimizedRoutes([candidate], f.own.organizationId, f.own))
+      .rejects.toThrow('STOP_REOPTIMIZATION_REQUIRED');
+    candidate.routeData.route[0].solvedAppointment =
+      JSON.stringify([f.ownJob.timeWindowStart.getTime(), f.ownJob.timeWindowEnd.getTime(), 60]);
     const [published] = await (service() as any).persistOptimizedRoutes([candidate], f.own.organizationId, f.own);
     const fresh = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     try {
@@ -545,6 +551,16 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
         expect((await db.getRepository(Vehicle).findOneByOrFail({id:f.first.id})).status).toBe('available');
       } finally { vi.useRealTimers(); }
     });
+
+  it('refuses to start a legacy single-point solve after a pickup is added', async () => {
+    const f = await fixture();
+    await db.getRepository(Job).update(f.ownJob.id, { pickupAddress: 'Origin' });
+    await db.getRepository(Route).update(f.route.id, { driverId: f.ownDriver.id, totalDurationMinutes: 60 });
+    await db.getRepository(Stop).save({ organizationId: f.own.organizationId, routeId: f.route.id,
+      jobId: f.ownJob.id, jobStopId: randomUUID(), stopSequence: 1, status: 'PENDING' });
+    await expect(service().startRoute(f.route.id, f.own)).rejects.toThrow('PICKUP_SOLVE_REQUIRED');
+    expect((await db.getRepository(Route).findOneByOrFail({ id: f.route.id })).actualStart).toBeNull();
+  });
 
   it('starts an active organization route atomically across route, vehicle and job rows', async () => {
     const f = await fixture();
@@ -1327,6 +1343,22 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
     return { ...f, target, stop };
   }
 
+  it('does not move the last pickup pair via the single-point optimizer', async () => {
+    const f = await moveFixture();
+    const pickup = f.stop.jobStopId, delivery = randomUUID();
+    await db.getRepository(Job).update(f.ownJob.id, { pickupAddress: 'Origin', assignedRouteId: f.route.id });
+    await db.getRepository(Stop).save({ organizationId: f.own.organizationId, routeId: f.route.id,
+      jobId: f.ownJob.id, jobStopId: delivery, stopSequence: 2 });
+    await db.getRepository(Route).update(f.route.id, { routeData: { ...f.route.routeData, solvedStopIds: [pickup, delivery] } });
+    optimizerPost.mockClear();
+    await expect(service().moveStopToRoute(f.route.id,
+      { jobId: f.ownJob.id, targetRouteId: f.target.id }, f.own)).rejects.toThrow('PICKUP_SOLVE_REQUIRED');
+    expect(optimizerPost).not.toHaveBeenCalled();
+    expect(await db.getRepository(Stop).countBy({ routeId: f.route.id })).toBe(2);
+    expect(await db.getRepository(Stop).countBy({ routeId: f.target.id })).toBe(0);
+    expect((await db.getRepository(Job).findOneByOrFail({ id: f.ownJob.id })).assignedRouteId).toBe(f.route.id);
+  });
+
   it('moves every future stop of a multi-stop job together', async () => {
     const f = await moveFixture();
     const sibling = await db.getRepository(Stop).save({ organizationId: f.own.organizationId,
@@ -1374,7 +1406,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
   it('reorders two persisted stops without a unique sequence collision', async () => {
     const f = await moveFixture();
     const secondJob = await db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), f.own.organizationId),
-      customerName: 'Synthetic second customer', pickupAddress: 'Second pickup', deliveryAddress: 'Second delivery',
+      customerName: 'Synthetic second customer', pickupAddress: '', deliveryAddress: 'Second delivery',
       deliveryLocation: { lat: 5, lng: 6 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'), timeWindowEnd: new Date('2030-01-01T12:00:00Z') });
     await db.getRepository(Route).update(f.route.id, { jobIds: [f.ownJob.id, secondJob.id], jobCount: 2 });
@@ -1477,7 +1509,7 @@ describe.skipIf(!url)('Dispatch route ownership with PostgreSQL and authenticate
   it('moves into a target with occupied legacy temporary sequences without collision', async () => {
     const f = await moveFixture();
     const makeJob = (name: string) => db.getRepository(Job).save({ ...confirmedTestJob(randomUUID(), f.own.organizationId),
-      customerName: name, pickupAddress: 'Synthetic pickup', deliveryAddress: 'Synthetic delivery',
+      customerName: name, pickupAddress: '', deliveryAddress: 'Synthetic delivery',
       deliveryLocation: { lat: 5, lng: 6 },
       timeWindowStart: new Date('2030-01-01T10:00:00Z'), timeWindowEnd: new Date('2030-01-01T12:00:00Z') });
     const first = await makeJob('Target first');

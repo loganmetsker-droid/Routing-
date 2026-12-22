@@ -53,6 +53,7 @@ class VehicleInput(BaseModel):
 
 class StopInput(BaseModel):
     id: str
+    pickup_id: Optional[str] = None
     lat: float
     lng: float
     service_minutes: int = 10
@@ -84,6 +85,17 @@ class OptimizeRequest(BaseModel):
     @model_validator(mode="after")
     def validate_matrix_budget(self) -> OptimizeRequest:
         validate_problem_size(len(self.vehicles), len(self.stops))
+        by_id = {stop.id: stop for stop in self.stops}
+        if len(by_id) != len(self.stops):
+            raise ValueError("Stop IDs must be unique")
+        paired = set()
+        for stop in self.stops:
+            if stop.pickup_id is None:
+                continue
+            pickup = by_id.get(stop.pickup_id)
+            if pickup is None or pickup.pickup_id is not None or pickup.id in paired:
+                raise ValueError("Each delivery must reference a distinct pickup")
+            paired.add(pickup.id)
         return self
 
 

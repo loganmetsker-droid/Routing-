@@ -33,6 +33,7 @@ export class RoutingServiceRequest {
 
 export class JobInRoute {
   job_id: string;
+  solvedAppointment?: string;
   sequence: number;
   location: {
     latitude: number;
@@ -120,6 +121,7 @@ export class OptimizeVehicleInput {
 
 export class OptimizeStopInput {
   id: string;
+  pickup_id?: string;
   lat: number;
   lng: number;
   service_minutes: number;

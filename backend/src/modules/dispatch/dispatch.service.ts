@@ -74,7 +74,8 @@ import {
 import { validateRerouteActionPayload } from './reroute-action-validation';
 import { requireSolvedCargo, solvedCargoInputs } from './operational-cargo';
 import { signatureInputs, signatureMismatch, transferSignatureInput } from '../jobs/signature-policy';
-import { currentJobStops } from '../jobs/current-job-stops';
+import { coversPickups } from '../jobs/solved-pickups';
+import { canClaimJob, currentJobStops, deliveryAppointment, serviceMinutes } from '../jobs/current-job-stops';
 import { assertSplitRouteConsistency, splitRouteJobIds } from './split-route';
 import { resolveAuthenticatedOverrideIdentity, validateRerouteOverride } from './reroute-override';
 import {
@@ -420,9 +421,7 @@ export class DispatchService {
         .orderBy('job.id', 'ASC')
         .setLock('pessimistic_write')
         .getMany();
-      if (jobs.length !== jobIds.length || jobs.some((job) =>
-        ![JobStatus.PENDING, JobStatus.UNSCHEDULED].includes(job.status) ||
-        job.assignedRouteId != null)) {
+      if (jobs.length !== jobIds.length || !jobs.every(canClaimJob)) {
         throw new BadRequestException('JOBS_ALREADY_ASSIGNED_OR_UNAVAILABLE');
       }
 
@@ -444,6 +443,7 @@ export class DispatchService {
             ordered.some((job, index) => {
               const stop = solvedStops[index];
               return stop?.job_id !== job.id || !job.deliveryLocation ||
+                stop.solvedAppointment !== deliveryAppointment(job) ||
                 stop.location?.latitude !== job.deliveryLocation.lat ||
                 stop.location?.longitude !== job.deliveryLocation.lng;
             })) {
@@ -465,6 +465,7 @@ export class DispatchService {
           .where('id IN (:...ids)', { ids: savedRoute.jobIds })
           .andWhere('organization_id = :organizationId', { organizationId })
           .andWhere('assigned_route_id IS NULL')
+          .andWhere('archived_at IS NULL')
           .andWhere('status IN (:...statuses)', { statuses: [JobStatus.PENDING, JobStatus.UNSCHEDULED] })
           .execute();
         if (claim.affected !== savedRoute.jobIds.length) {
@@ -822,7 +823,7 @@ export class DispatchService {
           id: job.id,
           lat: location.lat,
           lng: location.lng,
-          service_minutes: Number(job.estimatedDuration || 10),
+          service_minutes: serviceMinutes(job, false),
           tw_start: job.timeWindowStart?.toISOString(),
           tw_end: job.timeWindowEnd?.toISOString(),
           priority: this.mapJobPriority(job.priority),
@@ -866,6 +867,7 @@ export class DispatchService {
         const location = job ? this.getJobCoordinates(job) : { lat: 0, lng: 0 };
         return {
           job_id: stop.stop_id,
+          solvedAppointment: job && deliveryAppointment(job),
           sequence: stop.sequence,
           location: {
             latitude: location.lat,
@@ -1860,6 +1862,9 @@ export class DispatchService {
         throw new BadRequestException('ROUTE_JOB_STATUS_CHANGED');
       }
       const activeStops = await this.requireOperationalCargo(manager, route, currentJobs, snapshotRouteData.cargoInputs);
+      if (!coversPickups(currentJobs, activeStops, snapshotRouteData.solvedStopIds, snapshotRouteData.signatureInputs)) {
+        throw new BadRequestException('PICKUP_SOLVE_REQUIRED: Reoptimize pickup and delivery together in Planning.');
+      }
       if (currentJobs.some(job => signatureMismatch(job, snapshotRouteData.signatureInputs, activeStops))) {
         throw new BadRequestException('SIGNATURE_REVIEW_REQUIRED: Review signatures in Jobs and solve in Planning.');
       }
@@ -1969,9 +1974,12 @@ export class DispatchService {
     // Historical skipped stops are not current cargo. An outstanding stop that
     // is absent from the job manifest must not slip past the legacy start API.
     const activeStops = await manager.getRepository(RouteRunStop).find({
-      select: { jobId: true, jobStopId: true, proofRequired: true }, where: { routeId: route.id, organizationId: route.organizationId,
+      select: { jobId: true, jobStopId: true, proofRequired: true, stopSequence: true }, where: { routeId: route.id, organizationId: route.organizationId,
         status: In(['PENDING', 'DISPATCHED', 'ARRIVED']) },
     });
+    if (!coversPickups(jobs, activeStops, route.routeData?.solvedStopIds, route.routeData?.signatureInputs)) {
+      throw new BadRequestException('PICKUP_SOLVE_REQUIRED: Reoptimize pickup and delivery together in Planning.');
+    }
     if (jobs.some(job => signatureMismatch(job, route.routeData?.signatureInputs, activeStops))) {
       throw new BadRequestException('SIGNATURE_REVIEW_REQUIRED: Review stop signatures and replan.');
     }
@@ -2536,6 +2544,11 @@ export class DispatchService {
     if (uniqueIds.length === 0) return new Map();
     const jobs = await this.loadJobsByIds(uniqueIds, organizationId);
     if (jobs.length !== uniqueIds.length) throw new NotFoundException('One or more jobs were not found');
+    // An emptied source has no optimizer call. Check both original manifests
+    // here so a single-point move cannot discard the pickup leg.
+    if (jobs.some(job => job.pickupAddress)) {
+      throw new BadRequestException('PICKUP_SOLVE_REQUIRED: Reoptimize multi-stop jobs in Planning.');
+    }
     return new Map(jobs.map((job) => [job.id, this.optimizerJobFingerprint(job)]));
   }
 
@@ -2599,6 +2612,9 @@ export class DispatchService {
   }
 
   private async verifiedJobOrderResponse(route: Route, jobOrder: string[]): Promise<RoutingServiceResponse> {
+    if (route.routeData?.solvedStopIds) {
+      throw new BadRequestException('PICKUP_SOLVE_REQUIRED: Reoptimize multi-stop jobs in Planning.');
+    }
     const response = await this.callRoutingService(
       route.vehicleId,
       jobOrder,
