@@ -1,4 +1,20 @@
-import { EXCEPTION_CATEGORIES, REROUTE_ACTIONS } from './reroute.dto';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { EXCEPTION_CATEGORIES, RequestRerouteDto, REROUTE_ACTIONS } from './reroute.dto';
+
+describe('RequestRerouteDto', () => {
+  const request = { action: 'remove_stop', exceptionCategory: 'customer_not_ready' };
+
+  it.each(['   ', '\t\n\u00a0', 'xx'])('rejects a blank or too-short rationale (%#)', async (reason) => {
+    const errors = await validate(plainToInstance(RequestRerouteDto, { ...request, reason }));
+    expect(errors.map(error => error.property)).toEqual(['reason']);
+  });
+
+  it('accepts a removal with a recorded reason', async () => {
+    const dto = plainToInstance(RequestRerouteDto, { ...request, reason: 'Receiver unavailable' });
+    expect(await validate(dto)).toEqual([]);
+  });
+});
 
 describe('reroute dto constants', () => {
   it('contains expected exception categories', () => {

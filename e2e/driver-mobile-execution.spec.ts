@@ -161,6 +161,14 @@ test.describe('driver mobile execution flow', () => {
 
     await expect(page.getByText(/Signature captured/i)).toBeVisible();
     await expect(page.getByRole('button', { name: /upload bol/i })).toBeVisible();
+    const bolFile = page.getByLabel(/BOL file/i);
+    await expect(bolFile).toHaveAttribute('accept', 'image/jpeg,image/png,image/webp,application/pdf');
+    await bolFile.setInputFiles({
+      name: 'qa-original.heic', mimeType: 'image/heic', buffer: Buffer.from('synthetic original'),
+    });
+    await expect(page.getByText('Choose a JPEG, PNG, WebP, or PDF file.')).toBeVisible();
+    await expect(page.getByText('BOL uploaded.')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /upload bol/i })).toBeEnabled();
     await page.getByLabel(/BOL file/i).setInputFiles({
       name: 'qa-bol.pdf',
       mimeType: 'application/pdf',
@@ -169,6 +177,12 @@ test.describe('driver mobile execution flow', () => {
     await expect(page.getByText(/BOL uploaded/i)).toBeVisible();
 
     await expect(page.getByRole('button', { name: /upload document/i })).toBeVisible();
+    await expect(page.getByLabel(/Document file/i)).toHaveAttribute('accept', 'image/jpeg,image/png,image/webp,application/pdf');
+    await page.getByLabel(/Document file/i).setInputFiles({
+      name: 'empty.pdf', mimeType: 'application/pdf', buffer: Buffer.alloc(0),
+    });
+    await expect(page.getByText('The selected file is empty. Choose a different file.')).toBeVisible();
+    await expect(page.getByText('Document uploaded.')).toHaveCount(0);
     await page.getByLabel(/Document file/i).setInputFiles({
       name: 'qa-document.pdf',
       mimeType: 'application/pdf',
@@ -186,4 +200,170 @@ test.describe('driver mobile execution flow', () => {
     await expectNoHorizontalOverflow(page);
     expect(failedResponses).toEqual([]);
   });
+});
+
+test('a narrow driver screen can open and close delivery instructions with the keyboard', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 680 });
+  await gotoReady(page, '/driver');
+  await page.getByRole('link', { name: /start stop flow/i }).first().click();
+  const summary = page.getByText('Delivery instructions', { exact: true });
+  const text = page.getByText('Use the loading dock entrance.', { exact: true });
+  await expect(summary).toBeVisible();
+  await expect(text).toBeHidden();
+  await summary.focus();
+  await page.keyboard.press('Enter');
+  await expect(text).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+  await page.keyboard.press('Enter');
+  await expect(text).toBeHidden();
+  await expect(summary).toBeFocused();
+});
+
+test('a driver can read unbroken site directions and reach proof controls with enlarged text', async ({ page, baseURL }) => {
+  test.skip(!baseURL || new URL(baseURL).hostname !== '127.0.0.1' || !!authToken, 'Synthetic site fixture is loopback only');
+  await page.setViewportSize({ width: 320, height: 680 });
+  await gotoReady(page, '/driver');
+  const address = 'NorthWarehouse'.repeat(5);
+  const gate = 'UseEastLoadingEntrance'.repeat(4);
+  const notes = 'KeepTheEmergencyLaneClear'.repeat(3);
+  await page.evaluate(({ address, gate, notes }) => {
+    const state = JSON.parse(localStorage.getItem('trovan-preview-state-v2')!);
+    const route = state.routes.find((row: { id: string }) => row.id === 'route-beta-002');
+    const job = state.jobs.find((row: { id: string }) => row.id === route.jobIds[0]);
+    job.deliveryAddress = address;
+    job.routingRequirements = { ...job.routingRequirements, site: {
+      gateInstructions: gate, accessNotes: notes, accessCodeRequired: true, accessCode: 'TEST',
+    } };
+    localStorage.setItem('trovan-preview-state-v2', JSON.stringify(state));
+  }, { address, gate, notes });
+  await page.goto('/driver/route-runs/route-beta-002');
+  expect(await loadStartedPreviewRoute(page, 'route-beta-002')).toBe(true);
+  await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+  await page.getByText('Delivery instructions', { exact: true }).press('Enter');
+  await expect(page.getByText('Use the loading dock entrance.', { exact: true })).toBeVisible();
+  for (const label of [address, 'Access code required', gate, notes, 'Reveal', 'Capture signature']) {
+    const line = label === 'Capture signature' || label === 'Reveal'
+      ? page.getByRole('button', { name: label, exact: true })
+      : page.getByText(label, { exact: true });
+    await expect(line).toBeVisible();
+    // The outer page hides horizontal overflow. Check the actual text fragments,
+    // including their clipping ancestors, rather than only the page scroll width.
+    expect.soft(await line.evaluate(element => {
+      const text = document.createRange();
+      text.selectNodeContents(element);
+      let left = 0;
+      let right = window.innerWidth;
+      for (let node: Element | null = element; node; node = node.parentElement) {
+        if (getComputedStyle(node).overflowX === 'visible') continue;
+        const rect = node.getBoundingClientRect();
+        left = Math.max(left, rect.left);
+        right = Math.min(right, rect.right);
+      }
+      const fragments = Array.from(text.getClientRects());
+      return fragments.length > 0 && fragments.every(rect => rect.left >= left - 1 && rect.right <= right + 1);
+    }), label).toBe(true);
+  }
+  const proof = page.getByRole('button', { name: /capture signature/i });
+  await proof.scrollIntoViewIfNeeded();
+  await expect(proof).toBeInViewport({ ratio: 0.99 });
+  await proof.click();
+  await expect(page.getByLabel(/signature canvas/i)).toBeVisible();
+});
+
+test('driver manifest checks once on stale return and removes denied assignments', async ({ page, baseURL }) => {
+  test.skip(!baseURL || new URL(baseURL).hostname !== '127.0.0.1' || !!authToken, 'Local synthetic assignments only');
+  await preparePreviewSession(page, { role: 'driver', authToken: 'synthetic-assignment-session' });
+  await page.clock.install({ time: new Date('2030-01-02T05:59:15Z') });
+  await page.route('**/api/auth/me', route => route.fulfill({ json: { user: {
+    id: 'test-user', organizationId: 'test-fleet', role: 'driver', roles: ['DRIVER'],
+  } } }));
+  await page.route('**/api/organizations/current', route => route.fulfill({ json: {
+    organization: { id: 'test-fleet', serviceTimezone: 'America/Chicago' },
+  } }));
+  const driver = { id: 'test-driver', firstName: 'Local', lastName: 'Driver' };
+  let checks = 0;
+  let mode: 'active' | 'denied' | 'timeout' | 'empty' = 'active';
+  await page.route('**/api/driver/manifest', route => {
+    checks++;
+    if (mode === 'timeout') return route.abort('timedout');
+    if (mode === 'denied') return route.fulfill({ status: 403, json: { message: 'Assignment unavailable' } });
+    const items = mode === 'empty' ? [] : [{
+      routeRun: { id: 'route-one', status: 'in_progress', actualStart: '2030-01-02T05:00:00Z' },
+      stops: [{ id: 'visit-one', status: 'DISPATCHED', presentation: { customerName: 'Test receiver' } }],
+    }];
+    return route.fulfill({ json: { data: { driver, items } } });
+  });
+  await page.goto('/driver?dataMode=live');
+  const visibility = (hidden: boolean) => page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: value ? 'hidden' : 'visible' });
+    // Both the page clock (document) and query focus manager (window) observe this event.
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  }, hidden);
+  const next = page.getByText('Test receiver', { exact: true });
+  await expect(next).toBeVisible();
+  await expect(page.getByText(/Today · Started/)).toBeVisible();
+  await visibility(true);
+  await page.clock.fastForward(125_000);
+  expect(checks).toBe(1);
+  await visibility(false);
+  await expect(page.getByText(/Overnight · Started/)).toBeVisible();
+  await expect.poll(() => checks).toBe(2);
+  await expect(page.getByText(/Last checked/)).toBeVisible();
+  await visibility(true);
+  await visibility(false);
+  await page.clock.fastForward(1500);
+  expect(checks).toBe(2);
+  mode = 'denied';
+  await page.getByRole('button', { name: 'Refresh assignments' }).press('Enter');
+  await expect(page.getByText('Couldn’t load assigned routes')).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await expect(page.getByText('No assigned routes')).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Start stop flow' })).toHaveCount(0);
+  expect(checks).toBe(3);
+  mode = 'timeout';
+  const retry = page.getByRole('button', { name: 'Retry' });
+  await retry.press('Enter');
+  // One initial read and one bounded transport retry. Neither restores the denied route.
+  await expect.poll(() => checks).toBe(5);
+  await expect(page.getByText('Couldn’t load assigned routes')).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await expect(page.getByText('No assigned routes')).toHaveCount(0);
+  mode = 'empty';
+  await retry.press('Enter');
+  await expect(page.getByText('No assigned routes')).toBeVisible();
+  await expect(next).toHaveCount(0);
+  expect(checks).toBe(6);
+});
+
+test('driver assignments show when the list was checked and can refresh explicitly', async ({ page }) => {
+  await gotoReady(page, '/driver');
+  await expect(page.getByText('Today route', { exact: true })).toHaveCount(0);
+  await expect(page.getByText(/Last checked/)).toBeVisible();
+  const refresh = page.getByRole('button', { name: 'Refresh assignments' });
+  await refresh.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: /Anna Quinn/i })).toBeVisible();
+  await expect(refresh).toBeEnabled();
+});
+
+test('a revealed site code is hidden again when the driver returns to the tab', async ({ page, baseURL }) => {
+  test.skip(!baseURL || new URL(baseURL).hostname !== '127.0.0.1' || !!authToken, 'Synthetic site-code fixture is loopback only');
+  await gotoReady(page, '/driver');
+  await page.evaluate(() => {
+    const state = JSON.parse(localStorage.getItem('trovan-preview-state-v2')!);
+    const route = state.routes.find((row: { id: string }) => row.id === 'route-beta-002');
+    const job = state.jobs.find((row: { id: string }) => row.id === route.jobIds[0]);
+    job.routingRequirements = { ...job.routingRequirements, site: { accessCodeRequired: true, accessCode: 'FIXTURE-GATE-421' } };
+    localStorage.setItem('trovan-preview-state-v2', JSON.stringify(state));
+  });
+  await page.goto('/driver/route-runs/route-beta-002');
+  const reveal = page.getByRole('button', { name: 'Reveal', exact: true });
+  await expect(reveal).toBeVisible();
+  await expect(page.getByText('FIXTURE-GATE-421', { exact: true })).toHaveCount(0);
+  await reveal.press('Enter');
+  await expect(page.getByText('FIXTURE-GATE-421', { exact: true })).toBeVisible();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(page.getByText('FIXTURE-GATE-421', { exact: true })).toHaveCount(0);
+  await expect(reveal).toBeVisible();
 });

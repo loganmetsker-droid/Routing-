@@ -7,7 +7,8 @@ import { itemEnvelope, listEnvelope } from '../../../../shared/contracts';
 @Injectable()
 export class ApiResponseInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
-    if (context.getType<'graphql' | 'http'>() === 'graphql') {
+    // Socket.IO dispatches the top-level event; wrapping it loses the driver's acknowledgment.
+    if (context.getType() !== 'http') {
       return next.handle();
     }
 

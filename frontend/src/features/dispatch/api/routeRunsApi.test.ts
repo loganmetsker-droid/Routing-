@@ -187,6 +187,17 @@ describe('routeRunsApi driver execution contracts', () => {
     });
   });
 
+  it('distinguishes a real empty thread from missing, malformed or cross-route items', async () => {
+    const row = { id: 'm', senderRole: 'DRIVER', routeId: 'r', body: 'Arrived' };
+    for (const data of [{}, { items: null }, { items: [{}] }, { items: [{ ...row, routeId: 'other' }] },
+      { items: [row, row] }, { items: [row], unreadCount: 2 }, { items: [], messages: [row] }]) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ data })));
+      await expect(listRouteRunMessages('r')).rejects.toThrow(/message/i);
+    }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ data: { items: [], unreadCount: 0 } })));
+    await expect(listRouteRunMessages('r')).resolves.toEqual({ messages: [], unreadCount: 0 });
+  });
+
   it('calls the route message endpoints and read receipt endpoint', async () => {
     const fetchMock = vi
       .fn()
@@ -194,7 +205,7 @@ describe('routeRunsApi driver execution contracts', () => {
         new Response(
           JSON.stringify({
             data: {
-              messages: [
+              items: [
                 {
                   id: 'message-1',
                   routeId: 'route-1',
@@ -233,7 +244,8 @@ describe('routeRunsApi driver execution contracts', () => {
 
     const listed = await listRouteRunMessages('route-1');
     const created = await createRouteRunMessage('route-1', { body: 'Copy.' });
-    const read = await markRouteRunMessagesRead('route-1');
+    const read = await markRouteRunMessagesRead({ routeRunId: 'route-1', messageIds: ['message-1'] });
+    expect(listed.messages.map(message => message.id)).toEqual(['message-1']);
 
     expect(listed.unreadCount).toBe(1);
     expect(created.body).toBe('Copy.');
@@ -249,7 +261,7 @@ describe('routeRunsApi driver execution contracts', () => {
     expect(fetchMock).toHaveBeenNthCalledWith(
       3,
       expect.stringContaining('/api/route-runs/route-1/messages/read'),
-      expect.objectContaining({ method: 'POST' }),
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ messageIds: ['message-1'] }) }),
     );
   });
 

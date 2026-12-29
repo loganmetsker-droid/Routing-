@@ -55,7 +55,8 @@ export function FleetBasemap({ appearance = 'clean' }: { appearance?: TrovanMapS
     const access = basemapAccess(location.hostname, localBuild, import.meta.env.VITE_ESRI_BASEMAP_BROWSER_KEY);
     const status = L.DomUtil.create('div', 'fleet-basemap-notice');
     status.setAttribute('role', 'status');
-    const control = new L.Control({ position: 'bottomleft' });
+    // Share Leaflet’s attribution stack so a wrapped credit cannot cover the warning.
+    const control = new L.Control({ position: 'bottomright' });
     control.onAdd = () => status;
     control.addTo(map);
     let layer: L.Layer | undefined;
@@ -64,9 +65,9 @@ export function FleetBasemap({ appearance = 'clean' }: { appearance?: TrovanMapS
       host.dataset.basemapState = state;
       status.textContent = message;
     };
-    const unavailable = () => say('unavailable', 'Basemap unavailable. Route and stop information is still available.');
+    const unavailable = () => say('unavailable', 'Basemap unavailable');
     host.dataset.basemapAppearance = appearance;
-    if (access.kind === 'unconfigured') say('unconfigured', 'Basemap not configured. Route and stop information is still available.');
+    if (access.kind === 'unconfigured') say('unconfigured', 'Basemap not configured');
     else {
       say('loading', 'Loading map…');
       void (async () => {

@@ -38,6 +38,40 @@ The customer template is fixed to **January 2, 2030**. For the road cases only, 
 
 The disposable backend suite exercises both DST transitions, overlap/refusal, exact handoff, and two concurrent same-fleet writers. The positive CSV road rehearsal is a different check: use the ordinary unchanged daytime download through driver service and independent dispatcher proof readback. Neither test substitutes for protected staging.
 
+### Retained Docker rehearsal (local only)
+
+If the host lacks native PostGIS, use the pinned, already cached PostGIS image from `scripts/first-fleet-local-stack.mjs` and the two reviewed road images. This mode still needs local `psql`, `createdb`, Redis, Node and Chrome. Verify that Docker Desktop is running on a **local** Unix socket and that this checkout has a current backend build. Use a clean environment, replacing the example socket with the verified local one. No image pulls, external servers or provider credentials are needed.
+
+```sh
+env -i HOME="$HOME" PATH="$PATH" DOCKER_HOST="unix://$HOME/.docker/run/docker.sock" \
+  FLEET_RETAIN_FIXTURES=1 FLEET_RETAIN_POSTGIS=1 PLAYWRIGHT_CHANNEL=chrome \
+  node scripts/rehearse-first-fleet-restored-proof.mjs --same-jobs
+```
+
+The harness checks the cluster identity over loopback and inside its own container, then runs matching-major archive tools there. It stops the source before starting the destination. A different cluster ID, empty restore database, one signature with unchanged metadata and stop binding, and four independently backed-up original files are required. A missing object must fail before its bytes are restored. Keep the archive and private working directories protected: even synthetic databases contain session data. Retention leaves stopped containers, volumes and local files in place. Do not share them, re-use them as another run's source or prune them automatically.
+
+By default the rehearsal uses browser import and driver proof flows, with API-assisted setup, planning and dispatch. To test the operator controls on those same two jobs, use the same environment as above and replace the command line with:
+
+```sh
+node scripts/rehearse-first-fleet-restored-proof.mjs --same-jobs --browser-actions
+```
+
+This mode requires the local road fixture and takes no target, credentials or input file arguments. Setup, the initial blocked draft and negative checks still use fixture APIs. After cargo and signature confirmation, the browser reoptimizes the original draft, reloads it, confirms publication, sends the matching Dispatch card and opens route detail. A separate read must show dispatch without a start. Only then does the browser start the route. After both driver proof flows, a fresh operator completes it from route detail. Each control must produce the expected request for that plan or route; there is no API fallback for those actions. Recovery still checks the same original jobs and proof files in a separate empty cluster.
+
+Both browser variants also download Jobs JSON, proof CSV and Reports JSON by keyboard. The original fleet must see both completed jobs on one route, with evidence tied to the correct stop even if visit order changes. A second synthetic owner gets one pending control job, no proof rows, no route runs and none of the first fleet's IDs. These are local owner sessions; the driver and recovery dispatcher have separate identities.
+
+The two-job recovery check signs out a working dispatcher before backup, then compares full audit and membership counts and digests in a new cluster **before** signing in again. The revoked session must still fail for both jobs, the route, proof files, queue and report. A separate, still-valid foreign dispatcher must see no visits and cannot fetch the original files. The fresh dispatcher must see the original proof counts and report after the file copies. Keep only the synthetic object binding receipts (ID, stop, type, length and digest) as evidence, never session data or proof contents. These checks do not prove hosted backup retention, device behavior or a recovery time commitment.
+
+Run a **separate correction case** under the same local-only prerequisites and retention controls. Use a fresh, private evidence directory for each invocation. Do not replace the unchanged control with this case.
+
+```sh
+node scripts/rehearse-first-fleet-restored-proof.mjs --corrected-stops --browser-actions
+```
+
+After a road-ready draft, the rehearsal changes one address and its pin, and moves only the other pin via authenticated local API calls. The first requires a new signature decision; the second retains its existing policy. Stale publication must fail with no operational writes. The browser solves twice before publishing. Verify the two current source IDs remain stable, a fresh planner reads them, and each driver's Open map link points to the corrected coordinates without visiting a map provider. In the source and restored databases only the new sources may be linked to those visits. The two original sources must remain intact as history. Match receipts by job ID, not CSV position or solver order. The optional private receipts include retired and active source IDs, not addresses.
+
+All road modes simulate the 2030 route-event clock, not the authentication clock. They exercise local login and filesystem proof storage, not protected staging, hosted identity or cloud object recovery.
+
 For each invocation record exact commit, UTC time, exit code, selected case, expected outcome and the redacted checkpoints. Never archive full request headers, credentials, real customer records or production downloads. If a case fails, distinguish a product fault, a broken fixture, an unavailable prerequisite, and an unapproved external action. Do not retry a real external write to fill an evidence gap.
 
 For the next phase see the [protected staging decision](first-fleet-staging-decision.md), [four hosted cases](first-fleet-hosted-cases.md), [company boundaries](first-fleet-company-boundaries.md), [recovery runbook](backup-restore.md), and [operator-led customer onboarding](operator-first-fleet-onboarding.md).

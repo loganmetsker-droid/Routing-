@@ -1,5 +1,64 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
+import axe from 'axe-core';
 import { preparePreviewSession } from './helpers/preview-session';
+
+async function checkMapTargets(page: Page) {
+  await page.addScriptTag({ content: axe.source });
+  const blocked = await page.evaluate(async () => {
+    const audit = (window as unknown as { axe: typeof axe }).axe;
+    const result = await audit.run(document, { runOnly: { type: 'rule', values: ['target-size'] } });
+    return result.violations.flatMap(rule => rule.nodes.map(node => [node.target, node.failureSummary]));
+  });
+  expect(blocked).toEqual([]);
+}
+
+for (const width of [390, 898, 1536]) {
+  test(`planned stops have usable targets beside reported vehicles at ${width}px`, async ({ page }, testInfo) => {
+    await preparePreviewSession(page, { role: 'dispatcher' });
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto('/dispatch', { waitUntil: 'domcontentloaded' });
+    const stops = page.locator('main .custom-stop-marker');
+    await expect.poll(() => page.locator('main .custom-stop-marker, main .custom-nearby-stop-marker')
+      .evaluateAll(nodes => nodes.reduce((count, node) => count + (node.classList.contains('custom-nearby-stop-marker')
+        ? Number(node.textContent) : 1), 0))).toBe(4);
+    await expect(page.locator('main .custom-vehicle-marker').first()).toBeVisible();
+    await expect.poll(() => stops.evaluateAll(nodes => {
+      const fleet = document.querySelectorAll('main .custom-vehicle-marker, main .custom-stop-marker');
+      return nodes.filter(stop => {
+        const a = stop.getBoundingClientRect();
+        return a.width < 24 || a.height < 24 || [...fleet].some(other => {
+          if (other === stop) return false;
+          const b = other.getBoundingClientRect();
+          return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+        });
+      }).map(stop => stop.getAttribute('title'));
+    }), { timeout: 3500 }).toEqual([]);
+    const stop = page.getByRole('button', { name: 'DEN-220 stop 1', exact: true });
+    await expect(stop).toBeVisible();
+    await page.locator('main .trovan-map').first().screenshot({path: testInfo.outputPath('dispatch.png')});
+    await checkMapTargets(page);
+    await stop.click();
+    await expect(page.locator('.leaflet-popup-content')).toContainText('Stop #1');
+    await page.goto('/routing', { waitUntil: 'domcontentloaded' });
+    const unassigned = page.locator('main .custom-unassigned-job-marker');
+    await expect(unassigned.first()).toBeAttached();
+    expect(await unassigned.evaluateAll(nodes => nodes.every(node =>
+      node.clientWidth >= 24 && node.clientHeight >= 24))).toBe(true);
+    await page.locator('main .trovan-map').first().screenshot({path: testInfo.outputPath('routing.png')});
+    const notice = page.locator('main .fleet-basemap-notice').first();
+    if (await notice.isVisible()) {
+      const warning = await notice.boundingBox();
+      const credits = await page.locator('main .leaflet-control-attribution').first().boundingBox();
+      expect(warning!.y + warning!.height).toBeLessThanOrEqual(credits!.y);
+    }
+    await checkMapTargets(page);
+    const zoom = page.getByRole('button', { name: 'Zoom in', exact: true });
+    const first = unassigned.first();
+    const position = await first.evaluate(node => (node as HTMLElement).style.transform);
+    await zoom.press('Enter');
+    await expect.poll(() => first.evaluate(node => (node as HTMLElement).style.transform)).not.toBe(position);
+  });
+}
 
 for (const input of ['pointer', 'keyboard']) {
   test(`nearby Dispatch stops remain independently reachable from their shared map marker using ${input}`, async ({ page }) => {

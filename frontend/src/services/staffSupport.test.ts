@@ -19,6 +19,40 @@ const supportMeta = () => ({ id: sessionId, expiresAt: new Date(Date.now() + 14 
 describe('staff support capability client', () => {
   beforeEach(() => apiFetch.mockReset());
 
+  it('honors the shortest confirmed deadline, even after a later reply repeats the original expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      const original = started();
+      const earlier = new Date(Date.now() + 3_000).toISOString();
+      apiFetch.mockResolvedValueOnce(response(original))
+        .mockResolvedValueOnce(response({ supportSession: { id: sessionId, expiresAt: earlier } }))
+        .mockResolvedValueOnce(response({ jobs: [], limit: 50,
+          supportSession: { id: sessionId, expiresAt: original.expiresAt } }));
+      const support = await startStaffSupportSession(organizationId, 'Investigate ticket 5432');
+      await support.checkAvailability();
+      await support.readJobs();
+      expect(support.expiresAt).toBe(earlier);
+      vi.advanceTimersByTime(2_999);
+      expect(support.isActive()).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(support.isActive()).toBe(false);
+      await expect(support.readJobs()).rejects.toThrow('no longer active');
+      expect(apiFetch).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('still rejects a server deadline later than the documented session', async () => {
+    const original = started();
+    apiFetch.mockResolvedValueOnce(response(original))
+      .mockResolvedValueOnce(response({ supportSession: { id: sessionId,
+        expiresAt: new Date(Date.parse(original.expiresAt) + 1).toISOString() } }));
+    const support = await startStaffSupportSession(organizationId, 'Investigate ticket 5432');
+    await expect(support.checkAvailability()).rejects.toThrow('did not match the active session');
+    expect(support.isActive()).toBe(false);
+  });
+
   it('checks availability with the target-bound capability and discards it if the server cannot confirm access', async () => {
     apiFetch.mockResolvedValueOnce(response(started()));
     const support = await startStaffSupportSession(organizationId, 'Investigate ticket 5432');
@@ -210,7 +244,8 @@ describe('staff support capability client', () => {
     await expect(support.end()).rejects.toMatchObject({ status: 503 });
     await expect(support.readProfile()).rejects.toThrow('no longer active');
     expect(apiFetch).toHaveBeenCalledTimes(3);
-    expect(apiFetch).toHaveBeenNthCalledWith(2, `/api/staff/support-sessions/${sessionId}`, { method: 'DELETE' });
+    expect(apiFetch).toHaveBeenNthCalledWith(2, `/api/staff/support-sessions/${sessionId}`,
+      { method: 'DELETE', keepalive: true, redirect: 'error' });
     expect(apiFetch).toHaveBeenLastCalledWith(`/api/staff/support-sessions/${sessionId}`,
       { method: 'GET', cache: 'no-store', redirect: 'error' });
   });
@@ -223,6 +258,9 @@ describe('staff support capability client', () => {
     apiFetch.mockResolvedValueOnce(response({ id: sessionId, targetOrganizationId: organizationId, revokedAt: new Date().toISOString() }));
     const ending = support.end();
     expect(support.end()).toBe(ending);
+    // Only the bodyless, capability-free revocation may outlive page navigation.
+    expect(apiFetch).toHaveBeenNthCalledWith(2, `/api/staff/support-sessions/${sessionId}`,
+      { method: 'DELETE', keepalive: true, redirect: 'error' });
     await expect(support.readProfile()).rejects.toThrow('no longer active');
     decline(new ApiError('Unavailable', 503));
     await expect(ending).resolves.toBeUndefined();

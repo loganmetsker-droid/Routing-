@@ -94,6 +94,34 @@ async function fillTerms(dialog: Locator, time = effectiveAt) {
   await dialog.getByRole('textbox', { name: 'Recurring discount (USD)' }).fill('10.01');
 }
 
+test('dialog entrance never moves a mobile user back to the date after navigating to the discount', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await fixtures(page);
+  const region = await openTerms(page);
+  await region.getByRole('button', { name: 'Load signed terms' }).click();
+  // Move focus as soon as the form mounts, before the entrance animation ends.
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      const inputs = document.querySelectorAll<HTMLInputElement>('[role=dialog] input:not([type=hidden])');
+      if (inputs.length !== 5) return;
+      observer.disconnect();
+      inputs[4].focus();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  await region.getByRole('button', { name: 'Record signed terms' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Record signed terms' });
+  const discount = dialog.getByRole('textbox', { name: 'Recurring discount (USD)' });
+  await expect(page.locator('.MuiDialog-container').last()).toHaveCSS('opacity', '1');
+  await expect(discount).toBeFocused({ timeout: 2000 });
+  await page.keyboard.type('10.01');
+  await expect(discount).toHaveValue('10.01');
+  await expect(dialog.getByRole('textbox', { name: 'Effective time with timezone' })).toHaveValue('');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  expect(fixture.writes).toHaveLength(0);
+});
+
 test('signed terms require keyboard review and reflect exact cents only after matching readback', async ({ page }, info) => {
   const fixture = await fixtures(page);
   const region = await openTerms(page);

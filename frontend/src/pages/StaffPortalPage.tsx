@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent,
   DialogTitle, Divider, MenuItem, Stack, TextField, Typography,
@@ -10,6 +10,7 @@ import StaffMarketingPage from '../staff/StaffMarketingPage';
 import StaffRevenueOverviewPage from '../staff/StaffRevenueOverview';
 import StaffEvaluationControls from '../staff/StaffEvaluationControls';
 import StaffPilotTermsControls from '../staff/StaffPilotTermsControls';
+import { StaffSupportWorkspaceNavigation, StaffSupportWorkspaceScope } from '../staff/StaffSupportWorkspaceNavigation';
 import {
   billingLabel, changeStaffServiceAccess, getStaffOrganization, listStaffOrganizations,
   type StaffOrganization, type StaffOrganizationPage,
@@ -18,6 +19,10 @@ import { startStaffSupportSession, type StaffSupportHandle, type SupportActivity
 
 const supportUiEnabled = import.meta.env.VITE_STAFF_SUPPORT_UI_ENABLED === 'true';
 const supportWritesUiEnabled = supportUiEnabled && import.meta.env.VITE_STAFF_SUPPORT_WRITES_UI_ENABLED === 'true';
+const supportWorkspaceFixture = import.meta.env.DEV && supportWritesUiEnabled &&
+  import.meta.env.VITE_STAFF_WORKSPACE_FIXTURE === 'true' &&
+  import.meta.env.VITE_REST_API_URL === 'https://api.example.invalid' &&
+  typeof window !== 'undefined' && window.location.hostname === '127.0.0.1';
 const supportNavButtonSx = {
   '&[aria-disabled="true"]': { opacity: .6, pointerEvents: 'none' },
   textTransform: 'none', color: '#286847', borderColor: '#9BB3A3',
@@ -75,7 +80,9 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
   const [rosterView, setRosterView] = useState<'drivers' | 'vehicles'>('drivers');
   const [reason, setReason] = useState('');
   const [ticket, setTicket] = useState('');
+  const [workspaceContext, setWorkspaceContext] = useState<{ reason: string; ticket: string } | null>(null);
   const [session, setSession] = useState<StaffSupportHandle | null>(null);
+  const [, refreshExpiry] = useReducer((version: number) => version + 1, 0);
   const [profile, setProfile] = useState<SupportProfile | null>(null);
   const [overview, setOverview] = useState<SupportOverview | null>(null);
   const [activity, setActivity] = useState<SupportActivity | null>(null);
@@ -97,14 +104,23 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
   const [assignmentDrivers, setAssignmentDrivers] = useState<SupportDrivers | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [reading, setReading] = useState(false);
+  const [closing, setClosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const activeRef = useRef<StaffSupportHandle | null>(null);
+  const pendingReadRef = useRef<StaffSupportHandle | null>(null);
   const mountedRef = useRef(false);
   const pageGeneration = useRef(0);
 
   const clearSessionView = useCallback(() => {
     activeRef.current = null;
+    if (pendingReadRef.current) {
+      pendingReadRef.current = null;
+      setReading(false);
+      setBusy(false);
+    }
     setSession(null);
+    setWorkspaceContext(null);
     setProfile(null);
     setOverview(null);
     setActivity(null);
@@ -126,6 +142,21 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
     setRosterView('drivers');
   }, []);
 
+  const beginRead = (active: StaffSupportHandle) => {
+    pendingReadRef.current = active;
+    setReading(true);
+    setBusy(true);
+  };
+
+  const finishRead = (active: StaffSupportHandle) => {
+    // Ending a session may already have started a separate revocation request.
+    // A late read must not clear its pending state or reopen the view.
+    if (!mountedRef.current || pendingReadRef.current !== active) return;
+    pendingReadRef.current = null;
+    setReading(false);
+    setBusy(false);
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     const onPageHide = () => {
@@ -133,6 +164,8 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
       // let an in-flight start display data on a restored document.
       pageGeneration.current += 1;
       const active = activeRef.current;
+      setReason('');
+      setTicket('');
       clearSessionView();
       if (active) void active.end().catch(() => undefined);
     };
@@ -163,14 +196,20 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
       setError(message);
       void session.end().catch(() => undefined);
     };
-    const timer = window.setInterval(() => {
-      if (!session.isActive()) close('The support session expired. Start a new documented session to continue.');
-    }, 1000);
+    const checkExpiry = () => {
+      if (session.isActive()) return true;
+      close('The support session expired. Start a new documented session to continue.');
+      return false;
+    };
+    const timer = window.setInterval(checkExpiry, 1000);
     const verify = async () => {
-      if (checking || activeRef.current !== session || !session.isActive()) return;
+      if (activeRef.current !== session || !checkExpiry() || checking) return;
       checking = true;
-      try { await session.checkAvailability(); }
-      catch {
+      const previousExpiry = session.expiresAt;
+      try {
+        await session.checkAvailability();
+        if (activeRef.current === session && session.expiresAt !== previousExpiry) refreshExpiry();
+      } catch {
         close('Support access could not be confirmed. Start a new documented session to continue.');
       } finally { checking = false; }
     };
@@ -195,12 +234,16 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
     let opened: StaffSupportHandle | null = null;
     try {
       opened = await startStaffSupportSession(organization.id, reason, ticket);
-      const result = await opened.readProfile();
       if (!current()) {
         void opened.end().catch(() => undefined);
         return;
       }
+      // Let pagehide/unmount revoke a granted session even while its first
+      // read is pending. Do not expose the workspace until the profile matches.
       activeRef.current = opened;
+      const result = await opened.readProfile();
+      if (!current() || activeRef.current !== opened) return;
+      if (supportWorkspaceFixture) setWorkspaceContext({ reason: reason.trim(), ticket: ticket.trim() });
       setSession(opened);
       setProfile(result);
       setOverview(null);
@@ -216,7 +259,10 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
       setReason('');
       setTicket('');
     } catch (cause) {
-      if (opened) void opened.end().catch(() => undefined);
+      if (opened) {
+        if (activeRef.current === opened) activeRef.current = null;
+        void opened.end().catch(() => undefined);
+      }
       if (current()) setError(failureCopy(cause));
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -224,14 +270,16 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
   };
 
   const end = async () => {
+    if (busy && !reading) return;
     const active = activeRef.current;
     clearSessionView();
     if (!active) return;
     setBusy(true);
+    setClosing(true);
     setError(null);
     try { await active.end(); }
     catch (cause) { if (mountedRef.current) setError(`The local capability was discarded, but server revocation could not be confirmed. ${failureCopy(cause)}`); }
-    finally { if (mountedRef.current) setBusy(false); }
+    finally { if (mountedRef.current) { setClosing(false); setBusy(false); } }
   };
 
   const load = async (kind: 'overview' | 'activity' | 'jobs' | 'customers' | 'routes' | 'exceptions' | 'drivers' | 'vehicles') => {
@@ -241,7 +289,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
     if (!active || busy) return;
     setActiveSection(kind === 'drivers' || kind === 'vehicles' ? 'roster' : kind);
     if (kind === 'drivers' || kind === 'vehicles') setRosterView(kind);
-    setBusy(true);
+    beginRead(active);
     setError(null);
     if (kind === 'overview') setOverview(null);
     else if (kind === 'activity') setActivity(null);
@@ -249,8 +297,11 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
     else if (kind === 'customers') setCustomers(null);
     else if (kind === 'routes') { setRoutes(null); setRouteDetail(null); }
     else if (kind === 'exceptions') setExceptions(null);
-    else if (kind === 'drivers') setDrivers(null);
-    else setVehicles(null);
+    else {
+      // The two roster tabs share a section, never a previous result.
+      setDrivers(null);
+      setVehicles(null);
+    }
     try {
       if (kind === 'overview') {
         // These are three existing, independently audited support reads. Do
@@ -296,7 +347,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         clearSessionView();
         void active.end().catch(() => undefined);
       }
-    } finally { if (mountedRef.current) setBusy(false); }
+    } finally { finishRead(active); }
   };
 
   const loadNext = async (kind: 'activity' | 'jobs' | 'customers' | 'routes' | 'exceptions' | 'drivers' | 'vehicles') => {
@@ -305,7 +356,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
       kind === 'routes' ? routes : kind === 'exceptions' ? exceptions : kind === 'drivers' ? drivers : vehicles;
     const after = current?.nextCursor;
     if (!active || !after || busy) return;
-    setBusy(true);
+    beginRead(active);
     setError(null);
     try {
       if (kind === 'activity' && activity) {
@@ -363,13 +414,13 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         clearSessionView();
         void active.end().catch(() => undefined);
       }
-    } finally { if (mountedRef.current) setBusy(false); }
+    } finally { finishRead(active); }
   };
 
   const loadRouteDetail = async (routeId: string) => {
     const active = activeRef.current;
     if (!active || busy) return;
-    setBusy(true);
+    beginRead(active);
     setError(null);
     setRouteDetail(null);
     try {
@@ -382,7 +433,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         clearSessionView();
         void active.end().catch(() => undefined);
       }
-    } finally { if (mountedRef.current) setBusy(false); }
+    } finally { finishRead(active); }
   };
 
   const submitCorrection = async () => {
@@ -425,7 +476,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
   const openContactCorrection = async (customer: { id: string; name: string }) => {
     const active = activeRef.current;
     if (!active || busy) return;
-    setBusy(true);
+    beginRead(active);
     setError(null);
     setNotice(null);
     try {
@@ -442,7 +493,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         clearSessionView();
         void active.end().catch(() => undefined);
       }
-    } finally { if (mountedRef.current) setBusy(false); }
+    } finally { finishRead(active); }
   };
 
   const submitContactCorrection = async () => {
@@ -562,7 +613,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
       route.dispatchedAt || route.actualStart ||
       !['planned', 'assigned'].includes(route.status) ||
       !['planned', 'ready_for_dispatch'].includes(route.workflowStatus)) return;
-    setBusy(true); setError(null); setNotice(null); setAssignmentDrivers(null);
+    beginRead(active); setError(null); setNotice(null); setAssignmentDrivers(null);
     try {
       const roster = await active.readDrivers();
       if (mountedRef.current && activeRef.current === active) {
@@ -577,14 +628,14 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         clearSessionView();
         void active.end().catch(() => undefined);
       }
-    } finally { if (mountedRef.current) setBusy(false); }
+    } finally { finishRead(active); }
   };
 
   const loadMoreAssignmentDrivers = async () => {
     const active = activeRef.current;
     const current = assignmentDrivers;
     if (!active || !current?.nextCursor || busy) return;
-    setBusy(true); setError(null);
+    beginRead(active); setError(null);
     try {
       const next = await active.readDrivers(current.nextCursor);
       if (mountedRef.current && activeRef.current === active) {
@@ -600,7 +651,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         clearSessionView();
         void active.end().catch(() => undefined);
       }
-    } finally { if (mountedRef.current) setBusy(false); }
+    } finally { finishRead(active); }
   };
 
   const submitDriverAssignment = async () => {
@@ -656,16 +707,22 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         helperText={`${reason.trim().length}/500 characters · at least 10 required`} />
       <TextField label="Ticket reference (optional)" value={ticket} onChange={(event) => setTicket(event.target.value)} inputProps={{ maxLength: 128 }} />
       <Box><Button variant="contained" sx={{ bgcolor: '#286847', '&:hover': { bgcolor: '#20583B' } }} onClick={() => void start()} disabled={busy || reason.trim().length < 10 || reason.trim().length > 500 || ticket.trim().length > 128}>
-        {busy ? 'Opening…' : 'Start audited support session'}
+        {closing ? 'Ending support session…' : busy ? 'Opening…' : 'Start audited support session'}
       </Button></Box>
-    </Stack> : <Dialog fullScreen open onClose={busy ? undefined : () => void end()} aria-labelledby="scoped-support-workspace-title">
+    </Stack> : <Dialog fullScreen open onClose={busy && !reading ? undefined : () => void end()} aria-labelledby="scoped-support-workspace-title">
       <Box component="section" aria-label="Scoped support session" sx={{ minHeight: '100vh', bgcolor: '#FBFAF7', color: '#303937', fontFamily: trovanTypography.uiFontFamily }}>
       <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" gap={1.5} alignItems={{ sm: 'center' }}
         sx={{ position: 'sticky', top: 0, zIndex: 2, px: { xs: 2, md: 5 }, py: 2, bgcolor: '#08131E', color: '#F4F7F5', boxShadow: '0 6px 20px rgba(8,19,30,.18)' }}>
-        <Box><Typography variant="overline" sx={{ color: '#B4D5C1', letterSpacing: '.11em' }}>Trovan support access · audited</Typography>
+        <Box sx={{ minWidth: 0 }}><Typography variant="overline" sx={{ color: '#B4D5C1', letterSpacing: '.11em' }}>
+          {supportWorkspaceFixture ? 'Staff workspace · synthetic fixture' : 'Trovan support access · audited'}
+        </Typography>
           <Typography id="scoped-support-workspace-title" component="h1" sx={{ fontSize: { xs: 23, md: 30 }, fontWeight: 700, lineHeight: 1.2 }}>Viewing {organization.name}</Typography>
-          <Typography variant="body2" sx={{ color: '#C9D5CF' }}>Expires {formatTime(session.expiresAt)} · exits automatically when the session expires</Typography></Box>
-        <Button variant="outlined" onClick={() => void end()} disabled={busy}
+          <Typography variant="body2" sx={{ color: '#C9D5CF' }}>Expires {formatTime(session.expiresAt)} · exits automatically when the session expires</Typography>
+          {supportWorkspaceFixture && workspaceContext && <Typography variant="body2" sx={{ color: '#C9D5CF', overflowWrap: 'anywhere', mt: 0.5 }}>
+            {workspaceContext.ticket ? `Ticket ${workspaceContext.ticket} · ` : ''}Reason: {workspaceContext.reason}
+          </Typography>}
+        </Box>
+        <Button variant="outlined" onClick={() => void end()} disabled={busy && !reading}
           sx={{ color: '#F4F7F5', borderColor: '#91AA9C', alignSelf: { xs: 'flex-start', sm: 'center' }, '&:hover': { borderColor: '#F4F7F5' } }}>End support session</Button>
       </Stack>
       <Box sx={{ maxWidth: 1380, mx: 'auto', px: { xs: 2, md: 5 }, py: { xs: 3, md: 4 } }}>
@@ -673,7 +730,12 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
       {notice && <Alert severity="success" role="status" sx={{ mb: 2 }}>{notice}</Alert>}
       <Typography variant="body2" color="text.secondary">Scoped operational diagnosis only. Customer sign-in, billing, credentials, proof files, and unrestricted customer actions are unavailable.</Typography>
       {profile && <Typography variant="body2" sx={{ mt: 2 }}>Organization: {profile.organization.name} · Timezone: {profile.organization.serviceTimezone || 'Not set'}</Typography>}
-      <Stack component="nav" aria-label="Support workspace views" direction="row" gap={1} flexWrap="wrap" sx={{ mt: 3, pb: 2, borderBottom: '1px solid #D9DED7' }}>
+      {supportWorkspaceFixture ? <StaffSupportWorkspaceNavigation
+        current={activeSection === 'roster' ? rosterView : activeSection} pending={busy}
+        onSelect={view => {
+          if (view === 'overview') { setActiveSection('overview'); setError(null); }
+          else void load(view);
+        }} /> : <Stack component="nav" aria-label="Support workspace views" direction="row" gap={1} flexWrap="wrap" sx={{ mt: 3, pb: 2, borderBottom: '1px solid #D9DED7' }}>
         <Button variant={activeSection === 'overview' ? 'contained' : 'outlined'} aria-current={activeSection === 'overview' ? 'page' : undefined}
           sx={supportNavButtonSx} disabled={busy} onClick={() => { setActiveSection('overview'); setError(null); }}>Overview</Button>
         <Button variant={activeSection === 'activity' ? 'contained' : 'outlined'} aria-current={activeSection === 'activity' ? 'page' : undefined}
@@ -691,8 +753,9 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         <Button variant={activeSection === 'roster' && rosterView === 'vehicles' ? 'contained' : 'outlined'}
           aria-current={activeSection === 'roster' && rosterView === 'vehicles' ? 'page' : undefined}
           sx={supportNavButtonSx} aria-disabled={busy} onClick={() => void load('vehicles')}>Read vehicles</Button>
-      </Stack>
+      </Stack>}
       {activeSection === 'overview' && <Box component="section" aria-label="Support operational overview" sx={{ mt: 4 }}>
+        {supportWorkspaceFixture && <StaffSupportWorkspaceScope />}
         <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" alignItems={{ sm: 'center' }} gap={2}>
           <Box><Typography variant="h5" fontWeight={700}>Operational snapshot</Typography>
             <Typography color="text.secondary" sx={{ mt: .5, maxWidth: 760 }}>Recent route, job and exception records for {organization.name}, read through this audited support session.</Typography></Box>
@@ -924,7 +987,7 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
         <DialogTitle id="support-driver-assignment-title">Assign initial route driver?</DialogTitle>
         <DialogContent>
           <Typography sx={{ mb: 2 }}>Assign a driver to route {driverAssignment?.routeId.slice(0, 8)} in {organization.name}. This changes route, job and fleet state; the staff action is audited. It does not dispatch the route.</Typography>
-          <TextField autoFocus select fullWidth label="Driver" sx={supportFieldSx}
+          <TextField autoFocus select fullWidth disabled={busy} label="Driver" sx={supportFieldSx}
             value={driverAssignment?.driverId || ''}
             onChange={(event) => setDriverAssignment((current) => current
               ? { ...current, driverId: event.target.value } : null)}>
@@ -937,17 +1000,21 @@ function StaffSupportPanel({ organization }: { organization: StaffOrganization }
               </MenuItem>)}
           </TextField>
           {assignmentDrivers?.nextCursor && <Button sx={{ ...supportActionButtonSx, mt: 1 }}
-            disabled={busy} onClick={() => void loadMoreAssignmentDrivers()}>Load more drivers</Button>}
+            disabled={busy && !reading} aria-disabled={busy} onClick={() => void loadMoreAssignmentDrivers()}>
+            {reading ? 'Loading drivers…' : 'Load more drivers'}
+          </Button>}
           {assignmentDrivers && assignmentDrivers.drivers.length === 0 &&
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>No drivers returned for this organization.</Typography>}
         </DialogContent>
         <DialogActions>
-          <Button sx={supportActionButtonSx} disabled={busy}
-            onClick={() => { setDriverAssignment(null); setAssignmentDrivers(null); }}>Cancel</Button>
-          <Button variant="contained" sx={{ bgcolor: '#286847', '&:hover': { bgcolor: '#20583B' } }}
-            disabled={busy || !driverAssignment?.driverId} onClick={() => void submitDriverAssignment()}>
-            {busy ? 'Assigning…' : 'Confirm assignment'}
-          </Button>
+          {reading ? <Button sx={supportActionButtonSx} onClick={() => void end()}>End support session</Button> : <>
+            <Button sx={supportActionButtonSx} disabled={busy}
+              onClick={() => { setDriverAssignment(null); setAssignmentDrivers(null); }}>Cancel</Button>
+            <Button variant="contained" sx={{ bgcolor: '#286847', '&:hover': { bgcolor: '#20583B' } }}
+              disabled={busy || !driverAssignment?.driverId} onClick={() => void submitDriverAssignment()}>
+              {busy ? 'Assigning…' : 'Confirm assignment'}
+            </Button>
+          </>}
         </DialogActions>
       </Dialog>
       </Box>
@@ -1139,7 +1206,7 @@ export default function StaffPortalPage({ onSignOut }: { onSignOut: () => void }
             <Typography fontWeight={700}>Support access</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mt: .6 }}>{supportUiEnabled
               ? supportWritesUiEnabled
-                ? 'Scoped support reads and confirmed customer-name, contact, unstarted job-label corrections and exception acknowledgement are available below. Full customer workspace entry remains disabled.'
+                ? 'The five confirmed actions are customer name and contact corrections, unstarted job label correction, initial driver assignment and open exception acknowledgement. Full customer workspace entry remains disabled.'
                 : 'Scoped support reads are available below. Full customer workspace entry and changes remain disabled.'
               : 'Not enabled. Hosted identity and audit acceptance are required before support tools can be used.'}</Typography>
             <Divider sx={{ ...rule, my: 2.5 }} />

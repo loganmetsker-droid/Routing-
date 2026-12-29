@@ -11,6 +11,7 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
   const compiled = (path: string) => require(join(process.cwd(), 'dist/backend/src', path));
   const schema = `trovan6_tracking_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   let db: DataSource;
+  let Route: any;
   let Vehicle: any;
   let Driver: any;
   let Telemetry: any;
@@ -33,11 +34,21 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
     Access = compiled('modules/organizations/entities/organization-service-access.entity.js').OrganizationServiceAccess;
     TrackingService = compiled('modules/tracking/tracking.service.js').TrackingService;
     TelemetryAdmissionService = compiled('modules/tracking/telemetry-admission.service.js').TelemetryAdmissionService;
-    entities = [Vehicle, Driver, Telemetry, Organization, Access];
+    Route = compiled('modules/dispatch/entities/route.entity.js').Route;
+    entities = [Route, Vehicle, Driver, Telemetry, Organization, Access];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query(`CREATE SCHEMA "${schema}"`);
     await db.synchronize();
   });
+
+  async function activeRun(driver: { id: string; organizationId: string; currentVehicleId: string }) {
+    const route = await db.getRepository(Route).save({
+      organizationId: driver.organizationId, driverId: driver.id, vehicleId: driver.currentVehicleId,
+      jobIds: [], actualStart: new Date(Date.now() - 3600_000),
+      status: 'in_progress', workflowStatus: 'in_progress',
+    });
+    return { routeRunId: route.id };
+  }
 
   afterAll(async () => {
     if (db?.isInitialized) {
@@ -61,6 +72,7 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01'),
       currentVehicleId: vehicle.id,
     });
+    const metadata = await activeRun(driver);
     const now = Date.now();
     const previousAt = new Date(now - 5 * 60_000);
     const acceptedAt = new Date(now - 60_000);
@@ -75,21 +87,21 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
     const actor = { email: driver.email, organizationId, roles: ['DRIVER'] };
 
     const accepted = await tracking.ingestTelemetry({
-      vehicleId: vehicle.id, lat: 41, lng: -105,
+      metadata: { ...metadata, accuracyMeters: 20.5 }, vehicleId: vehicle.id, lat: 41, lng: -105,
       timestamp: acceptedAt.toISOString(), organizationId,
     }, actor);
     expect(accepted.currentPositionUpdated).toBe(true);
     const late = await tracking.ingestTelemetry({
-      vehicleId: vehicle.id, lat: 39, lng: -103,
+      metadata, vehicleId: vehicle.id, lat: 39, lng: -103,
       timestamp: lateAt.toISOString(), organizationId,
     }, actor);
     expect(late).toMatchObject({ persisted: true, currentPositionUpdated: false });
     await expect(tracking.ingestTelemetry({
-      vehicleId: vehicle.id, lat: 38, lng: -102,
+      metadata, vehicleId: vehicle.id, lat: 38, lng: -102,
       timestamp: new Date(Date.now() + 6 * 60_000).toISOString(), organizationId,
     }, actor)).rejects.toThrow(/five minutes/);
     await expect(tracking.ingestTelemetry({
-      vehicleId: vehicle.id, lat: 38, lng: -102, organizationId,
+      metadata, vehicleId: vehicle.id, lat: 38, lng: -102, organizationId,
     }, { ...actor, organizationId: randomUUID() })).rejects.toThrow(/Vehicle not found/);
 
     const fresh = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
@@ -102,8 +114,9 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
       );
       const latest = await freshTracking.getLatestVehicleLocations({ organizationId });
       expect(latest).toHaveLength(1);
-      expect(latest[0]).toMatchObject({ vehicleId: vehicle.id, latitude: 41, longitude: -105 });
+      expect(latest[0]).toMatchObject({ vehicleId: vehicle.id, latitude: 41, longitude: -105, accuracyMeters: 20.5 });
       const history = await freshTracking.getVehicleLocationHistory(vehicle.id, 1, organizationId);
+      expect(history.map((p: any) => p.accuracyMeters)).toEqual([undefined, undefined, 20.5]);
       expect(history.map((point: { timestamp: Date | string }) => new Date(point.timestamp).toISOString()))
         .toEqual([previousAt, lateAt, acceptedAt].map((value) => value.toISOString()));
     } finally {
@@ -126,6 +139,7 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01'),
       currentVehicleId: vehicle.id,
     });
+    const metadata = await activeRun(driver);
     const tracking = new TrackingService(
       db.getRepository(Telemetry), db.getRepository(Vehicle), db.getRepository(Driver),
     );
@@ -137,7 +151,7 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
         where: { id: organization.id }, lock: { mode: 'pessimistic_write' },
       });
       const ingest = tracking.ingestTelemetry({
-        vehicleId: vehicle.id, organizationId: organization.id, lat: 41, lng: -105,
+        metadata, vehicleId: vehicle.id, organizationId: organization.id, lat: 41, lng: -105,
       }, { email: driver.email, organizationId: organization.id, roles: ['DRIVER'] });
       expect(await Promise.race([
         ingest.then(() => 'settled', () => 'settled'),
@@ -206,6 +220,53 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
     }
   });
 
+  it.each(['complete', 'cancel', 'reassign driver', 'unassign truck'])(
+    'denies new and replayed reports when the route changes first: %s', async change => {
+      const organizationId = (await db.getRepository(Organization).save({
+        name: 'Synthetic GPS race', slug: randomUUID(),
+      })).id;
+      const vehicle = await db.getRepository(Vehicle).save({
+        organizationId, make: 'Synthetic', model: 'Van', year: 2026,
+        licensePlate: 'GPS-' + randomUUID().slice(0, 10),
+      });
+      const driver = await db.getRepository(Driver).save({
+        organizationId, firstName: 'Synthetic', lastName: 'Driver',
+        email: randomUUID() + '@example.test', phone: '5550100100',
+        licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01'), currentVehicleId: vehicle.id,
+      });
+      const metadata = await activeRun(driver);
+      const actor = { email: driver.email, organizationId, roles: ['DRIVER'] };
+      const tracking = new TrackingService(db.getRepository(Telemetry), db.getRepository(Vehicle), db.getRepository(Driver));
+      const point = { vehicleId: vehicle.id, organizationId, metadata, lat: 40, lng: -104, timestamp: new Date().toISOString() };
+      await expect(tracking.ingestTelemetry(point, actor)).resolves.toMatchObject({ persisted: true });
+      const writer = db.createQueryRunner();
+      await writer.connect();
+      await writer.startTransaction();
+      try {
+        const patch = change === 'complete' ? { status: 'completed', completedAt: new Date() }
+          : change === 'cancel' ? { workflowStatus: 'cancelled' }
+          : change === 'reassign driver' ? { driverId: randomUUID() } : { vehicleId: null };
+        await writer.manager.getRepository(Route).update(metadata.routeRunId, patch);
+        const ingest = tracking.ingestTelemetry({ ...point, lat: 41 }, actor);
+        expect(await Promise.race([
+          ingest.then(() => 'settled', () => 'settled'),
+          new Promise(resolve => setTimeout(() => resolve('waiting'), 75)),
+        ])).toBe('waiting');
+        await writer.commitTransaction();
+        await expect(ingest).rejects.toThrow(/active driver route/);
+      } finally {
+        if (writer.isTransactionActive) await writer.rollbackTransaction();
+        await writer.release();
+      }
+      // A new assignment to the same truck cannot authorize the old report.
+      await activeRun(driver);
+      await expect(tracking.ingestTelemetry(point, actor)).rejects.toThrow(/active driver route/);
+      expect(await db.getRepository(Telemetry).countBy({ vehicleId: vehicle.id })).toBe(1);
+      expect((await db.getRepository(Vehicle).findOneByOrFail({ id: vehicle.id })).currentLocation)
+        .toEqual({ lat: 40, lng: -104 });
+    },
+  );
+
   it('rejects an in-flight GPS point when driver reassignment wins the driver lock', async () => {
     const organization = await db.getRepository(Organization).save({
       name: 'Synthetic reassignment tracker', slug: randomUUID(),
@@ -221,6 +282,7 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01'),
       currentVehicleId: vehicle.id,
     });
+    const metadata = await activeRun(driver);
     const tracking = new TrackingService(
       db.getRepository(Telemetry), db.getRepository(Vehicle), db.getRepository(Driver),
     );
@@ -232,7 +294,7 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
         { id: driver.id, organizationId: organization.id }, { currentVehicleId: null },
       );
       const ingest = tracking.ingestTelemetry({
-        vehicleId: vehicle.id, organizationId: organization.id, lat: 41, lng: -105,
+        metadata, vehicleId: vehicle.id, organizationId: organization.id, lat: 41, lng: -105,
       }, { email: driver.email, organizationId: organization.id, roles: ['DRIVER'] });
       expect(await Promise.race([
         ingest.then(() => 'settled', () => 'settled'),
@@ -269,12 +331,13 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01'),
       currentVehicleId: vehicle.id,
     });
+    const metadata = await activeRun(driver);
     const tracking = new TrackingService(
       db.getRepository(Telemetry), db.getRepository(Vehicle), db.getRepository(Driver),
     );
     const actor = { email: driver.email, organizationId: organization.id, roles: ['DRIVER'] };
     const point = {
-      vehicleId: vehicle.id, organizationId: organization.id, lat: 41, lng: -105,
+      metadata, vehicleId: vehicle.id, organizationId: organization.id, lat: 41, lng: -105,
       timestamp: new Date(Date.now() - 60_000).toISOString(),
     };
     const results = await Promise.all(Array.from({ length: 3 }, () => tracking.ingestTelemetry(point, actor)));
@@ -314,6 +377,7 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
       licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01'),
       currentVehicleId: vehicle.id,
     });
+    const metadata = await activeRun(driver);
     const actor = { userId: randomUUID(), email: driver.email, organizationId: organization.id, roles: ['DRIVER'] };
     const admissionA = new TelemetryAdmissionService({ redisUrl, production: true });
     const admissionB = new TelemetryAdmissionService({ redisUrl, production: true });
@@ -324,7 +388,7 @@ describe.skipIf(!url)('Tracking telemetry ordering with PostgreSQL', () => {
       const baseline = Date.now() - 60_000;
       const outcomes = await Promise.allSettled(Array.from({ length: 20 }, (_, index) =>
         services[index % 2].ingestTelemetry({
-          vehicleId: vehicle.id, organizationId: organization.id,
+          vehicleId: vehicle.id, organizationId: organization.id, metadata,
           lat: 40 + index / 1000, lng: -104,
           timestamp: new Date(baseline + index * 1000).toISOString(),
         }, actor)));

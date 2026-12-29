@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, expect } from '@playwright/test';
 import { withFirstFleetLocalStack } from './first-fleet-local-stack.mjs';
+import { checkBrowserExports } from './first-fleet-exports.mjs';
 import { importAndRead, signIn } from './rehearse-first-fleet-import.mjs';
 import { proveDriverStop, setupPeopleAndVehicle, signedApi } from './rehearse-first-fleet-driver.mjs';
 import { validateRoutingProvenance } from './staging-smoke-contracts.mjs';
@@ -132,7 +133,167 @@ async function observeBlockedPlanner(page, api, planId) {
   finally { page.off('request', watch); page.off('console', boundary); }
 }
 
-export async function runPlanningJourney(stack, road) {
+// Only observe the live application's request. Never submit the action for the UI.
+async function pressAndRead(page, api, path, control) {
+  const endpoint = api + '/api/' + path;
+  await expect(control).toBeVisible({ timeout: 18000 });
+  await expect(control).toBeEnabled({ timeout: 18000 });
+  await control.focus();
+  await expect(control).toBeFocused();
+  const action = path.split('/').at(-1);
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'POST', { timeout: 65000 }),
+    page.waitForRequest(r => r.url() === endpoint && r.method() === 'POST', { timeout: 18000 })
+      .then(() => console.log('Browser POST requested: ' + action)),
+    page.keyboard.press('Enter'),
+  ]);
+  assert.ok([200, 201].includes(response.status()), action + ' refused: HTTP ' + response.status());
+  const { data } = await response.json();
+  assert.ok(data && data.ok !== false, 'Missing confirmation for ' + action);
+  console.log('Browser POST confirmed: ' + action);
+  return data;
+}
+
+async function solveFromWorkspace(page, api, originalPlan) {
+  // A visible Optimize button alone does not identify the persisted draft.
+  const [check] = await Promise.all([
+    page.waitForResponse(r => r.url() === api + '/api/' + originalPlan + '/publish-readiness'
+      && r.request().method() === 'GET', { timeout: 18000 }),
+    page.goto('/routing?serviceDate=' + serviceDay),
+  ]);
+  assert.equal(check.status(), 200);
+  const { data } = await check.json();
+  assert.equal(data.routePlanId, originalPlan.split('/')[1]);
+  assert.equal(data.ready, false, 'Original draft must still require a new solve after cargo changes');
+  console.log('PASS browser loaded the exact original blocked draft before reoptimization.');
+  return pressAndRead(page, api, originalPlan + '/reoptimize', page.getByTestId('routing-optimize-routes-button'));
+}
+
+async function publishFromWorkspace(page, api, plan) {
+  // Reopen the persisted draft, not just the previous mutation's response.
+  const [check] = await Promise.all([
+    page.waitForResponse(r => r.url() === api + '/api/' + plan + '/publish-readiness' && r.request().method() === 'GET'),
+    page.reload(),
+  ]);
+  assert.equal(check.status(), 200);
+  const { data } = await check.json();
+  assert.equal(data.routePlanId, plan.split('/')[1]);
+  assert.equal(data.ready, true);
+  const publish = page.getByTestId('routing-publish-button');
+  await expect(publish).toHaveText('Publish plan', { timeout: 18000 });
+  await publish.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Publish route plan' });
+  const result = await pressAndRead(page, api, plan + '/publish',
+    dialog.getByRole('button', { name: 'Confirm publish' }));
+  await expect(dialog).toBeHidden();
+  return result;
+}
+
+async function sendFromBoard(page, api, id) {
+  await page.goto('/dispatch');
+  const lane = page.getByTestId('dispatch-route-card-' + id);
+  const select = lane.getByRole('button', { name: /^Select / });
+  await expect(select).toBeVisible({ timeout: 18000 });
+  if (await select.getAttribute('aria-expanded') !== 'true') await select.press('Enter');
+  const sent = await pressAndRead(page, api, 'route-runs/' + id + '/dispatch',
+    lane.getByRole('button', { name: 'Dispatch', exact: true }));
+  await lane.getByRole('link', { name: 'View route', exact: true }).press('Enter');
+  await expect(page).toHaveURL(url => url.pathname === '/route-runs/' + id);
+  return sent;
+}
+
+export function assertSentNotStarted(route, id) {
+  assert.equal(route.id, uuid(id));
+  utc(route.dispatchedAt);
+  assert.ok(route.actualStart == null, 'Sending must not record a route start');
+  assert.notEqual(route.status, 'in_progress');
+}
+
+async function correctAndReplan({ browser, stack, reader, ok, call, ids, view }) {
+  const prior = 'route-plans/' + uuid(view.routePlan.id);
+  assertRoadReady(view, readCollection(await ok('GET', prior + '/publish-readiness'), 'blockers'));
+  const corrections = {};
+  for (const [index, id] of ids.entries()) {
+    const path = 'jobs/' + uuid(id);
+    const job = (await ok('GET', path)).job;
+    const oldStop = view.stops.find(stop => stop.jobId === id);
+    const original = { source: uuid(oldStop.jobStopId), address: job.deliveryAddress, pin: job.deliveryLocation };
+    const pin = index === 0 ? { lat: 39.1066, lng: -94.5706 } : { lat: 39.0842, lng: -94.5851 };
+    const address = index === 0 ? 'Corrected test dock, Kansas City, MO' : original.address;
+    assert.notDeepEqual(pin, original.pin);
+    const updated = (await ok('PATCH', path, {
+      expectedRevision: job.revision, deliveryLocation: pin, ...(index === 0 ? { deliveryAddress: address } : {}),
+    })).job;
+    assert.deepEqual(updated.deliveryLocation, pin);
+    assert.equal(updated.deliveryAddress, address);
+    assert.equal(updated.cargoVerified, true);
+    if (index === 0) {
+      assert.equal(updated.signaturePolicy ?? null, null);
+      await ok('POST', path + '/signature-policy', { expectedRevision: updated.revision, delivery: true });
+    } else {
+      assert.deepEqual(updated.signaturePolicy, job.signaturePolicy);
+    }
+    const policy = (await ok('GET', path)).job.signaturePolicy;
+    assert.equal(policy.delivery, index === 0);
+    assert.equal(uuid(policy.id) === uuid(job.signaturePolicy.id), index !== 0);
+    corrections[id] = { original, current: { address, pin }, policy };
+  }
+  const stale = await ok('GET', prior + '/publish-readiness');
+  assert.equal(stale.ready, false);
+  for (const [index, code] of ['SIGNATURE_REVIEW_REQUIRED', 'STOP_REOPTIMIZATION_REQUIRED'].entries()) {
+    assert.ok(stale.blockingBlockers.some(b => b.jobId === ids[index] && b.code === code && b.canAcceptRisk === false), code);
+  }
+  assert.equal((await call('POST', prior + '/publish', {})).status, 400);
+  assertNoOperationalEffects(stack.checkDb);
+  console.log('PASS stale publication refused for separate address and pin corrections; no operational writes.');
+
+  const page = reader.page;
+  for (let round = 0; round < 2; round++) {
+    const path = 'route-plans/' + uuid(view.routePlan.id);
+    const solved = round === 0
+      ? await solveFromWorkspace(page, stack.api, path)
+      : await pressAndRead(page, stack.api, path + '/reoptimize', page.getByTestId('routing-optimize-routes-button'));
+    view = readCollection(solved, 'groups');
+    assertPlan(view, ids, reader.organizationId);
+    assert.equal(view.stops.length, ids.length);
+    for (const stop of view.stops) {
+      const { original, current } = corrections[stop.jobId];
+      const source = uuid(stop.jobStopId);
+      assert.notEqual(source, original.source);
+      if (round === 0) current.source = source;
+      else assert.equal(source, current.source, 'Second solve duplicated a corrected destination');
+    }
+    const ready = await ok('GET', 'route-plans/' + uuid(view.routePlan.id) + '/publish-readiness');
+    assertRoadReady(view, readCollection(ready, 'blockers'));
+  }
+  console.log('PASS two road solves kept one new source per job and retired both stale sources.');
+  const planner = await signIn(browser, stack);
+  try {
+    assert.notEqual(planner.sessionId, reader.sessionId);
+    assert.equal(planner.organizationId, reader.organizationId);
+    const saved = readCollection(await signedApi(planner.page, stack.api, 'route-plans/' + uuid(view.routePlan.id)), 'groups');
+    assertPlan(saved, ids, reader.organizationId);
+    assert.equal(saved.stops.length, ids.length);
+    for (const stop of saved.stops) {
+      const { current, policy } = corrections[stop.jobId];
+      const { job } = await signedApi(planner.page, stack.api, 'jobs/' + uuid(stop.jobId));
+      assert.equal(job.id, stop.jobId);
+      assert.equal(stop.jobStopId, current.source);
+      assert.deepEqual(job.deliveryLocation, current.pin);
+      assert.equal(job.deliveryAddress, current.address);
+      assert.deepEqual(job.signaturePolicy, policy);
+      assert.equal(stack.checkDb(`SELECT count(*) FROM job_stops s JOIN jobs j ON j.id=s.job_id
+        WHERE s.id='${uuid(current.source)}' AND j.id='${uuid(job.id)}' AND s.superseded_at IS NULL
+        AND s.location::jsonb=j.delivery_location::jsonb AND s.address=j.delivery_address`), '1');
+    }
+    console.log('PASS new planner session and current source rows matched the corrected pins, addresses and policies.');
+    return { view: saved, corrections };
+  } finally { await planner.context.close(); }
+}
+
+export async function runPlanningJourney(stack, road, { browserActions = false, correctStops = false } = {}) {
+  assert.ok(!correctStops || browserActions, 'Corrections require browser handoff');
+  assert.ok(!browserActions || road, 'Browser handoff requires the local road fixture');
   const browser = await chromium.launch({ ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) });
   try {
     const { reader, ids } = await importAndRead(browser, stack, { downloadTemplate: true });
@@ -235,15 +396,22 @@ export async function runPlanningJourney(stack, road) {
     assert.equal(stack.checkDb("SELECT count(*) FROM audit_logs WHERE action='cargo.confirmed'"),'2');
     assert.equal(stack.checkDb("SELECT count(*) FROM audit_logs WHERE action='job.signature-policy.confirmed' AND actor_id IS NOT NULL"),'2');
     console.log('PASS unconfirmed imports stayed draft-only; measured cargo confirmed by keyboard, fleet profile applied separately, stale retry rejected and both decisions read back after a new sign-in.');
-    let view = readCollection(await ok('POST', 'route-plans/generate-draft', input), 'groups');
+    let view = readCollection(browserActions
+      ? await solveFromWorkspace(page, stack.api, originalPlan)
+      : await ok('POST', 'route-plans/generate-draft', input), 'groups');
     assertPlan(view, ids, reader.organizationId);
     const group = view.groups[0];
     if (group.driverId !== driver || group.vehicleId !== vehicle) {
+      assert.ok(!browserActions, 'Browser rehearsal requires the scheduled pair; no API reassignment fallback');
       await ok('PATCH', 'route-plans/' + view.routePlan.id + '/groups/' + group.id, { driverId: driver, vehicleId: vehicle });
       // An assignment edit invalidates retained optimizer evidence. Reoptimize
       // and use the actual returned plan ID (which need not match the old one).
       view = readCollection(await ok('POST', 'route-plans/' + view.routePlan.id + '/reoptimize', {}), 'groups');
       assertPlan(view, ids, reader.organizationId);
+    }
+    let corrections;
+    if (correctStops) {
+      ({ view, corrections } = await correctAndReplan({ browser, stack, reader, ok, call, ids, view }));
     }
     const plan = 'route-plans/' + uuid(view.routePlan.id);
     view = readCollection(await ok('GET', plan), 'groups');
@@ -268,7 +436,9 @@ export async function runPlanningJourney(stack, road) {
       return;
     }
     const evidence = assertRoadReady(view, readiness);
-    const published = readCollection(await ok('POST', plan + '/publish', {}), 'routeRuns');
+    const published = readCollection(browserActions
+      ? await publishFromWorkspace(page, stack.api, plan)
+      : await ok('POST', plan + '/publish', {}), 'routeRuns');
     assert.equal(published.routePlan.id, view.routePlan.id); assert.equal(published.routePlan.status, 'PUBLISHED');
     utc(published.routePlan.publishedAt); assert.equal(published.routeRuns.length, 1);
     const route = published.routeRuns[0], id = uuid(route.id);
@@ -277,9 +447,14 @@ export async function runPlanningJourney(stack, road) {
     assert.equal(route.routeData.routePlanId, view.routePlan.id); assert.deepEqual(route.routeData.optimizer_provenance, evidence);
     assert.equal(route.status, 'assigned'); assert.equal(route.workflowStatus, 'ready_for_dispatch'); sameIds(route.jobIds, ids);
     assert.equal(stack.checkDb("SELECT count(*) FROM jobs WHERE assigned_route_id='" + id + "' AND status='scheduled'"), String(ids.length));
-    const dispatched = await ok('POST', 'route-runs/' + id + '/dispatch', {});
-    assert.equal(dispatched.routeRun.id, id); utc(dispatched.routeRun.dispatchedAt);
-    const started = await ok('POST', 'route-runs/' + id + '/start', {});
+    const dispatched = browserActions
+      ? await sendFromBoard(page, stack.api, id)
+      : await ok('POST', 'route-runs/' + id + '/dispatch', {});
+    assertSentNotStarted(dispatched.routeRun, id);
+    assertSentNotStarted((await ok('GET', 'route-runs/' + id)).routeRun, id);
+    const started = browserActions
+      ? await pressAndRead(page, stack.api, 'route-runs/' + id + '/start', page.getByTestId('route-run-start-button'))
+      : await ok('POST', 'route-runs/' + id + '/start', {});
     assert.equal(started.routeRun.id, id); assert.equal(started.routeRun.status, 'in_progress'); utc(started.routeRun.actualStart);
     const detail = await ok('GET', 'route-runs/' + id);
     utc(detail.routeRun.dispatchedAt); utc(detail.routeRun.actualStart); sameIds(detail.stops.map(s => s.jobId), ids);
@@ -309,14 +484,19 @@ export async function runPlanningJourney(stack, road) {
     for (const stop of ordered) {
       assert.equal(stop.proofRequired, stop.jobId === ids[0]);
       const receipt = await proveDriverStop(stack, browser, { route: id, job: uuid(stop.jobId), stop: uuid(stop.id),
-        signatureRequired: stop.jobId === ids[0], checkGlassRule: false });
+        signatureRequired: stop.jobId === ids[0], checkGlassRule: false,
+        expectedPin: corrections?.[stop.jobId].current.pin });
       receipts.push({ ...receipt, plannedArrival: stop.plannedArrival });
       console.log('SAME_JOB_RECEIPT ' + JSON.stringify(receipts.at(-1)));
     }
     sameIds(receipts.map(r => r.jobId), ids);
     assert.equal(new Set(receipts.flatMap(r => r.files.map(f => f.sha256))).size, ids.length * 2);
     const finisher = await signIn(browser, stack);
-    const completed = await signedApi(finisher.page, stack.api, 'route-runs/' + id + '/complete', {});
+    if (browserActions) await finisher.page.goto('/route-runs/' + id);
+    const completed = browserActions
+      ? await pressAndRead(finisher.page, stack.api, 'route-runs/' + id + '/complete', finisher.page.getByTestId('route-run-complete-button'))
+      : await signedApi(finisher.page, stack.api, 'route-runs/' + id + '/complete', {});
+    assert.equal(completed.routeRun.id, id);
     assert.equal(completed.routeRun.status,'completed');
     await finisher.context.close();
     const after = await signIn(browser, stack);
@@ -339,6 +519,7 @@ export async function runPlanningJourney(stack, road) {
       assert.equal(result.job.status, 'completed');
       assert.equal(result.job.assignedRouteId, id);
     }
+    if (browserActions) await checkBrowserExports(after.page, { jobIds: ids, visits: receipts });
     await after.context.close();
     console.log('PASS route closure and both original completed jobs read back in a new dispatcher session.');
     // As in the shared-browser rehearsal, local-config creates new accounts in
@@ -349,23 +530,43 @@ export async function runPlanningJourney(stack, road) {
     const foreign = await signIn(browser, { ...stack, ownerEmail: stack.secondOwnerEmail });
     try {
       assert.notEqual(foreign.organizationId, reader.organizationId);
+      if (browserActions) {
+        const { job } = await signedApi(foreign.page, stack.api, 'jobs', {
+          customerName: 'Synthetic control fleet', deliveryAddress: 'Local synthetic control',
+          deliveryLocation: { lat: 39.1, lng: -94.6 },
+        });
+        await checkBrowserExports(foreign.page, {
+          jobIds: [uuid(job.id)], visits: [], forbidden: [id, ...ids, ...receipts.map(r => r.stopId)],
+        });
+      }
       for (const jobId of ids) {
         const rejected = await request(foreign.page, stack.api, 'POST', 'jobs/' + jobId + '/signature-policy',
           { expectedRevision: 1, delivery: false });
         assert.equal(rejected.status, 404);
       }
       assert.equal((await request(foreign.page, stack.api, 'GET', 'route-runs/' + id)).status, 404);
-      assert.equal(stack.checkDb("SELECT count(*) FROM audit_logs WHERE action='job.signature-policy.confirmed'"), '2');
+      assert.equal(stack.checkDb("SELECT count(*) FROM audit_logs WHERE action='job.signature-policy.confirmed'"), correctStops ? '3' : '2');
       console.log('PASS independent fleet could neither read the route nor change either signature requirement.');
     } finally { await foreign.context.close(); }
+    // Undo only the bootstrap slug reservation, before a fresh dispatcher
+    // signs in to back up A. Never move a membership or change job ownership.
+    assert.equal(stack.checkDb(`BEGIN;
+      UPDATE organizations SET slug='signature-fleet-b'
+        WHERE id='${uuid(foreign.organizationId)}' AND slug='default';
+      UPDATE organizations SET slug='default'
+        WHERE id='${uuid(reader.organizationId)}' AND slug='signature-fleet-a';
+      COMMIT;`), 'BEGIN\nUPDATE 1\nUPDATE 1\nCOMMIT');
     if (process.env.FLEET_EVIDENCE_DIR) {
       const dir = mkdtempSync(join(process.env.FLEET_EVIDENCE_DIR, 'same-job-'));
-      writeFileSync(join(dir, 'receipts.json'), JSON.stringify({source:'unchanged-customer-download', serviceDay,
+      const sources = corrections && ids.map(jobId => ({
+        jobId, retired: corrections[jobId].original.source, active: corrections[jobId].current.source,
+      }));
+      writeFileSync(join(dir, 'receipts.json'), JSON.stringify({source:'unchanged-customer-download', serviceDay, sources,
         timezone:organization.serviceTimezone, scheduledStart:shiftStart, scheduledEnd:shiftEnd,
         publishedStart:route.plannedStart, eventClock:'isolated-local-simulation', actualStart:closed.routeRun.actualStart,
         completedAt:closed.routeRun.completedAt, solvedDurationSeconds:seconds, importedJobIds:ids, receipts}, null, 2) + '\n', {mode:0o600, flag:'wx'});
     }
-    return { organizationId: reader.organizationId, routeId: id, receipts };
+    return { organizationId: reader.organizationId, routeId: id, receipts, corrections };
   } finally { await browser.close(); }
 }
 

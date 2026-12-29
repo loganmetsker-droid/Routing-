@@ -457,9 +457,9 @@ export default function TrackingEnhanced() {
               <SurfacePanel variant="muted">
                 <Typography variant="subtitle1">Tracking rollout</Typography>
                 <Typography variant="body2" color="text.secondary">
-                  1. Activate vehicles and drivers. 2. Post GPS pings to
-                  `/api/tracking/ingest` with the assigned vehicle ID. 3. Dispatch
-                  a route. 4. Compare planned and actual traces here; missing or
+                  1. Assign the driver and vehicle. 2. Dispatch and start the route.
+                  3. Have the driver share a location from the active route.
+                  4. Compare planned and actual traces here; missing or
                   stale signals remain visibly labeled.
                 </Typography>
               </SurfacePanel>

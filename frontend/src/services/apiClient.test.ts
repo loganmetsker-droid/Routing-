@@ -45,7 +45,67 @@ describe('apiClient', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
     clearAuthToken();
+  });
+
+  function delayedResponse(delayMs: number) {
+    vi.useFakeTimers();
+    vi.stubEnv('VITE_API_TIMEOUT_MS', '12000');
+    const send = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(Response.json({ status: 'ready' })), delayMs);
+      init.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    }));
+    vi.stubGlobal('fetch', send);
+    return send;
+  }
+
+  it.each(['/api/route-plans/generate-draft', '/api/route-plans/plan-1/reoptimize'])(
+    'waits for a valid slow planner reply exactly once: %s', async path => {
+      const send = delayedResponse(21_000);
+      const result = apiFetch(path, { method: 'POST' }).catch(error => error);
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(await result).toEqual({ status: 'ready' });
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('does not silently retry a solve or imply it failed when the response deadline expires', async () => {
+    const send = delayedResponse(31_000);
+    const result = apiFetch('/api/route-plans/a/reoptimize', { method: 'POST' }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(send.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect(await result).toMatchObject({ status: 408, message: expect.stringMatching(/reload.*before/i) });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a late planner reply when the active session changed', async () => {
+    delayedResponse(17_000);
+    setAuthToken('first-synthetic');
+    const result = apiFetch('/api/route-plans/generate-draft', { method: 'POST' }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(13_000);
+    setAuthToken('replacement-synthetic');
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(await result).toMatchObject({ status: 409 });
+  });
+
+  it.each([
+    ['GET', '/api/route-plans/a/reoptimize'],
+    ['POST', '/api/route-plans/a/publish'],
+    ['POST', '/api/route-runs/a/dispatch'],
+    ['POST', '/api/auth/login'],
+  ])('retains the configured deadline on %s %s', async (method, path) => {
+    const send = delayedResponse(14_000);
+    vi.stubEnv('VITE_API_TIMEOUT_MS', '8000');
+    const result = apiFetch(path, { method }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(send.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect(await result).toMatchObject({ status: 408 });
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('adds bearer auth and credentials to authenticated requests', async () => {

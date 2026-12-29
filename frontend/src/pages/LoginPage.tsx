@@ -19,6 +19,8 @@ import {
   useAuthConfigQuery,
 } from '../services/api.session';
 
+import { publicSiteHref } from '../services/publicSiteLinks';
+
 const supportHref = 'mailto:support@trytrovan.com?subject=Trovan%20access%20or%20login%20help';
 
 function getFriendlyLoginError(error: unknown) {
@@ -139,7 +141,7 @@ export default function LoginPage() {
             height={200}
             sx={{ width: { xs: 144, sm: 168 }, maxWidth: '50%', height: 'auto', display: 'block' }}
           />
-          <Box component="a" href="/" sx={{ display: 'inline-flex', alignItems: 'center', minHeight: 44,
+          <Box component="a" href={publicSiteHref(window.location.hostname, '/')} referrerPolicy="no-referrer" sx={{ display: 'inline-flex', alignItems: 'center', minHeight: 44,
             color: trovanColors.stone[100], fontSize: '0.9375rem', textDecoration: 'underline', textUnderlineOffset: '0.22em' }}>
             Back to website
           </Box>

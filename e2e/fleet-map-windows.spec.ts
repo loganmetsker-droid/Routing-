@@ -85,6 +85,63 @@ test('monitor hides private data on denied recheck and retries without displayin
   await expect(page.getByRole('option', { name: 'MONITOR-TEST' })).toHaveCount(0);
 });
 
+test('denied desk cannot request route messages or steer a following monitor; keyboard retry restores both', async ({ page, context }) => {
+  const routeId = 'route-scope-1';
+  const monitor = await context.newPage();
+  for (const tab of [page, monitor]) {
+    await preparePreviewSession(tab, { role: 'dispatcher', authToken: 'synthetic-fleet-scope' });
+    await tab.route(/arcgisonline\.com|arcgis\.com/, route => route.abort());
+  }
+  let denied = true;
+  let onBoard = true;
+  const reads: boolean[] = [];
+  const feeds = {
+    '/api/auth/me': { user: { id: 'desk', organizationId: 'test-org', sessionId: 'test-session', role: 'DISPATCHER' } },
+    '/api/dispatch/routes': { routes: [{ id: routeId, status: 'planned', jobIds: [] }] },
+    '/api/jobs': { jobs: [] }, '/api/drivers': { drivers: [] }, '/api/vehicles': { vehicles: [] },
+    '/api/tracking/overview': { vehicles: [] },
+  };
+  for (const [path, json] of Object.entries(feeds)) await context.route('**' + path, route => route.fulfill({ json }));
+  await page.route('**/api/drivers', route => denied
+    ? route.fulfill({ status: 403, json: { message: 'Denied' } })
+    : route.fulfill({ json: { drivers: [] } }));
+  await page.route('**/api/dispatch/board', route => route.fulfill({ json: {
+    routeRuns: onBoard ? [{ id: routeId, status: 'assigned' }] : [], routeRunStops: [], exceptions: [],
+  } }));
+  await page.route('**/api/route-runs/*/messages', route => {
+    reads.push(denied);
+    return route.fulfill({ json: { messages: [], unreadCount: 0 } });
+  });
+  await monitor.goto('/fleet-map?dataMode=live');
+  const follow = monitor.getByRole('checkbox', { name: 'Follow Dispatch selection' });
+  const scope = monitor.getByLabel('Map scope');
+  await expect(scope.locator('option')).toHaveCount(2);
+  await follow.check();
+  await page.clock.install();
+  await page.goto('/dispatch?dataMode=live');
+  await expect(page.getByRole('heading', { name: 'Dispatch access unavailable' })).toBeVisible();
+  await expect(page.getByTestId('dispatch-board-page')).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Affected sources: Drivers');
+  await expect.soft(scope).toHaveValue('');
+  expect.soft(reads).toEqual([]);
+
+  denied = false;
+  await page.getByRole('button', { name: 'Retry dispatch data' }).press('Enter');
+  await expect(page.getByTestId('dispatch-route-card-' + routeId)).toBeVisible();
+  await expect(scope).toHaveValue('route:' + routeId);
+  await expect.poll(() => reads).toEqual([false]);
+
+  // A route may still exist in the monitor's own snapshot after leaving the desk.
+  onBoard = false;
+  await page.clock.fastForward(31_000);
+  await expect(page.getByTestId('dispatch-route-card-' + routeId)).toHaveCount(0);
+  await scope.selectOption('');
+  await expect(follow).not.toBeChecked();
+  await follow.check();
+  await expect(follow).toBeChecked();
+  await expect(scope).toHaveValue('');
+});
+
 test('a driver-only session never loads the fleet monitor', async ({ page }) => {
   await preparePreviewSession(page, { role: 'driver' });
   let trackingReads = 0;

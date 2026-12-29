@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { mkdtemp, readdir } from 'node:fs/promises';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DataSource } from 'typeorm';
 import { Test } from '@nestjs/testing';
 import { APP_GUARD, Reflector } from '@nestjs/core';
@@ -57,7 +60,9 @@ describe.skipIf(!url)('Proof and stop-event ownership with PostgreSQL and authen
     RouteRunsService = compiled('modules/dispatch/route-runs.service.js').RouteRunsService;
     MetricsService = compiled('modules/metrics/metrics.service.js').MetricsService;
     const Access = compiled('modules/organizations/entities/organization-service-access.entity.js').OrganizationServiceAccess;
-    entities = [Organization, Route, Stop, Assignment, Event, Exception, Proof, Message, Vehicle, Driver, Shift, Telemetry, User, Session, Membership, Access];
+    const Intent = compiled('modules/dispatch/entities/proof-upload-intent.entity.js').ProofUploadIntent;
+    const Capture = compiled('modules/dispatch/entities/proof-capture-action.entity.js').ProofCaptureAction;
+    entities = [Organization, Route, Stop, Assignment, Event, Exception, Proof, Message, Vehicle, Driver, Shift, Telemetry, User, Session, Membership, Access, Intent, Capture];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query('CREATE SCHEMA IF NOT EXISTS trovan6_proof_ownership');
     await db.synchronize();
@@ -78,6 +83,14 @@ describe.skipIf(!url)('Proof and stop-event ownership with PostgreSQL and authen
       { provide: APP_GUARD, useFactory: (reflector: Reflector) => new RolesGuard(reflector), inject: [Reflector] },
     ] }).compile();
     app = module.createNestApplication();
+    // Local fault injection only. Drop the connection either before Nest
+    // handles the request or as it writes its already committed 201.
+    app.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+      const drop = req.headers['x-test-drop-proof'];
+      if (drop === 'before') return res.destroy();
+      if (drop === 'after') res.end = () => res.destroy();
+      next();
+    });
     app.setGlobalPrefix('api');
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
     await app.init();
@@ -250,6 +263,141 @@ describe.skipIf(!url)('Proof and stop-event ownership with PostgreSQL and authen
       expect(await fresh.getRepository(Proof).findOneByOrFail({ id: saved.body.proof.id }))
         .toMatchObject({ organizationId: f.own.organizationId, metadata: { reason: 'Owned HTTP decision' } });
     } finally { await fresh.destroy(); }
+  });
+
+  it('recovers from real HTTP disconnects, then denies reassigned or suspended drivers', async () => {
+    const f = await fixture();
+    const principal = await identity(f.own.organizationId, 'DRIVER');
+    const driver = await db.getRepository(Driver).save({ organizationId: f.own.organizationId,
+      firstName: 'Proof', lastName: 'Driver', email: principal.user.email, phone: '5550100100',
+      licenseNumber: randomUUID(), licenseExpiryDate: new Date('2030-01-01') });
+    await db.getRepository(Route).update(f.route.id, { driverId: driver.id });
+    const path = '/api/route-run-stops/' + f.stop.id;
+    const key = randomUUID();
+    const bytes = Buffer.from('%PDF-1.4\nreal local bytes\n%%EOF');
+    const server = app.getHttpServer();
+    const token = await session(principal);
+    const send = (auth: string, drop = 'none') => request(server).post(path + '/proof-file')
+      .auth(auth, { type: 'bearer' }).set('x-test-drop-proof', drop)
+      .field('actionId', key).field('type', 'DOCUMENT').attach('file', bytes, 'one.pdf');
+    const read = (auth: string) => request(server).get(path + '/proof-actions/' + key).auth(auth, { type: 'bearer' });
+    const root = await mkdtemp(join(tmpdir(), 'proof-http-retry-'));
+    const service = app.get(RouteRunsService) as any;
+    const original = service.proofStorage;
+    vi.stubEnv('STORAGE_MODE', 'local');
+    vi.stubEnv('PROOF_STORAGE_DIR', root);
+    service.proofStorage = new (compiled('modules/dispatch/services/proof-storage.service.js').ProofStorageService)();
+    try {
+      await expect(send(token, 'before')).rejects.toMatchObject({ code: 'ECONNRESET' });
+      await read(token).expect(200, { status: 'missing', proofId: null });
+      expect(await readdir(root)).toHaveLength(0);
+      await expect(send(token, 'after')).rejects.toMatchObject({ code: 'ECONNRESET' });
+      const saved = await db.getRepository(Proof).findOneByOrFail({ routeRunStopId: f.stop.id });
+      const fresh = await session(principal);
+      await read(fresh).expect(200, { status: 'completed', proofId: saved.id });
+      const replay = await Promise.all([send(fresh).expect(201), send(fresh).expect(201)]);
+      expect(replay.map(r => r.body.proof.id)).toEqual([saved.id, saved.id]);
+      const dispatcher = await session(await identity(f.own.organizationId));
+      const download = await request(server).get('/api/proof-artifacts/' + saved.id + '/download')
+        .auth(dispatcher, { type: 'bearer' }).expect(200);
+      expect(download.body).toEqual(bytes);
+      await db.getRepository(Route).update(f.route.id, { driverId: null });
+      await read(fresh).expect(404);
+      await send(fresh).expect(404);
+      await db.getRepository(Route).update(f.route.id, { driverId: driver.id });
+      const Access = compiled('modules/organizations/entities/organization-service-access.entity.js').OrganizationServiceAccess;
+      await db.getRepository(Access).save({ organizationId: f.own.organizationId, status: 'suspended' });
+      await read(fresh).expect(401);
+      await send(fresh).expect(401);
+      expect(await readdir(join(root, f.own.organizationId, f.stop.id))).toHaveLength(1);
+      expect(await db.getRepository(Proof).countBy({ routeRunStopId: f.stop.id })).toBe(1);
+      expect(await db.getRepository(Event).countBy({ routeRunStopId: f.stop.id, eventType: 'PROOF_CAPTURED' })).toBe(1);
+    } finally {
+      service.proofStorage = original;
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('returns the original signature under concurrency, not a second proof or event', async () => {
+    const f = await fixture();
+    const principal = await identity(f.own.organizationId);
+    const token = await session(principal);
+    const path = '/api/route-run-stops/' + f.stop.id;
+    const actionId = randomUUID();
+    const metadata = { signerName: 'Synthetic', strokes: [[{ x: 0.1, y: 0.2 }, { x: 0.6, y: 0.8 }]] };
+    const post = (auth: string, fields = metadata, id: string | null = actionId) =>
+      request(app.getHttpServer()).post(path + '/proof').auth(auth, { type: 'bearer' })
+        .send({ actionId: id, type: 'SIGNATURE', uri: 'inline-signature', metadata: fields });
+    const receipt = (auth: string) => request(app.getHttpServer()).get(path + '/proof-actions/' + actionId)
+      .auth(auth, { type: 'bearer' });
+    await post(token, metadata, null).expect(400);
+    await post(token, metadata, '').expect(400);
+    const [first, second] = await Promise.all([post(token).expect(201), post(token).expect(201)]);
+    const proofId = first.body.proof.id;
+    expect(second.body.proof.id).toBe(proofId);
+    const next = await session(principal);
+    await receipt(next).expect(200, { status: 'completed', proofId });
+    await post(next, { ...metadata, signerName: 'Another' }).expect(409);
+    const other = await session(await identity(f.own.organizationId));
+    await receipt(other).expect(200, { status: 'missing', proofId: null });
+    await post(other).expect(409);
+    await receipt(await session(await identity(f.foreign.organizationId))).expect(404);
+    expect(await db.getRepository(Proof).countBy({ routeRunStopId: f.stop.id })).toBe(1);
+    expect(await db.getRepository(Event).countBy({ routeRunStopId: f.stop.id, eventType: 'PROOF_CAPTURED' })).toBe(1);
+  });
+
+  it('settles one object per action, rejects changed bytes and never re-PUTs ambiguous storage', async () => {
+    const f = await fixture();
+    const principal = await identity(f.own.organizationId);
+    const token = await session(principal);
+    const path = '/api/route-run-stops/' + f.stop.id;
+    const body = '%PDF-1.4\nsynthetic proof\n%%EOF';
+    const actionId = randomUUID();
+    const service = app.get(RouteRunsService) as any;
+    const Storage = compiled('modules/dispatch/services/proof-storage.service.js').ProofStorageService;
+    vi.stubEnv('STORAGE_MODE', 'local');
+    const storage = new Storage();
+    const put = vi.fn(async (_file: unknown, planned: unknown) => planned);
+    const previous = { proofStorage: service.proofStorage, platformService: service.platformService };
+    const webhook = vi.fn();
+    storage.saveProofFile = put;
+    Object.assign(service, { proofStorage: storage, platformService: { dispatchWebhookEvent: webhook } });
+    const send = (key: string, bytes = body, kind = 'DOCUMENT') =>
+      request(app.getHttpServer()).post(path + '/proof-file').auth(token, { type: 'bearer' })
+        .field('type', kind).field('actionId', key).attach('file', Buffer.from(bytes), 'test.pdf');
+    try {
+      await send(actionId, 'invalid').expect(400);
+      const results = await Promise.all([send(actionId), send(actionId)]);
+      expect(results.some(r => r.status === 201)).toBe(true);
+      const proofId = results.find(r => r.status === 201)!.body.proof.id;
+      for (const r of results) {
+        if (r.status === 409) expect(r.body.message).toMatch(/not yet confirmed/);
+        else expect([r.status, r.body.proof.id]).toEqual([201, proofId]);
+      }
+      const replay = await send(actionId).expect(201);
+      expect(replay.body.proof.id).toBe(proofId);
+      await send(actionId, body + 'changed').expect(409);
+      await send(actionId, body, 'BOL').expect(409);
+      expect(put).toHaveBeenCalledTimes(1);
+      expect(webhook).toHaveBeenCalledTimes(1);
+      const separate = await send(randomUUID()).expect(201);
+      expect(separate.body.proof.id).not.toBe(proofId);
+      const pending = randomUUID();
+      put.mockRejectedValueOnce(new Error('Simulated lost storage acknowledgement'));
+      await send(pending).expect(500);
+      await send(pending).expect(409);
+      await request(app.getHttpServer()).get(path + '/proof-actions/' + pending)
+        .auth(token, { type: 'bearer' }).expect(200, { status: 'pending', proofId: null });
+      expect(put).toHaveBeenCalledTimes(3);
+      expect(webhook).toHaveBeenCalledTimes(2);
+      expect(await db.getRepository(Proof).countBy({ routeRunStopId: f.stop.id })).toBe(2);
+      expect(await db.getRepository(Event).countBy({ routeRunStopId: f.stop.id, eventType: 'PROOF_CAPTURED' })).toBe(2);
+      expect(await db.query('SELECT status, count(*)::int AS n FROM trovan6_proof_ownership.proof_upload_intents WHERE route_run_stop_id=$1 GROUP BY status ORDER BY status', [f.stop.id]))
+        .toEqual([{ status: 'completed', n: 2 }, { status: 'pending', n: 1 }]);
+    } finally {
+      Object.assign(service, previous);
+      vi.unstubAllEnvs();
+    }
   });
 
   it('serves owned proof bytes without a reusable browser cache entry', async () => {

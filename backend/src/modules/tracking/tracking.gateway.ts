@@ -353,6 +353,8 @@ export class TrackingGateway
       speed?: number;
       heading?: number;
       timestamp: string;
+      routeRunId?: string;
+      accuracyMeters?: number;
     },
   ) {
     // This cheap per-socket guard runs before the database-backed authority
@@ -394,6 +396,7 @@ export class TrackingGateway
         speed: data.speed,
         heading: data.heading,
         timestamp: data.timestamp,
+        metadata: { routeRunId: data.routeRunId, accuracyMeters: data.accuracyMeters },
         organizationId: auth.organizationId,
       }, auth);
 
@@ -404,6 +407,7 @@ export class TrackingGateway
           lng: data.lng,
           speed: data.speed,
           heading: data.heading,
+          ...(persisted.accuracyMeters === undefined ? {} : { accuracyMeters: persisted.accuracyMeters }),
           timestamp: persisted.timestamp,
         });
       }

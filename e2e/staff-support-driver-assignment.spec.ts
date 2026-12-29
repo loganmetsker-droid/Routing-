@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { workspaceArea } from './helpers/staff-workspace';
 
 const staffUrl = process.env.PLAYWRIGHT_STAFF_BASE_URL;
 test.skip(!staffUrl, 'The separate local staff preview URL is required.');
@@ -93,7 +94,7 @@ test('confirms initial assignment, fresh route readback and responsive keyboard 
   const section = page.getByRole('region', { name: 'Scoped support session' });
   await section.getByRole('textbox', { name: 'Support reason' }).fill('Investigate route assignment ticket');
   await section.getByRole('button', { name: 'Start audited support session' }).click();
-  await section.getByRole('button', { name: 'Read recent routes' }).click();
+  await workspaceArea(section, 'Routing & Dispatch').click();
   await section.getByRole('button', { name: `Review route ${routeId.slice(0, 8)}` }).click();
   const action = section.getByRole('button', { name: 'Assign initial driver' });
   await expect(action).toBeVisible();
@@ -130,7 +131,7 @@ test('confirms initial assignment, fresh route readback and responsive keyboard 
   expect(selectErrors).toEqual([]);
 });
 
-test('stale assignment never reports success and clears prior route data', async ({ page }) => {
+async function openAssignment(page: Page, nextCursor: string | null = null) {
   const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
   const meta = { id: sessionId, expiresAt };
   const updatedAt = new Date().toISOString();
@@ -158,7 +159,7 @@ test('stale assignment never reports success and clears prior route data', async
     if (path.endsWith('/drivers')) return route.fulfill({ json: envelope({
       drivers: [{ id: driverId, firstName: 'Alex', lastName: 'Driver',
         employmentStatus: 'active', status: 'off_duty', currentVehicleId: null,
-        updatedAt }], supportSession: meta, limit: 50, nextCursor: null,
+        updatedAt }], supportSession: meta, limit: 50, nextCursor,
     }) });
     if (path.endsWith(`/routes/${routeId}/driver`)) return route.fulfill({ status: 409,
       json: { error: { code: 'CONFLICT', message: 'Route changed' } } });
@@ -169,10 +170,52 @@ test('stale assignment never reports success and clears prior route data', async
   const section = page.getByRole('region', { name: 'Scoped support session' });
   await section.getByRole('textbox', { name: 'Support reason' }).fill('Investigate route assignment ticket');
   await section.getByRole('button', { name: 'Start audited support session' }).click();
-  await section.getByRole('button', { name: 'Read recent routes' }).click();
+  await workspaceArea(section, 'Routing & Dispatch').click();
   await section.getByRole('button', { name: `Review route ${routeId.slice(0, 8)}` }).click();
   await section.getByRole('button', { name: 'Assign initial driver' }).click();
   const dialog = page.getByRole('dialog', { name: 'Assign initial route driver?' });
+  return { section, dialog, meta };
+}
+
+test('staff can exit while loading more drivers without assigning or reopening on a late response', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const { dialog, meta } = await openAssignment(page, 'next-drivers');
+  const methods: string[] = [];
+  page.on('request', request => {
+    if (['DELETE', 'PATCH'].includes(request.method())) methods.push(request.method());
+  });
+  await page.route(`**/api/staff/support-sessions/${sessionId}`, route => route.fulfill({
+    json: envelope({ id: sessionId, revokedAt: new Date().toISOString() }),
+  }));
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/drivers?after=next-drivers', async route => {
+    await held;
+    await route.fulfill({ json: envelope({ drivers: [], limit: 50, nextCursor: null, supportSession: meta }) });
+  });
+  const pending = page.waitForRequest('**/drivers?after=next-drivers');
+  await dialog.getByRole('button', { name: 'Load more drivers' }).click();
+  await pending;
+  const response = page.waitForResponse('**/drivers?after=next-drivers');
+  try {
+    await expect(dialog.getByText('Loading drivers…')).toBeVisible();
+    await expect(dialog.getByText('Assigning…')).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Confirm assignment' })).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath('pending-driver-page.png'), animations: 'disabled' });
+    expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await dialog.getByRole('button', { name: 'End support session' }).press('Enter');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect.poll(() => methods).toEqual(['DELETE']);
+  } finally { release(); }
+  await response;
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(page.getByRole('button', { name: 'Start audited support session' })).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  expect(methods).toEqual(['DELETE']);
+});
+
+test('stale assignment never reports success and clears prior route data', async ({ page }) => {
+  const { section, dialog } = await openAssignment(page);
   await dialog.getByRole('combobox', { name: 'Driver' }).click();
   await page.getByRole('option', { name: /Alex Driver/ }).click();
   await dialog.getByRole('button', { name: 'Confirm assignment' }).click();

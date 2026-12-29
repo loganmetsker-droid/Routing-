@@ -1817,7 +1817,7 @@ export default function SettingsPage() {
                   <ListItem disableGutters sx={dividerItemSx}>
                     <ListItemText
                       primary="2. Send telemetry"
-                      secondary="Post GPS pings to `/api/tracking/ingest` from mobile or device middleware using the assigned vehicle ID."
+                      secondary="Driver GPS reports require the assigned vehicle ID and active route ID (metadata.routeRunId). Include metadata.accuracyMeters when available."
                     />
                   </ListItem>
                   <ListItem disableGutters>

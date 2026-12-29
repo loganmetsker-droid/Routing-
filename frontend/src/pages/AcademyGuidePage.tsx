@@ -32,6 +32,7 @@ import { Link as RouterLink, useLocation } from '../router';
 import { PageHeader } from '../components/PageHeader';
 import { SurfacePanel } from '../components/SurfacePanel';
 import { trovanColors } from '../theme/designTokens';
+import { publicSiteHref } from '../services/publicSiteLinks';
 
 const searchableSectionText = (section: ImplementationGuideSection) => [
   section.title,
@@ -115,9 +116,15 @@ export function ImplementationGuideSections({ moduleKey, driverHelp = false }: {
           <Typography variant="overline" color="text.secondary">Written implementation guide</Typography>
           <Typography variant="h4" sx={{ fontWeight: 600 }}>Exactly what to click</Typography>
         </Box>
-        <Button component={RouterLink} to={driverHelp ? '/support' : '/academy/guide'} endIcon={<ArrowForwardOutlined />}>
-          {driverHelp ? 'Open support and troubleshooting' : 'Open index, Q&A, and troubleshooting'}
-        </Button>
+        {driverHelp ? (
+          <Button component="a" href={publicSiteHref(window.location.hostname, '/support')} referrerPolicy="no-referrer" endIcon={<ArrowForwardOutlined />}>
+            Open support and troubleshooting
+          </Button>
+        ) : (
+          <Button component={RouterLink} to="/academy/guide" endIcon={<ArrowForwardOutlined />}>
+            Open index, Q&A, and troubleshooting
+          </Button>
+        )}
       </Stack>
       <Stack spacing={1.4}>{sections.map((section) => <GuideProcedure key={section.id} section={section} />)}</Stack>
     </Box>

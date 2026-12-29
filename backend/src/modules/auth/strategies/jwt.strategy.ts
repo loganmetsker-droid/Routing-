@@ -67,6 +67,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   ) {
     super({
       jwtFromRequest: extractJwtFromAuthHeader,
+      passReqToCallback: true,
       ignoreExpiration: false,
       secretOrKey: (() => {
         const secret = configService.get<string>('JWT_SECRET');
@@ -78,7 +79,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
-  async validate(payload: JwtPayload) {
+  async validate(request: { method?: string; route?: { path?: string } }, payload: JwtPayload) {
+    // Use the matched server route, never a caller-controlled header or query parameter.
+    const passive = request.method === 'GET' && request.route?.path === '/api/auth/session-status';
     // This is called after the token is verified
     // You can add additional validation here (e.g., check if user exists in DB)
 
@@ -105,17 +108,21 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         throw new UnauthorizedException('Staff session requires WorkOS');
       }
       currentSession = session;
-      const touched = await this.authSessions.update(
-        { id: session.id, userId: payload.sub, revokedAt: IsNull() },
-        { lastSeenAt: new Date() },
-      );
-      if (touched.affected !== 1) {
-        throw new UnauthorizedException('Session has expired');
+      if (!passive) {
+        const touched = await this.authSessions.update(
+          { id: session.id, userId: payload.sub, revokedAt: IsNull() },
+          { lastSeenAt: new Date() },
+        );
+        if (touched.affected !== 1) throw new UnauthorizedException('Session has expired');
       }
     }
 
     const authority = await readCurrentAuthority(this.authSessions.manager, payload.sub, payload.organizationId);
     await assertWorkosSessionAllowed(this.authSessions.manager, currentSession, authority.user);
+    if (passive && (payload.authAudience === 'staff' || !await this.authSessions.findOne({
+      select: { id: true },
+      where: { id: currentSession.id, userId: payload.sub, organizationId: payload.organizationId, revokedAt: IsNull() },
+    }))) throw new UnauthorizedException('Session has expired');
     // Return current local authority, never role claims from an older token.
     return {
       userId: payload.sub,

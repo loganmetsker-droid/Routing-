@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { getSessionRevision, onSessionChange } from './services/customerSessionBoundary';
 import { Box, CircularProgress } from '@mui/material';
+import { SessionPrivacy } from './services/SessionPrivacy';
 import Layout from './components/Layout';
 import { Navigate, RouteParamsProvider, matchPath, useLocation } from './router';
 import {
@@ -55,6 +56,7 @@ function CheckedSession({
   const location = useLocation();
   const [checking, setChecking] = useState(true);
   const [valid, setValid] = useState(false);
+  const [initiallyMasked, setInitiallyMasked] = useState(false);
   const [redirectTo, setRedirectTo] = useState<string | null>(null);
 
   useEffect(() => {
@@ -80,6 +82,7 @@ function CheckedSession({
         }
       }
       if (!cancelled) {
+        setInitiallyMasked(sessionState.status === 'transient');
         setValid(sessionState.status !== 'invalid');
         setChecking(false);
       }
@@ -107,7 +110,10 @@ function CheckedSession({
     return <Navigate to={redirectTo} replace state={{ from: location }} />;
   }
 
-  return <>{children}</>;
+  return <>
+    {!isAuthBypassed() && <SessionPrivacy initiallyMasked={initiallyMasked} />}
+    {children}
+  </>;
 }
 
 function ProtectedLayout({ children }: { children: ReactNode }) {

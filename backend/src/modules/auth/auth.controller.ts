@@ -3,6 +3,8 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
+  HttpCode,
   Param,
   Post,
   Query,
@@ -134,6 +136,12 @@ export class AuthController {
       'staff',
     );
   }
+
+  @Get('session-status')
+  @Header('Cache-Control', 'private, no-store')
+  @HttpCode(204)
+  @UseGuards(JwtAuthGuard)
+  sessionStatus(): void {}
 
   @Get('me')
   @UseGuards(JwtAuthGuard)

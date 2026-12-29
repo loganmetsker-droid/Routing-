@@ -11,6 +11,12 @@ describe('download and JSON wire contracts', () => {
     }) } as unknown as ExecutionContext;
     return firstValueFrom(new ApiResponseInterceptor().intercept(ctx, { handle: () => of(value) }));
   };
+  it.each(['location:acknowledged', 'error'])('preserves the socket event %s without an HTTP envelope', async (event) => {
+    const ctx = { getType: () => 'ws' } as unknown as ExecutionContext;
+    const message = { event, data: { vehicleId: 'vehicle' } };
+    const result = new ApiResponseInterceptor().intercept(ctx, { handle: () => of(message) });
+    expect(await firstValueFrom(result)).toBe(message);
+  });
   it('streams the original attachment unchanged', async () => {
     const file = new StreamableFile(Buffer.from('synthetic file'));
     expect(await apply(file)).toBe(file);

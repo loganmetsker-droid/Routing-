@@ -174,18 +174,31 @@ export class SubscriptionsService {
         this.stripeObjectId(expectedFullRefund.payment_intent) !== intentId) return null;
     } else if (charge.amount_refunded !== 0 || charge.refunded) return null;
     const refunds = await this.stripe.refunds.list({ charge: chargeId, limit: 100 }, ...options);
-    if (refunds.has_more || !Array.isArray(refunds.data)) return null;
+    if (refunds.has_more !== false || !Array.isArray(refunds.data)) return null;
     const effective = refunds.data.filter((refund) => !['failed', 'canceled'].includes(refund.status ?? ''));
-    if (expectedFullRefund ? (effective.length !== 1 || effective[0].id !== expectedFullRefund.id) :
-      effective.length !== 0) return null;
+    if (expectedFullRefund) {
+      const [scoped] = effective;
+      if (effective.length !== 1 || scoped.id !== expectedFullRefund.id ||
+        scoped.status !== expectedFullRefund.status || scoped.amount !== expectedFullRefund.amount ||
+        scoped.created !== expectedFullRefund.created || scoped.currency !== expectedFullRefund.currency ||
+        this.stripeObjectId(scoped.charge) !== chargeId ||
+        this.stripeObjectId(scoped.payment_intent) !== intentId) return null;
+    } else if (effective.length !== 0) return null;
     return chargeId;
+  }
+
+  private paymentSource(payment: Stripe.InvoicePayment): string | null {
+    const source = payment.payment;
+    if (source?.type !== 'payment_intent' && source?.type !== 'charge') return null;
+    const id = this.stripeObjectId(source.type === 'charge' ? source.charge : source.payment_intent);
+    return id ? source.type + ':' + id : null;
   }
 
   /** An invoice's `paid` status can also result from balance credits or a
    * manual out-of-band mark. Keep the staff paid label for verified Stripe
    * payment allocations only; ambiguous/refunded payments need review. */
   private async hasVerifiedStripeInvoicePayment(invoice: Stripe.Invoice, customerId: string,
-    expectedPaymentId?: string, expectedFullRefund?: Stripe.Refund,
+    expected?: { payment: Stripe.InvoicePayment; charges: Set<string> }, expectedFullRefund?: Stripe.Refund,
     ...options: [] | [Stripe.RequestOptions]): Promise<boolean> {
     const withOutOfBand = invoice as Stripe.Invoice & { paid_out_of_band?: boolean };
     if (withOutOfBand.paid_out_of_band === true ||
@@ -196,8 +209,14 @@ export class SubscriptionsService {
 
     // A fixed sixth result detects truncation without unbounded provider work.
     const page = await this.stripe.invoicePayments.list({ invoice: invoice.id, limit: 6 }, ...options);
-    if (page.has_more || !Array.isArray(page.data) || page.data.length < 1 || page.data.length > 5) return false;
-    if (expectedPaymentId && (page.data.length !== 1 || page.data[0].id !== expectedPaymentId)) return false;
+    if (page.has_more !== false || !Array.isArray(page.data) || page.data.length < 1 || page.data.length > 5) return false;
+    if (expected) {
+      const [scoped] = page.data;
+      const { payment } = expected;
+      if (page.data.length !== 1 || scoped.id !== payment.id || scoped.created !== payment.created ||
+        scoped.status_transitions?.paid_at !== payment.status_transitions?.paid_at ||
+        scoped.amount_paid !== payment.amount_paid || this.paymentSource(scoped) !== this.paymentSource(payment)) return false;
+    }
     const seenPayments = new Set<string>();
     let allocatedCents = 0;
     const now = Math.floor(Date.now() / 1000);
@@ -219,7 +238,13 @@ export class SubscriptionsService {
     // bounded request timeout; do not serialize five slow payment lookups.
     const chargeIds = await Promise.all(page.data.map((payment) =>
       this.verifiedPaymentChargeId(payment, invoice, customerId, expectedFullRefund, ...options)));
-    return chargeIds.every(Boolean) && new Set(chargeIds).size === chargeIds.length;
+    if (!chargeIds.every(Boolean) || new Set(chargeIds).size !== chargeIds.length) return false;
+    if (expected) {
+      const [charge] = chargeIds;
+      if (!charge || expected.charges.has(charge)) return false;
+      expected.charges.add(charge);
+    }
+    return true;
   }
 
   private async completeStripeHistory<T extends { id: string }>(
@@ -447,7 +472,17 @@ export class SubscriptionsService {
 
       let amount = 0n;
       const seenInvoices = new Set<string>();
+      const charges = new Set<string>();
+      // A source shared with another allocation (even outside the window)
+      // cannot be attributed without an independently verified split.
+      const uses = new Map<string, number>();
+      for (const payment of payments) {
+        const source = this.paymentSource(payment);
+        if (source) uses.set(source, (uses.get(source) ?? 0) + 1);
+      }
       for (const payment of relevant) {
+        const source = this.paymentSource(payment);
+        if (!source || uses.get(source) !== 1) return unavailable('payment_allocation_review_required');
         const invoiceId = this.stripeObjectId(payment.invoice);
         if (!invoiceId || seenInvoices.has(invoiceId) || payment.currency !== 'usd' ||
           !Number.isSafeInteger(payment.amount_paid) || (payment.amount_paid ?? 0) <= 0) {
@@ -475,7 +510,7 @@ export class SubscriptionsService {
           return unavailable('invoice_classification_review_required');
         }
         const lines = await this.stripe.invoices.listLineItems(invoiceId, { limit: 100 });
-        if (lines.has_more || !Array.isArray(lines.data) || lines.data.length === 0 ||
+        if (lines.has_more !== false || !Array.isArray(lines.data) || lines.data.length === 0 ||
           new Set(lines.data.map((line) => line.id)).size !== lines.data.length) {
           return unavailable('invoice_lines_incomplete');
         }
@@ -497,7 +532,7 @@ export class SubscriptionsService {
           }
         }
         const fullRefund = refundsByPayment.get(payment.id);
-        if (!await this.hasVerifiedStripeInvoicePayment(invoice, bound.customerId, payment.id, fullRefund)) {
+        if (!await this.hasVerifiedStripeInvoicePayment(invoice, bound.customerId, { payment, charges }, fullRefund)) {
           return unavailable('payment_evidence_review_required');
         }
         if (recentIds.has(payment.id)) amount += BigInt(invoice.total_excluding_tax!);

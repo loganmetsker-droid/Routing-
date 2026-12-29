@@ -43,6 +43,15 @@ describe('approved WorkOS identity mapping', () => {
     const f = fixture(); f.organizations.find.mockResolvedValue([f.org, { ...f.org, id: 'other' }]);
     await expect(f.service.provisionIdentityUser(f.options)).rejects.toThrow();
   });
+  it('does not bootstrap a first owner from provider identity, email or claimed roles', async () => {
+    const f = fixture();
+    f.users.find.mockResolvedValue([]);
+    f.organizations.find.mockResolvedValue([]);
+    await expect(f.service.provisionIdentityUser({ ...f.options, requestedRoles: ['OWNER', 'ADMIN'] }))
+      .rejects.toThrow('approved onboarding');
+    expect(f.memberships.findOne).not.toHaveBeenCalled();
+    for (const repo of [f.users, f.organizations, f.memberships]) expect(repo.save).not.toHaveBeenCalled();
+  });
   it('rejects tenant rebinding from ordinary organization settings', async () => {
     const f = fixture();
     f.organizations.findOne = vi.fn(async () => f.org);

@@ -1,11 +1,15 @@
 import { ArrowForward, Chat, HelpOutline, LocalShipping, Place } from '@mui/icons-material';
 import { Box, Button, LinearProgress, Stack, Typography } from '@mui/material';
-import { Link as RouterLink } from '../router';
+import { Link as RouterLink, useNavigate } from '../router';
+import { isAuthBypassed, logout } from '../services/api.session';
 import { StatusPill, type StatusPillTone } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import LoadingState from '../components/ui/LoadingState';
 import ErrorState from '../components/ui/ErrorState';
 import { useDriverManifestQuery } from '../services/driverApi';
+import { useCurrentOrganizationQuery } from '../services/organizationsApi';
+import { useEffect, useState } from 'react';
+import { driverRunTime, lastAssignmentCheck } from '../features/dispatch/utils/driverAssignmentTime';
 
 
 const driverPrimaryButtonSx = {
@@ -27,17 +31,60 @@ function statusColor(status: string): StatusPillTone {
 }
 
 export default function DriverWorkspacePage() {
+  const navigate = useNavigate();
+  const [signingOut, setSigningOut] = useState(false);
   const manifestQuery = useDriverManifestQuery();
+  const organizationQuery = useCurrentOrganizationQuery();
+  const fleetTimezone = organizationQuery.data?.serviceTimezone;
   const manifest = manifestQuery.data ?? null;
   const routes = manifest?.routes || [];
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    // Only refresh local date labels. This must never poll GPS or fetch the manifest.
+    let timer: number | undefined;
+    const sync = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      setNow(new Date());
+      timer = window.setTimeout(sync, 60_000 - Date.now() % 60_000);
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, []);
 
+  async function handleSignOut() {
+    setSigningOut(true);
+    try {
+      await logout();
+    } catch {
+      navigate('/login?logout=incomplete', { replace: true });
+    } finally {
+      setSigningOut(false);
+    }
+  }
+
+  if (signingOut) return <LoadingState label="Signing out…" minHeight="50vh" />;
+  const signOut = !isAuthBypassed() && (
+    <Button onClick={handleSignOut} sx={{ minHeight: 44, flexShrink: 0 }}>Sign out</Button>
+  );
   if (manifestQuery.isLoading) {
-    return <LoadingState label="Loading driver workspace..." minHeight="50vh" />;
+    return <Stack alignItems="center"><LoadingState label="Loading driver workspace..." minHeight="50vh" />{signOut}</Stack>;
   }
   if (manifestQuery.isError || !manifest) {
-    return <Box role="alert"><ErrorState title="Couldn’t load assigned routes"
-      message="Your assignments could not be checked. Retry to load your route list."
-      onRetry={() => { void manifestQuery.refetch(); }} /></Box>;
+    return (
+      <Stack alignItems="center">
+        <Box role="alert">
+          <ErrorState title="Couldn’t load assigned routes"
+            message="Your assignments could not be checked. Retry to load your route list."
+            onRetry={() => { void manifestQuery.refetch(); }} />
+        </Box>
+        {signOut}
+      </Stack>
+    );
   }
 
   return (
@@ -88,7 +135,7 @@ export default function DriverWorkspacePage() {
               >
                 <LocalShipping />
               </Box>
-              <Box sx={{ minWidth: 0 }}>
+              <Box sx={{ minWidth: 0, flex: 1 }}>
                 <Typography variant="subtitle2" sx={{ color: 'primary.main' }}>
                   TROVAN DRIVER
                 </Typography>
@@ -98,10 +145,19 @@ export default function DriverWorkspacePage() {
                     : 'Driver'}
                 </Typography>
               </Box>
+              {signOut}
             </Stack>
             <Typography variant="body2" color="text.secondary">
               {routes.length} assigned {routes.length === 1 ? 'route' : 'routes'}
             </Typography>
+            <Stack direction="row" alignItems="center" flexWrap="wrap" gap={0.75}>
+              <Typography variant="caption" color="text.secondary" role="status">
+                {manifestQuery.isFetching ? 'Checking assignments…' : `Last checked ${lastAssignmentCheck(manifestQuery.dataUpdatedAt, fleetTimezone)}`}
+              </Typography>
+              <Button size="small" onClick={() => void manifestQuery.refetch()} disabled={manifestQuery.isFetching}>
+                Refresh assignments
+              </Button>
+            </Stack>
             <Button
               component={RouterLink}
               to="/driver/help"
@@ -136,7 +192,7 @@ export default function DriverWorkspacePage() {
                     <Stack direction="row" spacing={1} justifyContent="space-between" alignItems="flex-start">
                       <Box sx={{ minWidth: 0 }}>
                         <Typography variant="subtitle2" color="text.secondary">
-                          Today route
+                          {driverRunTime(route.routeRun, fleetTimezone, now) ?? 'Planned start not confirmed'}
                         </Typography>
                         <Typography variant="h6" sx={{ overflowWrap: 'anywhere' }}>
                           {route.nextStop ? route.nextStop.presentation?.customerName || 'Next stop' : 'No remaining stops'}

@@ -602,6 +602,7 @@ export type DriverManifestRouteRecord = {
     status: string;
     workflowStatus?: string | null;
     plannedStart?: string | null;
+    actualStart?: string | null;
     completedAt?: string | null;
     totalDistanceKm?: number | null;
     totalDurationMinutes?: number | null;

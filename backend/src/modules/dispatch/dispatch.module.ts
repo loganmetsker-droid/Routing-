@@ -11,6 +11,7 @@ import { RouteAssignment } from './entities/route-assignment.entity';
 import { StopEvent } from './entities/stop-event.entity';
 import { DispatchException } from './entities/dispatch-exception.entity';
 import { ProofArtifact } from './entities/proof-artifact.entity';
+import { ProofCaptureAction } from './entities/proof-capture-action.entity';
 import { ProofUploadIntent } from './entities/proof-upload-intent.entity';
 import { RouteRunMessage } from './entities/route-run-message.entity';
 import { AuthSession } from '../auth/entities/auth-session.entity';
@@ -64,6 +65,7 @@ const scheduleImports = process.env.ENABLE_SCHEDULER === '1' ? [ScheduleModule.f
       StopEvent,
       DispatchException,
       ProofArtifact,
+      ProofCaptureAction,
       ProofUploadIntent,
       RouteRunMessage,
       AuthSession,

@@ -1,5 +1,8 @@
 import { Transform } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
   IsBoolean,
   IsIn,
   IsObject,
@@ -8,6 +11,7 @@ import {
   IsUUID,
   Length,
   Matches,
+  ValidateIf,
 } from 'class-validator';
 
 function trimString({ value }: { value: unknown }) {
@@ -40,10 +44,18 @@ export class DispatchRouteRunDto {
 export class StopReasonDto {
   @IsString()
   @Length(1, 500)
+  @Matches(/\S/, { message: 'reason must not be blank' })
   reason: string;
 }
 
-export class StopProofDto {
+class ProofActionDto {
+  // Legacy clients omit this field. A malformed or null key must not opt out.
+  @ValidateIf((_, value) => value !== undefined)
+  @IsUUID('4')
+  actionId?: string;
+}
+
+export class StopProofDto extends ProofActionDto {
   @IsString()
   @Length(1, 80)
   type: string;
@@ -57,7 +69,7 @@ export class StopProofDto {
   metadata?: Record<string, unknown>;
 }
 
-export class StopProofFileDto {
+export class StopProofFileDto extends ProofActionDto {
   @IsIn(['BOL', 'DOCUMENT'])
   type: 'BOL' | 'DOCUMENT';
 
@@ -90,6 +102,14 @@ export class StopNoteDto {
   @IsString()
   @Length(1, 2000)
   note: string;
+}
+
+export class ReadRouteMessagesDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @IsUUID('4', { each: true })
+  messageIds!: string[];
 }
 
 export class RouteRunMessageDto {

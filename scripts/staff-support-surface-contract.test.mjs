@@ -17,7 +17,22 @@ import {
 
 test('current backend entry points match the frozen inventory and narrow support allowlist', () => {
   const surfaces = verifyRepositorySurfaceContract();
-  assert.equal(surfaces.length, 262);
+  assert.equal(surfaces.length, 264);
+  const passive = surfaces.filter(({ route }) => route === 'GET auth/session-status');
+  assert.deepEqual(passive.map(({ id }) => id), [
+    'HTTP_READ|backend/src/modules/auth/auth.controller.ts|AuthController.sessionStatus|GET auth/session-status',
+  ]);
+  assert.ok(!APPROVED_SUPPORT_WRITE_IDS.includes(passive[0].id));
+  const beforeProbe = surfaces.filter(entry => entry !== passive[0]);
+  assert.equal(surfaceDigest(beforeProbe), 'aa20957168ee9270ebbd07259b36413b152dc9f750f0db8774512fee9ff840af');
+  const receipt = surfaces.filter(({ route }) => route === 'GET route-run-stops/:id/proof-actions/:actionId');
+  assert.deepEqual(receipt.map(({ id }) => id), [
+    'HTTP_READ|backend/src/modules/dispatch/route-runs.controller.ts|RouteRunsController.proofReceipt|GET route-run-stops/:id/proof-actions/:actionId',
+  ]);
+  assert.ok(!APPROVED_SUPPORT_WRITE_IDS.includes(receipt[0].id));
+  // Removing the one actor-scoped retry lookup must reproduce the entire prior inventory.
+  assert.equal(surfaceDigest(beforeProbe.filter(entry => entry !== receipt[0])),
+    '9bf8f7e2d76093b8425967e1b7c102208b84f99cec393028713a596a129c5445');
   const signature = surfaces.filter(({ route }) => route === 'POST jobs/:id/signature-policy');
   assert.deepEqual(signature.map(({ id }) => id), [
     'HTTP_WRITE|backend/src/modules/jobs/jobs.controller.ts|JobsController.setSignaturePolicy|POST jobs/:id/signature-policy',

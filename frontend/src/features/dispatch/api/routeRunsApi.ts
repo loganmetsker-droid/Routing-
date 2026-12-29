@@ -1058,7 +1058,7 @@ const normalizeDispatchReadiness = (value: unknown): DispatchReadinessRecord | n
   };
 };
 
-export async function getDispatchBoardV2(): Promise<{
+export async function getDispatchBoardV2(includeProofStatus = false): Promise<{
   routeRuns: RouteRunRecord[];
   routeRunStops: RouteRunStopRecord[];
   exceptions: DispatchExceptionRecord[];
@@ -1073,7 +1073,9 @@ export async function getDispatchBoardV2(): Promise<{
     };
   }
   const data = toRecord(
-    unwrapApiPayload(await apiFetch<unknown>('/api/dispatch/board')),
+    unwrapApiPayload(await apiFetch<unknown>(includeProofStatus
+      ? '/api/dispatch/board?proofStatus=true'
+      : '/api/dispatch/board')),
   );
   return {
     routeRuns: getFirstArray(data, ['routes', 'routeRuns', 'items']).map(
@@ -1420,9 +1422,23 @@ export const rescheduleRouteRunStop = async (stopId: string, reason: string) => 
     body: JSON.stringify({ reason }),
   });
 };
+export const getProofReceipt = async (stopId: string, actionId: string) => {
+  const result = toRecord(unwrapApiPayload(await apiFetch<unknown>(
+    `/api/route-run-stops/${encodeURIComponent(stopId)}/proof-actions/${encodeURIComponent(actionId)}`,
+    { cache: 'no-store' },
+  )));
+  if (result.status === 'completed' && typeof result.proofId === 'string' && result.proofId) {
+    return { status: 'completed' as const, proofId: result.proofId };
+  }
+  if ((result.status === 'missing' || result.status === 'pending') && result.proofId === null) {
+    return { status: result.status, proofId: null };
+  }
+  throw new Error('Could not verify the proof receipt.');
+};
+
 export const addRouteRunStopProof = async (
   stopId: string,
-  payload: { type: string; uri: string; metadata?: Record<string, unknown> },
+  payload: { actionId?: string; type: string; uri: string; metadata?: Record<string, unknown> },
 ) => {
   if (isPreview()) {
     getMutablePreviewStop(stopId);
@@ -1454,6 +1470,7 @@ export const addRouteRunStopProofFile = async (
   stopId: string,
   payload: {
     type: 'BOL' | 'DOCUMENT';
+    actionId?: string;
     file: File;
     metadata?: Record<string, unknown>;
   },
@@ -1484,6 +1501,7 @@ export const addRouteRunStopProofFile = async (
 
   const formData = new FormData();
   formData.set('type', payload.type);
+  if (payload.actionId) formData.set('actionId', payload.actionId);
   formData.set('file', payload.file);
   if (payload.metadata) {
     formData.set('metadata', JSON.stringify(payload.metadata));
@@ -1591,6 +1609,27 @@ export const addRouteRunStopNote = async (stopId: string, note: string) => {
   });
 };
 
+function parseRouteMessages(data: Record<string, unknown>, routeId: string) {
+  const rows = 'items' in data ? data.items : data.messages;
+  if (!Array.isArray(rows) || ('items' in data && 'messages' in data)) {
+    throw new Error('Missing or ambiguous route messages');
+  }
+  const seen = new Set<string>();
+  const messages = rows.map(row => {
+    if (!isRecord(row) || typeof row.id !== 'string' || !row.id || seen.has(row.id) ||
+        row.routeId !== routeId || (row.senderRole !== 'DRIVER' && row.senderRole !== 'DISPATCH') ||
+        typeof row.body !== 'string' || !row.body.trim()) {
+      throw new Error('Invalid route message');
+    }
+    seen.add(row.id);
+    return normalizeRouteRunMessage(row);
+  });
+  const unreadCount = data.unreadCount ?? 0;
+  if (typeof unreadCount !== 'number' || !Number.isSafeInteger(unreadCount) ||
+      unreadCount < 0 || unreadCount > messages.length) throw new Error('Invalid unread message count');
+  return { messages, unreadCount };
+}
+
 export const listRouteRunMessages = async (
   routeRunId: string,
 ): Promise<{ messages: RouteRunMessageRecord[]; unreadCount: number }> => {
@@ -1608,13 +1647,7 @@ export const listRouteRunMessages = async (
       await apiFetch<unknown>(`/api/route-runs/${routeRunId}/messages`),
     ),
   );
-  const messages = Array.isArray(data.messages)
-    ? data.messages.map(normalizeRouteRunMessage)
-    : [];
-  return {
-    messages,
-    unreadCount: Number(data.unreadCount || 0),
-  };
+  return parseRouteMessages(data, routeRunId);
 };
 
 export const createRouteRunMessage = async (
@@ -1646,12 +1679,12 @@ export const createRouteRunMessage = async (
   return normalizeRouteRunMessage(data.message);
 };
 
-export const markRouteRunMessagesRead = async (
-  routeRunId: string,
-): Promise<{ messages: RouteRunMessageRecord[]; unreadCount: number }> => {
+export const markRouteRunMessagesRead = async ({
+  routeRunId, messageIds,
+}: { routeRunId: string; messageIds: string[] }): Promise<{ messages: RouteRunMessageRecord[]; unreadCount: number }> => {
   if (isPreview()) {
     previewMessageStore
-      .filter((message) => message.routeId === routeRunId && message.senderRole !== 'DRIVER')
+      .filter((message) => message.routeId === routeRunId && messageIds.includes(message.id) && message.senderRole !== 'DRIVER')
       .forEach((message) => {
         message.readByDriverAt = message.readByDriverAt || nowIso();
       });
@@ -1661,15 +1694,11 @@ export const markRouteRunMessagesRead = async (
     unwrapApiPayload(
       await apiFetch<unknown>(`/api/route-runs/${routeRunId}/messages/read`, {
         method: 'POST',
+        body: JSON.stringify({ messageIds }),
       }),
     ),
   );
-  return {
-    messages: Array.isArray(data.messages)
-      ? data.messages.map(normalizeRouteRunMessage)
-      : [],
-    unreadCount: Number(data.unreadCount || 0),
-  };
+  return parseRouteMessages(data, routeRunId);
 };
 
 export const getRouteRunStopTimeline = async (stopId: string): Promise<{ stop: RouteRunStopRecord; events: StopEventRecord[] }> => {
@@ -1820,10 +1849,10 @@ export const moveDispatchStopV2 = async (
   });
 };
 
-export const useDispatchBoardQuery = (refetchInterval: number | false = false) =>
+export const useDispatchBoardQuery = (refetchInterval: number | false = false, includeProofStatus = false) =>
   useQuery({
-    queryKey: queryKeys.dispatchBoard,
-    queryFn: getDispatchBoardV2,
+    queryKey: includeProofStatus ? [...queryKeys.dispatchBoard, 'proof-status'] : queryKeys.dispatchBoard,
+    queryFn: () => getDispatchBoardV2(includeProofStatus),
     refetchInterval,
   });
 
@@ -1934,6 +1963,8 @@ export const useReassignRouteRunMutation = () => {
 export const useRouteRunStopMutation = () => {
   const queryClient = useQueryClient();
   return useMutation({
+    retry: false,
+    gcTime: 0,
     mutationFn: async (variables: {
       routeRunId: string;
       stopId: string;
@@ -1947,9 +1978,10 @@ export const useRouteRunStopMutation = () => {
         | 'proofFile'
         | 'proofDecision';
       value?: string;
-      proof?: { type: string; uri: string; metadata?: Record<string, unknown> };
+      proof?: { actionId?: string; type: string; uri: string; metadata?: Record<string, unknown> };
       proofFile?: {
         type: 'BOL' | 'DOCUMENT';
+        actionId?: string;
         file: File;
         metadata?: Record<string, unknown>;
       };
@@ -2042,7 +2074,9 @@ export const useMarkRouteRunMessagesReadMutation = () => {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: markRouteRunMessagesRead,
-    onSuccess: async (_result, routeRunId) => {
+    networkMode: 'always', // Never queue a receipt for a later session.
+    retry: false,
+    onSuccess: async (_result, { routeRunId }) => {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.routeRunMessages(routeRunId),
       });

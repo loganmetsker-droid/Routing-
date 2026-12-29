@@ -119,6 +119,36 @@ describe('RouteRunsService', () => {
 
   const audit = { record: jest.fn() } as any;
 
+  it('returns validated proof summaries only for the proof queue, not signature data or other tenants', async () => {
+    const actor = { organizationId: 'org-1', roles: ['DISPATCHER'] };
+    const routes = createRepo([{ id: 'r', organizationId: 'org-1', status: 'completed', jobIds: [] }]);
+    const stops = createRepo(['signed', 'partial', 'unsigned', 'optional'].map(id => ({
+      id, organizationId: 'org-1', routeId: 'r', proofRequired: id !== 'optional',
+    })));
+    const metadata = { signerName: 'Synthetic signer', strokes: [[{ x: 0.1, y: 0.2 }, { x: 0.2, y: 0.3 }]] };
+    const proof = { id: 'secret-id', type: 'SIGNATURE', organizationId: 'org-1', metadata, uri: 'private-location' };
+    const proofs = createRepo([
+      { ...proof, routeRunStopId: 'signed' },
+      { ...proof, routeRunStopId: 'partial', metadata: { signerName: 'Invalid' } },
+      { ...proof, routeRunStopId: 'partial', type: 'DOCUMENT' },
+      { ...proof, routeRunStopId: 'unsigned', organizationId: 'org-2' },
+    ]);
+    const service = new RouteRunsService(routes as any, stops as any, createRepo() as any,
+      createRepo() as any, createRepo() as any, proofs as any, audit);
+    const ordinary = await service.board(actor);
+    expect(ordinary.routeRunStops[0]).not.toHaveProperty('proofStatus');
+    expect(proofs.find).not.toHaveBeenCalled();
+    const queue = await service.board(actor, true);
+    expect(proofs.find).toHaveBeenCalledTimes(1);
+    expect(queue.routeRunStops).toMatchObject([
+      { id: 'signed', proofStatus: { requiredProofComplete: true, signatureCaptured: true } },
+      { id: 'partial', proofStatus: { requiredProofComplete: false, capturedCount: 1 } },
+      { id: 'unsigned', proofStatus: { requiredProofComplete: false, capturedCount: 0 } },
+      { id: 'optional', proofStatus: { proofRequired: false } },
+    ]);
+    expect(JSON.stringify(queue.routeRunStops)).not.toMatch(/private-location|secret-id|signerName|strokes|ProofIds?/);
+  });
+
   // These tests isolate presentation/notifications. The real lifetime boundary,
   // signed-token path and migration triggers are exercised in the PostgreSQL suite.
   function wireLifetimeFixture(service: RouteRunsService, routes: any) {
@@ -1614,7 +1644,7 @@ describe('RouteRunsService', () => {
     const driverUnread = await service.listRouteMessages('route-1', driverActor);
     expect(driverUnread.unreadCount).toBe(1);
 
-    const driverRead = await service.markRouteMessagesRead('route-1', driverActor);
+    const driverRead = await service.markRouteMessagesRead('route-1', [sent.message.id], driverActor);
     expect(driverRead.unreadCount).toBe(0);
     expect(driverRead.messages[0].readByDriverAt).toBeTruthy();
 

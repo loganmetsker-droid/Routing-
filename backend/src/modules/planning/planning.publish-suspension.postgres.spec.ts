@@ -17,7 +17,7 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
   let Organization: any; let ServiceAccess: any;
   let RoutePlan: any; let RoutePlanGroup: any; let RoutePlanStop: any;
   let Job: any; let Vehicle: any; let Route: any; let RouteRunStop: any; let RouteAssignment: any;
-  let PlanningService: any; let JobStop: any;
+  let PlanningService: any; let JobStop: any; let ProofArtifact: any;
 
   beforeAll(async () => {
     const target = new URL(url!);
@@ -40,8 +40,9 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     const Shift = compiled('modules/drivers/entities/shift.entity.js').Shift;
     const Driver = compiled('modules/drivers/entities/driver.entity.js').Driver;
     JobStop = compiled('modules/jobs/entities/job-stop.entity.js').JobStop;
+    ProofArtifact = compiled('modules/dispatch/entities/proof-artifact.entity.js').ProofArtifact;
     entities = [Organization, ServiceAccess, JobStop, RoutePlan, RoutePlanGroup, RoutePlanStop, Shift, Driver,
-      Job, Customer, Vehicle, Route, RouteRunStop, RouteAssignment, compiled('common/audit/audit-log.entity.js').AuditLog];
+      Job, Customer, Vehicle, Route, RouteRunStop, RouteAssignment, ProofArtifact, compiled('common/audit/audit-log.entity.js').AuditLog];
     db = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
     await db.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
     await db.synchronize();
@@ -134,6 +135,19 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
     const [replacement] = first.get(f.job.id);
     expect(second.get(f.job.id)).toEqual([expect.objectContaining({ id: replacement.id, address, location: point })]);
     expect(replacement.id).not.toBe(original.id);
+    // Inspect the serialized solver input, not only the newly saved source stop.
+    for (const byJob of [first, second]) {
+      const epoch = Date.parse('2030-01-01T08:00:00Z');
+      const request = f.service.buildPlannerOptimizeRequest({
+        depot: { id: randomUUID(), location: { lat: 39, lng: -94 } }, epoch,
+        windows: new Map([[f.vehicle.id, { start: new Date(epoch).toISOString(), end: '2030-01-01T17:00:00Z' }]]),
+        objective: 'distance', vehicles: [f.vehicle], drivers: [], groups: [],
+        bundles: f.service.buildJobBundles([fresh.job], byJob, new Map()),
+      });
+      expect(JSON.parse(JSON.stringify(request)).stops).toEqual([
+        expect.objectContaining({ id: f.job.id, lat: point.lat, lng: point.lng }),
+      ]);
+    }
     const policy = compiled('modules/jobs/signature-policy.js');
     const input = policy.signatureInputs([fresh.job], first);
     expect(policy.signatureFlags(fresh.job, input, [{ jobId: f.job.id, jobStopId: replacement.id }])
@@ -147,6 +161,152 @@ describe.skipIf(!url)('Plan publication service-off boundary with PostgreSQL', (
       expect(await connection.getRepository(RoutePlanStop).findOneByOrFail({ routePlanId: f.plan.id }))
         .toMatchObject({ jobStopId: original.id });
     } finally { await connection.destroy(); }
+  });
+
+  it('keeps earlier failed-attempt proof on its original stop after a follow-up correction', async () => {
+    const f = await fixture();
+    const { organizationId, job, vehicle } = f;
+    const original = await db.getRepository(JobStop).findOneByOrFail({ jobId: job.id, organizationId });
+    const route = await db.getRepository(Route).save({ organizationId, vehicleId: vehicle.id,
+      jobIds: [job.id], jobCount: 1, status: 'completed', routeData: {} });
+    const stop = await db.getRepository(RouteRunStop).save({ organizationId, routeId: route.id,
+      jobId: job.id, jobStopId: original.id, stopSequence: 1, status: 'FAILED', proofRequired: false });
+    const proof = await db.getRepository(ProofArtifact).save({ organizationId, routeRunStopId: stop.id,
+      type: 'PHOTO', uri: 'fixture://prior-attempt', metadata: { reason: 'dock closed' } });
+    const beforeStop = await db.getRepository(RouteRunStop).findOneByOrFail({ id: stop.id });
+    const beforeProof = await db.getRepository(ProofArtifact).findOneByOrFail({ id: proof.id });
+
+    const Jobs = compiled('modules/jobs/jobs.service.js').JobsService;
+    const jobs = new Jobs(db.getRepository(Job), db.getRepository(compiled('modules/customers/entities/customer.entity.js').Customer));
+    await jobs.update(job.id, { deliveryLocation: { lat: 39.11, lng: -94.58 }, expectedRevision: job.revision },
+      { organizationId, userId: randomUUID(), roles: ['DISPATCHER'] });
+    const corrected = await db.getRepository(Job).findOneByOrFail({ id: job.id, organizationId });
+    const current = await f.service.ensureJobStopsForJobs([corrected], organizationId);
+    const [replacement] = current.get(job.id);
+    expect(replacement.id).not.toBe(original.id);
+    const fresh = await new DataSource({ type: 'postgres', url, schema, entities }).initialize();
+    try {
+      expect(await fresh.getRepository(JobStop).findOneByOrFail({ id: original.id }))
+        .toMatchObject({ organizationId, location: original.location, supersededAt: expect.any(Date) });
+      expect(await fresh.getRepository(RouteRunStop).findBy({ organizationId, jobId: job.id })).toEqual([beforeStop]);
+      expect(await fresh.getRepository(ProofArtifact).findBy({ organizationId })).toEqual([beforeProof]);
+    } finally { await fresh.destroy(); }
+  });
+
+  it.each(['edit', 'publish'])('serializes a job correction against publication with %s first', async first => {
+    const f = await fixture();
+    const actor = { organizationId: f.organizationId, userId: randomUUID(), roles: ['DISPATCHER'] };
+    const Jobs = compiled('modules/jobs/jobs.service.js').JobsService;
+    const jobs = new Jobs(db.getRepository(Job), db.getRepository(compiled('modules/customers/entities/customer.entity.js').Customer));
+    const original = await db.getRepository(JobStop).findOneByOrFail({ jobId: f.job.id });
+    const correction = { deliveryAddress: 'New loading dock', deliveryLocation: { lat: 39.2, lng: -94.6 } };
+    const edit = () => jobs.update(f.job.id, { ...correction, expectedRevision: f.job.revision }, actor);
+    const publish = () => f.service.publish(f.plan.id, actor);
+    const blocker = db.createQueryRunner();
+    await blocker.connect();
+    await blocker.startTransaction();
+    const pending: Promise<PromiseSettledResult<unknown>>[] = [];
+    try {
+      const [{ pid }] = await blocker.query('SELECT pg_backend_pid() AS pid');
+      await blocker.manager.getRepository(Job).findOneOrFail({
+        where: { id: f.job.id }, lock: { mode: 'pessimistic_write' },
+      });
+      // The first transaction holds its organization lock while waiting for this
+      // job. The other has read the old state and queues behind that transaction.
+      for (const request of first === 'edit' ? [edit, publish] : [publish, edit]) {
+        pending.push(Promise.allSettled([request()]).then(([result]) => result));
+        await expect.poll(async () => {
+          const [{ n }] = await db.query(`WITH RECURSIVE waiters(pid) AS (
+            SELECT $1::int UNION SELECT a.pid FROM pg_stat_activity a
+            JOIN waiters w ON w.pid = ANY(pg_blocking_pids(a.pid))
+            WHERE a.datname = current_database()
+          ) SELECT count(*) - 1 AS n FROM waiters`, [pid]);
+          return Number(n);
+        }, { interval: 15, timeout: 2500 }).toBe(pending.length);
+      }
+      await blocker.commitTransaction();
+      const [winner, loser] = await Promise.all(pending);
+      expect(winner.status).toBe('fulfilled');
+      expect(loser).toMatchObject({ status: 'rejected', reason: { status: 409 } });
+      if (loser.status === 'rejected') {
+        expect(loser.reason.message).toMatch(first === 'edit' ? /reoptimize/i : /pending, unassigned/i);
+      }
+      const state = await freshState(f);
+      expect(state.job.revision).toBe(f.job.revision + 1);
+      if (first === 'edit') {
+        expect(state.plan.status).toBe('READY');
+        expect(state.job).toMatchObject({ ...correction, status: 'pending', assignedRouteId: null, signaturePolicy: null });
+        expect(state.routes).toEqual([]);
+        expect(state.stops).toEqual([]);
+        expect(state.assignments).toEqual([]);
+        const twice = () => f.service.ensureJobStopsForJobs([state.job], f.organizationId);
+        const current = (await twice()).get(f.job.id);
+        expect(current).toMatchObject([{ address: correction.deliveryAddress, location: correction.deliveryLocation }]);
+        expect(current[0].id).not.toBe(original.id);
+        expect((await twice()).get(f.job.id).map((row: any) => row.id)).toEqual([current[0].id]);
+      } else {
+        expect(state.plan.status).toBe('PUBLISHED');
+        expect(state.routes).toHaveLength(1);
+        const routeId = state.routes[0].id;
+        expect(state.job).toMatchObject({ deliveryAddress: original.address, deliveryLocation: original.location,
+          status: 'scheduled', assignedRouteId: routeId, signaturePolicy: f.job.signaturePolicy });
+        expect(state.stops).toMatchObject([{ routeId, jobId: f.job.id, jobStopId: original.id, proofRequired: false }]);
+        expect(state.assignments).toMatchObject([{ routeId, vehicleId: f.vehicle.id }]);
+      }
+      const allSources = await db.getRepository(JobStop).findBy({ jobId: f.job.id });
+      expect(allSources.filter(row => !row.supersededAt)).toHaveLength(1);
+      expect(allSources.find(row => row.id === original.id)).toMatchObject({
+        address: original.address, location: original.location, supersededAt: first === 'edit' ? expect.any(Date) : null,
+      });
+    } finally {
+      if (blocker.isTransactionActive) await blocker.rollbackTransaction();
+      await blocker.release();
+      await Promise.all(pending);
+    }
+  }, 15_000);
+
+  it('binds fresh signature decisions to current stops after adding and removing a pickup', async () => {
+    const f = await fixture();
+    const actor = { organizationId: f.organizationId, userId: randomUUID(), roles: ['DISPATCHER'] };
+    const Jobs = compiled('modules/jobs/jobs.service.js').JobsService;
+    const jobs = new Jobs(db.getRepository(Job), db.getRepository(compiled('modules/customers/entities/customer.entity.js').Customer));
+    const { signatureInputs, signatureFlags } = compiled('modules/jobs/signature-policy.js');
+    const original = await db.getRepository(JobStop).findOneByOrFail({ jobId: f.job.id });
+    const previousIds = new Set([original.id]);
+    let previous = f.plan.metrics.signatureInputs;
+    for (const addPickup of [true, false]) {
+      const { job } = await freshState(f);
+      const changed = await jobs.update(job.id, { expectedRevision: job.revision,
+        pickupAddress: addPickup ? 'Collection dock' : '',
+        pickupLocation: addPickup ? { lat: 39.18, lng: -94.52 } : null }, actor);
+      expect(changed.signaturePolicy).toBeNull();
+      const decisions = { expectedRevision: changed.revision, delivery: true };
+      await expect(jobs.setSignaturePolicy(job.id, addPickup ? decisions : { ...decisions, pickup: false }, actor))
+        .rejects.toThrow(/must match the stops/i);
+      await jobs.setSignaturePolicy(job.id, addPickup ? { ...decisions, pickup: false } : decisions, actor);
+      const { job: reviewed } = await freshState(f);
+      const replan = () => f.service.ensureJobStopsForJobs([reviewed], f.organizationId);
+      const sources = await replan();
+      const stops = sources.get(job.id);
+      expect(stops.map((s: any) => s.stopType)).toEqual(addPickup ? ['PICKUP', 'DROPOFF'] : ['DROPOFF']);
+      const ids = stops.map((s: any) => s.id);
+      expect((await replan()).get(job.id).map((s: any) => s.id)).toEqual(ids);
+      for (const id of ids) {
+        expect(previousIds.has(id)).toBe(false);
+        previousIds.add(id);
+      }
+      const refs = ids.map((jobStopId: string) => ({ jobId: job.id, jobStopId }));
+      const current = signatureInputs([reviewed], sources);
+      expect(signatureFlags(reviewed, previous, refs)).toBeNull();
+      const flags = signatureFlags(reviewed, current, refs);
+      expect(ids.map((id: string) => flags.get(id))).toEqual(addPickup ? [false, true] : [true]);
+      await expect(f.service.publish(f.plan.id, actor)).rejects.toThrow(/reoptimize/i);
+      previous = current;
+    }
+    const history = await db.getRepository(JobStop).findBy({ jobId: f.job.id });
+    expect(history).toHaveLength(4);
+    expect(history.filter(s => !s.supersededAt)).toMatchObject([{ stopOrder: 1, stopType: 'DROPOFF' }]);
+    expect((await freshState(f)).routes).toEqual([]);
   });
 
   it('does not reuse an old delivery pin or substitute a pickup when geocoding fails', async () => {

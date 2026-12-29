@@ -35,16 +35,16 @@ export const buildOperationalOnboardingSteps = (counts: OperationalCounts): Onbo
       blocked: !hasJobs, action: 'Review jobs', href: '/jobs', detail: 'Every imported job needs a routable pickup or delivery location.',
     },
     {
-      id: 'optimize', label: 'Create a provider-backed route', owner: 'Dispatcher', complete: counts.providerBackedRouteCount > 0,
-      blocked: !hasJobs || counts.readyVehicleCount === 0, action: 'Open planning', href: '/routing', detail: 'Use road-network inputs and resolve publish blockers.',
+      id: 'optimize', label: 'Routing activity', owner: 'Dispatcher', complete: counts.providerBackedRouteCount > 0,
+      blocked: !hasJobs || counts.readyVehicleCount === 0, action: 'Open planning', href: '/routing', detail: 'An optimized or published record exists when checked. Verify current road-network evidence and blockers in Routing.',
     },
     {
-      id: 'dispatch', label: 'Dispatch the practice route', owner: 'Dispatcher', complete: counts.dispatchedRouteCount > 0,
-      blocked: counts.providerBackedRouteCount === 0, action: 'Open dispatch', href: '/dispatch', detail: 'Assign the trained pilot driver and dispatch the route.',
+      id: 'dispatch', label: 'Dispatch activity', owner: 'Dispatcher', complete: counts.dispatchedRouteCount > 0,
+      blocked: counts.providerBackedRouteCount === 0, action: 'Open dispatch', href: '/dispatch', detail: 'Verify the assignment, send and actual start on the same practice route.',
     },
     {
-      id: 'proof', label: 'Capture first delivery proof', owner: 'Pilot driver', complete: counts.proofCount > 0,
-      blocked: counts.dispatchedRouteCount === 0, action: 'Review proof', href: '/pod', detail: 'Confirm a persisted proof artifact from the practice route.',
+      id: 'proof', label: 'Proof activity', owner: 'Pilot driver', complete: counts.proofCount > 0,
+      blocked: counts.dispatchedRouteCount === 0, action: 'Review proof', href: '/pod', detail: 'An artifact count does not link proof to the rehearsal. Verify each required artifact on the intended stop.',
     },
   ];
 };

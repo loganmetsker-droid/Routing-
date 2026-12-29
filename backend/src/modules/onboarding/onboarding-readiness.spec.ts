@@ -35,4 +35,23 @@ describe('onboarding readiness', () => {
     expect(steps.find((step) => step.id === 'training-go-live')?.blocked).toBe(true);
     expect(steps.find((step) => step.id === 'training-driver-quick-start')?.complete).toBe(false);
   });
+
+  it('treats independent routing, dispatch and proof counts as activities rather than a single rehearsal', () => {
+    const steps = buildOperationalOnboardingSteps({
+      depotCount: 1,
+      activeDriverCount: 1,
+      readyVehicleCount: 1,
+      jobCount: 2,
+      locatedJobCount: 2,
+      // Each count can come from a distinct route; there are no correlated IDs.
+      providerBackedRouteCount: 1,
+      dispatchedRouteCount: 1,
+      proofCount: 1,
+    });
+    const activities = steps.filter(step => ['optimize', 'dispatch', 'proof'].includes(step.id));
+    expect(activities.map(({ label, complete }) => [label, complete])).toEqual([
+      ['Routing activity', true], ['Dispatch activity', true], ['Proof activity', true],
+    ]);
+    expect(activities[2].detail).toContain('does not link proof to the rehearsal');
+  });
 });

@@ -107,8 +107,23 @@ await withFirstFleetLocalStack(async (stack) => {
     await expect(team.getByText('0%', { exact: true })).toHaveCount(0);
     await expect(team.getByRole('link', { name: 'Request review', exact: true })).toHaveCount(0);
     await team.unroute(readinessUrl);
+    const retry = team.waitForResponse(response =>
+      response.url() === readinessUrl && response.request().method() === 'GET');
     await team.getByRole('button', { name: 'Retry readiness' }).press('Enter');
-    await expect(team.getByText(/of \d+ training and workspace steps complete\./)).toBeVisible();
+    const readinessResponse = await retry;
+    assert.equal(readinessResponse.status(), 200);
+    const { data: { readiness } } = await readinessResponse.json();
+    const steps = [...readiness.trainingSteps, ...readiness.operationalSteps];
+    assert.ok(steps.length > 0);
+    assert.equal(readiness.totalSteps, steps.length);
+    assert.equal(readiness.completedSteps, steps.filter(step => step.complete).length);
+    assert.equal(readiness.readyForReview, false);
+    await expect(team.getByText(
+      `${readiness.completedSteps} of ${readiness.totalSteps} training and workspace steps recorded.`,
+      { exact: true },
+    )).toBeVisible();
+    await expect(team.getByText('Launch readiness is unavailable.')).toHaveCount(0);
+    await expect(team.getByRole('link', { name: 'Request review', exact: true })).toHaveCount(0);
     console.log('PASS unavailable readiness is not rendered as zero or ready; retry returns real workspace evidence.');
     await reader.context.close();
   } finally { await browser.close(); }

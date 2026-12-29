@@ -47,7 +47,7 @@ describe.skipIf(!url)('PostgreSQL session revocation concurrency', () => {
       const strategy = Object.assign(Object.create(JwtStrategy.prototype), {
         configService: { get: () => 'true' }, authSessions: intercepted,
       });
-      const attempt = transport === 'http' ? strategy.validate(payload) : authenticateSocket(
+      const attempt = transport === 'http' ? strategy.validate({}, payload) : authenticateSocket(
         { verifyAsync: async () => payload } as any,
         { handshake: { auth: { token: 'synthetic' }, headers: {}, query: {} } } as any,
         intercepted,

@@ -509,10 +509,15 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (pathname === '/api/auth/me' && req.method === 'GET') {
+  if (['/api/auth/me', '/api/auth/session-status'].includes(pathname) && req.method === 'GET') {
     const authHeader = req.headers.authorization || '';
     if (!authHeader.startsWith('Bearer ')) {
       json(res, 401, { message: 'Unauthorized' });
+      return;
+    }
+    if (pathname === '/api/auth/session-status') {
+      res.setHeader('Cache-Control', 'no-store');
+      noContent(res);
       return;
     }
     json(res, 200, { user: MOCK_USER });

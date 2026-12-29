@@ -119,7 +119,7 @@ export class SocketAuthority {
         if (!result[0] || !result[1] || !client.connected || entry.auth.expiresAt <= Date.now() || this.entries.get(client.id) !== entry) {
           throw new Error('Authority expired');
         }
-        entry.auth = { ...entry.auth, roles: result[1].roles };
+        entry.auth = { ...entry.auth, email: result[1].user.email, roles: result[1].roles };
         client.data.auth = entry.auth;
         return entry.auth;
       } catch {

@@ -17,6 +17,28 @@ const newSecret = () => randomBytes(24).toString('hex');
 const ownerEmail = 'dispatcher@first-fleet.example.test';
 const pgCommand = name => process.env.FLEET_PG_BIN ? join(process.env.FLEET_PG_BIN, name) : name;
 
+// The last lines of a Vitest failure are commonly just an ANSI source frame.
+// Classify the full failure locally; never forward a request, DSN or auth value.
+export function postgresTestFailure(result) {
+  if (result.error?.code === 'ETIMEDOUT') return 'suite process timeout';
+  const output = [result.stderr, result.stdout].join('\n').replace(/\u001b\[[0-9;]*m/g, '');
+  if (/ENOSPC|no space left on device/i.test(output)) return 'disk full';
+  if (/ECONNREFUSED/.test(output)) return 'connection refused';
+  if (/Hook timed out/i.test(output)) return 'test hook timeout';
+  if (/Test timed out/i.test(output)) return 'test case timeout';
+  if (/AssertionError/.test(output)) return 'assertion failure';
+  return 'unclassified test failure';
+}
+
+export function stopRetainedPostgis(docker, id) {
+  assert.match(id, /^[a-f0-9]{64}$/, 'Expected the owned container ID');
+  // Emulated PostGIS can take longer than Docker's default grace period
+  // to flush its final checkpoint. Stay below the 60s command deadline.
+  assert.equal(docker(['stop', '--timeout', '45', id]), id);
+  assert.equal(docker(['inspect', '--format', '{{.State.Running}} {{.State.ExitCode}}', id]),
+    'false 0', 'PostGIS clean shutdown was not confirmed');
+}
+
 async function unusedPort() {
   const server = portServer();
   await new Promise((ok, fail) => server.once('error', fail).listen(0, loopback, ok));
@@ -91,6 +113,9 @@ async function runIsolated(callback, road, enrollFixture) {
   function run(bin, args, env = clean, input, cwd = work) {
     const result = spawnSync(bin, args, { cwd, env, encoding: 'utf8', input, timeout: 60000, maxBuffer: 5e6 });
     if (result.error || result.status !== 0) {
+      if (args[0] === join(root, 'node_modules/vitest/vitest.mjs')) {
+        throw new Error('Local PostgreSQL suite: ' + postgresTestFailure(result));
+      }
       // Never echo a command line, DSN or secrets. The relevant nonsecret database error is useful.
       const reason = String(result.error?.code || result.stderr || 'nonzero exit').replaceAll(pw, '[redacted]')
         .replaceAll(redisPw, '[redacted]').replaceAll(password, '[redacted]').slice(-450);
@@ -100,7 +125,7 @@ async function runIsolated(callback, road, enrollFixture) {
   }
   const children = [];
   let pgStartAttempted = false;
-  let retainedPg, docker;
+  let retainedPg, docker, dockerHost;
   function start(bin, args, env, label, cwd = work) {
     const fd = openSync(join(scratch, label + '.log'), 'w', 0o600);
     try {
@@ -124,7 +149,7 @@ async function runIsolated(callback, road, enrollFixture) {
     }, 'real local authentication config');
     return child;
   }
-  let offline;
+  let offline, primaryFailure;
   try {
     if (!road && !enrollFixture) {
       offline = createServer((_req, res) => { res.writeHead(503); res.end('Local optimizer deliberately unavailable'); });
@@ -134,15 +159,17 @@ async function runIsolated(callback, road, enrollFixture) {
     writeFileSync(pwFile, pw + '\n', { mode: 0o600 });
     if (process.env.FLEET_RETAIN_POSTGIS === '1') {
       assert.equal(process.env.FLEET_RETAIN_FIXTURES, '1');
-      const host = 'unix://' + localSocketPath(process.env.DOCKER_HOST);
-      docker = args => run('docker', ['--host', host, ...args]);
+      dockerHost = 'unix://' + localSocketPath(process.env.DOCKER_HOST);
+      docker = args => run('docker', ['--host', dockerHost, ...args]);
       const image = 'sha256:3f4a5d48e0be9580ed70ed618cd039ce57bbb2dd113053d3836e28513f1f87cd';
       retainedPg = docker(['run', '--detach', '--pull=never', '--platform=linux/amd64', '--name', dbName,
         '--publish', '127.0.0.1:' + pgPort + ':5432', '--mount', 'type=bind,src=' + pwFile + ',dst=/run/pgpw,readonly',
         '--env', 'POSTGRES_PASSWORD_FILE=/run/pgpw', image]);
       assert.match(retainedPg, /^[a-f0-9]{64}$/);
       await until(() => spawnSync(pgCommand('psql'), ['-XAt', '-d', 'postgres', '-c', 'SELECT 1'],
-        { env: pgEnv, timeout: 1500, encoding: 'utf8' }).stdout?.trim() === '1', 'isolated PostGIS');
+        // On Apple Silicon the pinned amd64 image initializes two PostGIS
+        // databases under emulation before accepting any TCP connections.
+        { env: pgEnv, timeout: 1500, encoding: 'utf8' }).stdout?.trim() === '1', 'isolated PostGIS', 300_000);
     } else {
       run(pgCommand('initdb'), [...(process.env.FLEET_RETAIN_FIXTURES === '1' ? ['--no-clean'] : []),
         '-D', pgData, '-U', 'postgres', '--locale=C', '--encoding=UTF8',
@@ -215,7 +242,13 @@ async function runIsolated(callback, road, enrollFixture) {
       assert.equal(result.status, 0, 'One or more backend checks failed; inspect named tests in another disposable run');
       assert.ok(lines.some(line => /^Tests\s+\d+ passed/.test(line)), 'Missing backend result summary');
     }
-    return await callback({ api, web, ownerEmail, driverEmail, secondOwnerEmail, password, dbName, checkDb, useActor, runLocalPostgresSuite, runBackendVerification });
+    // Only pass the identity of the container we launched, never a caller-supplied
+    // database, password or container selector. Enrollment returns before this.
+    const retainedCluster = retainedPg && Object.freeze({ container: retainedPg, dockerHost, pgPort, scratch });
+    return await callback({ api, web, ownerEmail, driverEmail, secondOwnerEmail, password, dbName, checkDb, useActor, runLocalPostgresSuite, runBackendVerification, retainedCluster });
+  } catch (error) {
+    primaryFailure = error;
+    throw error;
   } finally {
     try {
       if (offline?.listening) await new Promise((ok, fail) => offline.close(error => error ? fail(error) : ok()));
@@ -223,9 +256,12 @@ async function runIsolated(callback, road, enrollFixture) {
     }
     finally {
       if (retainedPg) {
-        assert.match(retainedPg, /^[a-f0-9]{64}$/);
-        assert.equal(docker(['stop', retainedPg]), retainedPg);
-        assert.equal(docker(['inspect', '--format', '{{.State.Running}}', retainedPg]), 'false');
+        try {
+          stopRetainedPostgis(docker, retainedPg);
+        } catch (shutdownError) {
+          if (primaryFailure) throw new AggregateError([primaryFailure, shutdownError], 'Rehearsal and PostGIS shutdown both failed');
+          throw shutdownError;
+        }
       }
       if (pgStartAttempted) {
         const status = () => spawnSync(pgCommand('pg_ctl'), ['-D', pgData, 'status'], {

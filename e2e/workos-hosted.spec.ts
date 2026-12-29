@@ -1,4 +1,5 @@
-import { expect, test, type BrowserContext } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { verifySharedRouteLinks } from './helpers/fleet-workspace';
 import { readHostedWorkosConfig } from '../scripts/hosted-workos-config.mjs';
 import { requireApiList } from '../scripts/staging-smoke-contracts.mjs';
 import { checkWorkspaceResponse, getCaseJson, isWorkosLogoutUrl, requireApplicationDenial, requireFleetDriver, requireFleetPin, requireHostedTargets, requirePersistenceActor } from '../scripts/hosted-fleet-cases.mjs';
@@ -193,6 +194,7 @@ test.describe('hosted WorkOS session lifecycle', () => {
     const contexts: BrowserContext[] = [];
     let stage = 'dispatcher readback';
     let boardPairs: Set<string> | undefined;
+    let desk: Page | undefined;
     let primary: { id: string; organizationId: string; sessionId: string } | undefined;
     try {
       for (const surface of [
@@ -221,21 +223,22 @@ test.describe('hosted WorkOS session lifecycle', () => {
         expect(data.status()).toBe(200);
         const pairs = checkWorkspaceResponse(surface.role, data.status(), data.headers()['content-type'], await data.json(), boardPairs);
         await page.waitForURL(url => url.origin === frontendOrigin && url.pathname === surface.path);
-        const prefix = surface.role === 'dispatcher' ? '/route-runs/' : '/driver/route-runs/';
-        const visibleRoutes = page.locator('a[href^="' + prefix + '"]:visible');
-        await expect(visibleRoutes.first()).toBeVisible();
-        const rendered = new Set(await visibleRoutes.evaluateAll((links, prefix) =>
-          links.map(link => new URL((link as HTMLAnchorElement).href).pathname.slice(prefix.length)), prefix));
-        const renderedPairs = new Set([...pairs].filter(pair => rendered.has(JSON.parse(pair)[0])));
-        expect(renderedPairs.size).toBeGreaterThan(0);
-        if (surface.role === 'dispatcher') boardPairs = renderedPairs;
         if (surface.role === 'dispatcher') {
+          desk = page;
+          boardPairs = pairs;
           await expect(page.getByTestId('dispatch-board-page')).toBeVisible();
         } else {
           // Direct navigation to /dispatch must route the real driver to
           // their driver workspace, not expose the dispatcher board.
           await expect(page.getByText('TROVAN DRIVER', { exact: true })).toBeVisible();
           await expect(page.getByTestId('dispatch-board-page')).toHaveCount(0);
+          if (!desk) throw new Error('Dispatcher workspace unavailable');
+          stage = 'shared route links';
+          requirePageOrigin(desk, frontendOrigin);
+          requirePageOrigin(page, frontendOrigin);
+          await verifySharedRouteLinks(desk, page, pairs);
+          requirePageOrigin(desk, frontendOrigin);
+          await expect(desk.getByTestId('dispatch-board-page')).toBeVisible();
         }
         await expect(page.getByText(/^(Preview|Simulated|Degraded) data mode$/i)).toHaveCount(0);
         requirePageOrigin(page, frontendOrigin);

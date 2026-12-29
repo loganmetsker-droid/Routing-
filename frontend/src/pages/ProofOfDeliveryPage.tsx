@@ -216,7 +216,7 @@ export default function ProofOfDeliveryPage() {
   const compactDetails = useMediaQuery(theme.breakpoints.down('md'));
   const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const boardQuery = useDispatchBoardQuery(autoRefresh ? 30_000 : false);
+  const boardQuery = useDispatchBoardQuery(autoRefresh ? 30_000 : false, true);
   const driversQuery = useDriversQuery();
   const vehiclesQuery = useVehiclesQuery();
   const organizationQuery = useCurrentOrganizationQuery();
