@@ -76,6 +76,7 @@ import {
 import publicSeo from './publicSeo.json';
 import './publicBuyer.css';
 import { RouteStory } from './RouteStory';
+import { scrollPreview } from './scrollPreview';
 import { productTour } from './productTour';
 
 type RequestFormState = {
@@ -1316,7 +1317,9 @@ function PlannerPreview() {
       <figcaption><strong>Route planning workspace</strong><span>Sample fleet · Select to enlarge</span></figcaption>
       <Dialog open={expanded} onClose={() => setExpanded(false)} fullWidth maxWidth="lg" aria-labelledby="planner-preview-title">
         <DialogTitle id="planner-preview-title">Route planning preview</DialogTitle>
-        <DialogContent dividers tabIndex={0} role="region" aria-label="Scrollable route planning screenshot"><img className="buyer-expanded-image" src="/marketing/fleet-plan-workspace.png" alt={description} /></DialogContent>
+        <DialogContent dividers tabIndex={0} role="region" aria-label="Scrollable route planning screenshot" onKeyDown={scrollPreview}>
+          <img className="buyer-expanded-image" src="/marketing/fleet-plan-workspace.png" alt={description} />
+        </DialogContent>
         <Typography sx={{ mx: 3, mt: 1, fontSize: 14 }}>Scroll within the preview to inspect the full workspace.</Typography>
         <Button onClick={() => setExpanded(false)} sx={{ alignSelf: 'flex-end', m: 1 }}>Close preview</Button>
       </Dialog>

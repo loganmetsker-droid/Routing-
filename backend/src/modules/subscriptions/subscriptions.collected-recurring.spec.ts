@@ -72,6 +72,46 @@ function fixture(overrides: {
 }
 
 describe('staff collected recurring Stripe reconciliation', () => {
+  const since = asOf.getTime() / 1000 - 30 * 86400;
+  it('cannot use a single 10800-cent capture to back two 10800-cent invoices', async () => {
+    const { service, stripe } = fixture();
+    const other = { ...payment, id: 'inpay_2', invoice: 'in_2' };
+    stripe.invoicePayments.list.mockImplementation(async ({ invoice }) => ({
+      data: invoice ? [invoice === 'in_1' ? payment : other] : [payment, other], has_more: false,
+    }));
+    (stripe.invoices.retrieve as any).mockImplementation(async (id: string) => ({ ...invoice, id }));
+    (stripe.invoices.listLineItems as any).mockImplementation(async (id: string) => ({
+      data: [{ ...line, invoice: id, id: 'il_' + id }], has_more: false,
+    }));
+    expect(await service.getStaffCollectedRecurring(asOf, 'operator-1')).toMatchObject({ state: 'unavailable' });
+  });
+  it('requires agreement between the paid-at on global and invoice payment records', async () => {
+    const { service } = fixture({ payment: { status_transitions: { paid_at: since - 1 } }, globalPayments: [payment] });
+    expect(await service.getStaffCollectedRecurring(asOf, 'operator-1')).toMatchObject({ state: 'unavailable' });
+  });
+  it('requires agreement on the underlying payment reference', async () => {
+    const { service } = fixture({
+      globalPayments: [{ ...payment, payment: { type: 'payment_intent', payment_intent: 'pi_other' } }],
+    });
+    expect(await service.getStaffCollectedRecurring(asOf, 'operator-1')).toMatchObject({ state: 'unavailable' });
+  });
+  it.each(['line', 'charge refunds', 'invoice payments'])('requires explicit pagination completeness on %s', async key => {
+    const { service, stripe } = fixture();
+    if (key === 'line') stripe.invoices.listLineItems.mockResolvedValueOnce({ data: [line] } as any);
+    if (key === 'charge refunds') stripe.refunds.list
+      .mockResolvedValueOnce({ has_more: false, data: [] }).mockResolvedValueOnce({ data: [] } as any);
+    if (key === 'invoice payments') stripe.invoicePayments.list
+      .mockResolvedValueOnce({ has_more: false, data: [payment] }).mockResolvedValueOnce({ data: [payment] } as any);
+    expect(await service.getStaffCollectedRecurring(asOf, 'operator-1')).toMatchObject({ state: 'unavailable' });
+  });
+
+  it('rejects conflicting scoped refund amounts even for the same refund ID', async () => {
+    const refund = { id: 're_1', charge: 'ch_1', payment_intent: 'pi_1', status: 'succeeded',
+      amount: 10_800, currency: 'usd', created: paidAt + 3600 };
+    const { service } = fixture({ charge: { amount_refunded: 10_800, refunded: true },
+      globalRefunds: [refund], chargeRefunds: [{ ...refund, amount: 500 }] });
+    expect(await service.getStaffCollectedRecurring(asOf, 'operator-1')).toMatchObject({ state: 'unavailable' });
+  });
   it('does not query Stripe when disabled', async () => {
     const { service, stripe } = fixture({ enabled: false });
     await expect(service.getStaffCollectedRecurring(asOf, 'operator-1')).resolves.toMatchObject({

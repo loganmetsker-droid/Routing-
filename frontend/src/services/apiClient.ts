@@ -88,7 +88,11 @@ export async function apiFetchResponse(
   path: string,
   init: RequestInit = {},
 ): Promise<Response> {
-  const timeoutMs = Number(import.meta.env.VITE_API_TIMEOUT_MS || 12000);
+  // The solver can spend 20 seconds building a road matrix and searching.
+  // Allow bounded time for the API to persist the result, only on solve requests.
+  const isPlanSolve = init.method?.toUpperCase() === 'POST' &&
+    /^\/api\/route-plans\/(?:generate-draft|[^/?#]+\/reoptimize)$/.test(path);
+  const timeoutMs = isPlanSolve ? 30_000 : Number(import.meta.env.VITE_API_TIMEOUT_MS || 12000);
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(),
@@ -107,6 +111,9 @@ export async function apiFetchResponse(
   } catch (error: unknown) {
     clearTimeout(timer);
     if (error instanceof Error && error.name === 'AbortError') {
+      if (isPlanSolve) {
+        throw new ApiError('The planner did not respond in time. Reload the plan to check whether it was saved before optimizing again.', 408);
+      }
       throw new ApiError('Request timed out. Backend may be unavailable.', 408);
     }
     throw new ApiError(

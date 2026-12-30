@@ -27,6 +27,23 @@ describe('RequestThrottlerGuard context adapter', () => {
     } finally { storage.onApplicationShutdown(); }
   });
 
+  it('throttles socket events by handshake address, independent of event fields', async () => {
+    const storage = new ThrottlerStorageService();
+    const guard = new RequestThrottlerGuard([{ ttl: 60_000, limit: 1 }], storage, new Reflector());
+    await guard.onModuleInit();
+    const context = (address: string, ip: string) => {
+      const ctx = new ExecutionContextHost([{ handshake: { address, headers: {} } }, { ip }],
+        SyntheticController, SyntheticController.prototype.read);
+      ctx.setType('ws');
+      return ctx;
+    };
+    try {
+      await expect(guard.canActivate(context('127.0.0.1', 'one'))).resolves.toBe(true);
+      await expect(guard.canActivate(context('127.0.0.1', 'two'))).rejects.toMatchObject({ status: 429 });
+      await expect(guard.canActivate(context('127.0.0.2', 'two'))).resolves.toBe(true);
+    } finally { storage.onApplicationShutdown(); }
+  });
+
   it('retains explicit SkipThrottle metadata for existing public health endpoints', async () => {
     class HealthController { health() {} }
     SkipThrottle()(HealthController.prototype, 'health', Object.getOwnPropertyDescriptor(HealthController.prototype, 'health')!);

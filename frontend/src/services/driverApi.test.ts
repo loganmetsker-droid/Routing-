@@ -14,6 +14,13 @@ function read(data: unknown) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('real driver manifest', () => {
+  it('preserves reported starts separately from scheduled starts without inventing them', async () => {
+    const actualStart = '2026-12-21T05:35:00Z';
+    const { routes } = await read({ driver, items: [{ ...assignment, routeRun: { ...run, actualStart } }] });
+    expect(routes[0].routeRun).toMatchObject({ actualStart, plannedStart: null });
+    expect((await read({ driver, items: [assignment] })).routes[0].routeRun.actualStart).toBeNull();
+  });
+
   it('shows exactly the real assigned route and next stop from the canonical list or the older named list', async () => {
     for (const rows of [{ items: [{ ...assignment, nextStop: pending }], total: 1 }, { routes: [assignment] }]) {
       const manifest = await read({ driver, ...rows });

@@ -127,3 +127,45 @@ test('malformed non-boolean capabilities never enable password or WorkOS sign-in
   await expect(page.getByTestId('login-form')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Continue with WorkOS' })).toHaveCount(0);
 });
+
+test('the customer login returns to the public site without forwarding private navigation context', async ({ browser, baseURL }) => {
+  const local = new URL(baseURL!);
+  expect(local.hostname).toBe('127.0.0.1');
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  try {
+    const marketingRequests: Array<{ url: string; referer?: string }> = [];
+    await context.route('**/*', async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin === 'https://trytrovan.com' && request.isNavigationRequest()) {
+        marketingRequests.push({ url: request.url(), referer: request.headers().referer });
+        return route.fulfill({ contentType: 'text/html', body: '<h1>Public website fixture</h1>' });
+      }
+      if (url.origin !== 'https://app.trytrovan.com') return route.abort();
+      if (url.pathname === '/api/auth/config') return route.fulfill({ json: authConfig() });
+      if (url.pathname.startsWith('/api/')) return route.abort();
+      const response = await route.fetch({ url: new URL(url.pathname, local).href, maxRedirects: 0 });
+      return route.fulfill({ response });
+    });
+    const page = await context.newPage();
+    const login = 'https://app.trytrovan.com/login?auth=live&fixture=private#secret-fixture';
+    await page.goto(login);
+    const back = page.getByRole('link', { name: 'Back to website' });
+    await expect(back).toBeVisible();
+    await expect(back).toHaveAttribute('href', 'https://trytrovan.com/');
+    await page.keyboard.press('Tab');
+    await expect(back).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL('https://trytrovan.com/');
+    await expect(page.getByRole('heading', { name: 'Public website fixture' })).toBeVisible();
+    expect(marketingRequests).toEqual([{ url: 'https://trytrovan.com/', referer: undefined }]);
+    await page.goBack();
+    await expect(page).toHaveURL(login);
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+    await back.click();
+    await expect(page.getByRole('heading', { name: 'Public website fixture' })).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});

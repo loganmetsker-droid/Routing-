@@ -28,6 +28,7 @@ import {
 import type { TrainingModule, TrainingProgress } from '@shared/contracts';
 import { currentTrainingChapter } from '@shared/contracts';
 import { useGuideVideoTarget } from '../services/useGuideVideoTarget';
+import { publicSiteHref } from '../services/publicSiteLinks';
 import { Link as RouterLink, useParams } from '../router';
 import { PageHeader } from '../components/PageHeader';
 import { SurfacePanel } from '../components/SurfacePanel';
@@ -138,7 +139,7 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
           <SurfacePanel variant="panel" padding={1.6}>
             <Stack spacing={1.2}>
               <Box>
-                <Typography variant="overline" color="text.secondary">Launch readiness</Typography>
+                <Typography variant="overline" color="text.secondary">Implementation progress</Typography>
                 {percent !== null && <Typography variant="h4" sx={{ fontWeight: 600 }}>{percent}%</Typography>}
               </Box>
               {readinessQuery.isError ? (
@@ -147,9 +148,12 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
                 </Alert>
               ) : (
                 <>
-                  <LinearProgress aria-label="Training and workspace readiness" variant={readiness ? 'determinate' : 'indeterminate'} value={percent ?? 0} sx={{ height: 8, borderRadius: 99 }} />
+                  <LinearProgress aria-label="Training and workspace activity" variant={readiness ? 'determinate' : 'indeterminate'} value={percent ?? 0} sx={{ height: 8, borderRadius: 99 }} />
                   <Typography variant="body2" color="text.secondary">
-                    {readiness ? `${readiness.completedSteps} of ${readiness.totalSteps} training and workspace steps complete.` : 'Checking persisted readiness evidence…'}
+                    {readiness ? `${readiness.completedSteps} of ${readiness.totalSteps} training and workspace steps recorded.` : 'Checking training and workspace activity…'}
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    These activities may come from different route days. They do not verify one end-to-end rehearsal or approve launch.
                   </Typography>
                 </>
               )}
@@ -157,12 +161,12 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
                 <Alert
                   severity="success"
                   action={
-                    <Button component="a" href="/support" color="inherit" size="small">
+                    <Button component="a" href={publicSiteHref(window.location.hostname, '/support')} referrerPolicy="no-referrer" color="inherit" size="small">
                       Request review
                     </Button>
                   }
                 >
-                  Ready to schedule the included 30-minute launch review.
+                  You can request the included 30-minute review. Bring one route's road-network plan, start, stop outcomes and required proof for verification.
                 </Alert>
               ) : readiness?.nextAction ? (
                 <Button component={RouterLink} to={readiness.nextAction.href} variant="contained" endIcon={<ArrowForwardOutlined />}>
@@ -206,7 +210,7 @@ function AcademyOverview({ modules, progress }: { modules: TrainingModule[]; pro
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.65 }}>
               Academy, docket, best-effort support, and one readiness review are included. Data cleanup, custom integrations, onsite work, and live team training are separately scoped.
             </Typography>
-            <Button component="a" href="/support" target="_blank" rel="noreferrer" endIcon={<OpenInNewOutlined />} sx={{ mt: 1, px: 0 }}>
+            <Button component="a" href={publicSiteHref(window.location.hostname, '/support')} target="_blank" rel="noreferrer" endIcon={<OpenInNewOutlined />} sx={{ mt: 1, px: 0 }}>
               Open support hub
             </Button>
           </SurfacePanel>
@@ -279,7 +283,13 @@ function AcademyLesson({ module, progress }: { module: TrainingModule; progress?
               <Button component="a" href="#training-video" variant="contained" startIcon={<PlayCircleOutline />}>Watch the chaptered video</Button>
               <Button component={RouterLink} to={`/academy/guide#guide-${module.videoChapters[0]?.procedureIds[0] || ''}`} variant="outlined" startIcon={<MenuBookOutlined />}>Follow the written steps</Button>
             </Stack>
-            <Typography variant="body2" color="text.secondary" sx={{ mt: 0.8 }}>Both formats cover the same workflow and lead to the same “Do this now” evidence.</Typography>
+            {module.key === 'route-operations' || module.key === 'driver-quick-start' ? (
+              <Alert severity="info" sx={{ mt: 1 }}>
+                Use the written steps for current cargo confirmation, signature decisions, route start and proof. The video is an overview.
+              </Alert>
+            ) : (
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.8 }}>Both formats cover the same workflow and lead to the same “Do this now” evidence.</Typography>
+            )}
           </SurfacePanel>
           <SurfacePanel variant="panel" padding={0} sx={{ overflow: 'hidden', bgcolor: trovanColors.black[950] }}>
             <Box

@@ -53,28 +53,28 @@ describe.skipIf(!url)('WorkOS durable revocation with real PostgreSQL', () => {
   }
   it('revokes the copied token, preserves another session and handles concurrent duplicates', async () => {
     const own = await identity(); const other = await identity();
-    expect(await strategy.validate(own.payload)).toMatchObject({ roles: ['VIEWER'] });
+    expect(await strategy.validate({}, own.payload)).toMatchObject({ roles: ['VIEWER'] });
     await Promise.all([event('session.revoked', own.session.providerSessionId), event('session.revoked', own.session.providerSessionId)]);
-    await expect(strategy.validate(own.payload)).rejects.toThrow('expired');
-    expect(await strategy.validate(other.payload)).toMatchObject({ userId: other.user.id });
+    await expect(strategy.validate({}, own.payload)).rejects.toThrow('expired');
+    expect(await strategy.validate({}, other.payload)).toMatchObject({ userId: other.user.id });
     expect(await db.getRepository(Revocation).countBy({ kind: 'session', subjectId: own.session.providerSessionId })).toBe(1);
   });
   it('rejects a revoked staff-application session on a fresh database connection', async () => {
     const staff = await identity('OWNER');
     const staffPayload = { ...staff.payload, authAudience: 'staff' };
-    expect(await strategy.validate(staffPayload)).toMatchObject({ userId: staff.user.id, authAudience: 'staff', roles: ['OWNER'] });
+    expect(await strategy.validate({}, staffPayload)).toMatchObject({ userId: staff.user.id, authAudience: 'staff', roles: ['OWNER'] });
 
     await expect(event('session.revoked', staff.session.providerSessionId, new Date(), 'client_unknown')).rejects.toThrow('Unexpected WorkOS client');
-    expect(await strategy.validate(staffPayload)).toMatchObject({ userId: staff.user.id });
+    expect(await strategy.validate({}, staffPayload)).toMatchObject({ userId: staff.user.id });
     expect(await db.getRepository(Revocation).countBy({ kind: 'session', subjectId: staff.session.providerSessionId })).toBe(0);
 
     await event('session.revoked', staff.session.providerSessionId, new Date(), 'client_staff');
-    await expect(strategy.validate(staffPayload)).rejects.toThrow('expired');
+    await expect(strategy.validate({}, staffPayload)).rejects.toThrow('expired');
     const connection = new DataSource({ type: 'postgres', url, schema, extra, entities: [Session, User, Membership, Revocation, Access] });
     await connection.initialize();
     try {
       const freshStrategy = Object.assign(Object.create(Object.getPrototypeOf(strategy)), { authSessions: connection.getRepository(Session) });
-      await expect(freshStrategy.validate(staffPayload)).rejects.toThrow('expired');
+      await expect(freshStrategy.validate({}, staffPayload)).rejects.toThrow('expired');
     } finally { await connection.destroy(); }
   });
   it('a persisted deny survives a later session insert and a fresh database connection', async () => {
@@ -85,14 +85,14 @@ describe.skipIf(!url)('WorkOS durable revocation with real PostgreSQL', () => {
     await connection.initialize();
     try {
       const freshStrategy = Object.assign(Object.create(Object.getPrototypeOf(strategy)), { authSessions: connection.getRepository(Session) });
-      await expect(freshStrategy.validate(f.payload)).rejects.toThrow('expired');
+      await expect(freshStrategy.validate({}, f.payload)).rejects.toThrow('expired');
     } finally { await connection.destroy(); }
   });
   it('deleted provider users stay denied after older creation events without changing local roles', async () => {
     const f = await identity();
     await event('user.deleted', f.user.externalId);
     await event('user.created', f.user.externalId, new Date(Date.now() - 60000));
-    await expect(strategy.validate(f.payload)).rejects.toThrow();
+    await expect(strategy.validate({}, f.payload)).rejects.toThrow();
     expect((await db.getRepository(User).findOneByOrFail({ id: f.user.id })).isActive).toBe(false);
     expect((await db.getRepository(Membership).findOneByOrFail({ userId: f.user.id })).roles).toEqual(['VIEWER']);
   });

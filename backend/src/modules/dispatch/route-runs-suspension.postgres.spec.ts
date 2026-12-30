@@ -1507,6 +1507,28 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     } finally { await fresh.destroy(); }
   });
 
+  it.each(['SERVICED', 'SKIPPED', 'FAILED', 'RESCHEDULED'])(
+    'rejects new proof and decisions on %s stops even without an action ID', async status => {
+      const f = await stopFixture();
+      await db.getRepository(RouteRunStop).update(f.stop.id, { status });
+      const saveProofFile = vi.fn();
+      Object.assign(f.service, { proofStorage: { saveProofFile, planProofFile: () => ({ metadata: {} }) } });
+      await expect(f.service.addProof(f.stop.id, {
+        type: 'SIGNATURE', uri: 'inline-signature', metadata: { signerName: 'Synthetic recipient',
+          strokes: [[{ x: 0.1, y: 0.2 }, { x: 0.2, y: 0.3 }]] },
+      }, f.actor)).rejects.toThrow('Stop is no longer active');
+      await expect(f.service.addProofFile(f.stop.id, { type: 'DOCUMENT' }, {
+        originalname: 'receipt.pdf', mimetype: 'application/pdf', buffer: Buffer.from('%PDF-1.7\nsynthetic proof'),
+      }, f.actor)).rejects.toThrow('Stop is no longer active');
+      await expect(f.service.recordProofDecision(f.stop.id, {
+        type: 'BOL', required: false, reason: 'No longer needed',
+      }, f.actor)).rejects.toThrow('Stop is no longer active');
+      expect(saveProofFile).not.toHaveBeenCalled();
+      expect(await db.getRepository(ProofArtifact).countBy({ routeRunStopId: f.stop.id })).toBe(0);
+      expect(await db.getRepository(StopEvent).countBy({ routeRunStopId: f.stop.id })).toBe(0);
+    },
+  );
+
   it('persists active signature, document, and decision proof with scoped events', async () => {
     const f = await stopFixture();
     const stored = {
@@ -1791,7 +1813,7 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
         return route;
       };
       const action = kind === 'read receipt'
-        ? f.service.markRouteMessagesRead(f.route.id, f.actor)
+        ? f.service.markRouteMessagesRead(f.route.id, [message.id], f.actor)
         : f.service.resolveException(exception.id, f.actor, 'RESOLVED');
       await reachedPrecheck;
       const writer = db.createQueryRunner();
@@ -1841,7 +1863,7 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
     await db.getRepository(Access).save({
       organizationId: f.organization.id, status: 'suspended', version: 1,
     });
-    await expect(f.service.markRouteMessagesRead(f.route.id, f.actor))
+    await expect(f.service.markRouteMessagesRead(f.route.id, [message.id], f.actor))
       .rejects.toThrow('Customer service is unavailable');
     await expect(f.service.resolveException(exception.id, f.actor, 'RESOLVED'))
       .rejects.toThrow('Customer service is unavailable');
@@ -1864,7 +1886,18 @@ describe.skipIf(!url)('route-run service-off boundary with isolated PostgreSQL',
       organizationId: f.organization.id, routeId: f.route.id,
       senderRole: 'DRIVER', body: 'Synthetic driver reply',
     });
-    await expect(f.service.markRouteMessagesRead(f.route.id, f.actor))
+    const later = await db.getRepository(RouteRunMessage).save({
+      organizationId: f.organization.id, routeId: f.route.id, senderRole: 'DRIVER', body: 'Arrived after render',
+    });
+    const mark = () => f.service.markRouteMessagesRead(f.route.id, [driverMessage.id, driverMessage.id], f.actor);
+    await expect(mark()).resolves.toMatchObject({ unreadCount: 1 });
+    const receipts = db.getRepository(RouteRunMessage);
+    const first = (await receipts.findOneByOrFail({ id: driverMessage.id })).readByDispatchAt;
+    expect(first).toBeInstanceOf(Date);
+    await expect(mark()).resolves.toMatchObject({ unreadCount: 1 });
+    expect((await receipts.findOneByOrFail({ id: driverMessage.id })).readByDispatchAt).toEqual(first);
+    expect((await receipts.findOneByOrFail({ id: later.id })).readByDispatchAt).toBeNull();
+    await expect(f.service.markRouteMessagesRead(f.route.id, [later.id], f.actor))
       .resolves.toMatchObject({ unreadCount: 0 });
     const opened = await f.service.createException({
       routeId: f.route.id, routeRunStopId: f.stop.id,

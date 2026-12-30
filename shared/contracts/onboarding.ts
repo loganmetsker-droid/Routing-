@@ -264,7 +264,7 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
     task: {
       label: 'Import the pilot route day',
       href: '/jobs?import=true',
-      completionHint: 'Import the docket CSV, resolve location blockers, optimize, publish, dispatch, and capture proof.',
+      completionHint: 'Import the CSV, verify locations, loads and signature choices, then solve, publish and send. Confirm the route started and check the saved proof.',
     },
     article: [
       {
@@ -273,6 +273,7 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
         steps: [
           'Import one representative route day rather than the entire operating history.',
           'Fix missing or ambiguous addresses before optimization.',
+          'Confirm measured cargo, reviewed pallet groups, or an approved fleet profile on each job, then save explicit signature decisions for its stops. Reopen the saved record before solving.',
           'Review capacity, appointment, equipment, driver, and access blockers.',
           'Keep access codes and private instructions out of support messages.',
         ],
@@ -283,7 +284,7 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
       },
       {
         heading: 'Run and prove the day',
-        body: 'Assign the trained pilot driver, publish and dispatch, follow status and exceptions, then confirm a persisted proof artifact in Proof of Delivery.',
+        body: 'Assign the trained driver and send the published route. Confirm the separate actual start before execution. If proof fails, reconcile the stop and retry with a supported file; do not record a failed delivery as serviced. Sign in again as dispatch and confirm the outcome and required proof on the same stop.',
       },
     ],
     knowledgeCheck: {
@@ -302,6 +303,28 @@ export const trovanTrainingCatalog: readonly TrainingModule[] = [
           options: ['A provider-backed route with blockers resolved', 'A simulated preview route', 'A straight-line fallback route'],
           correctOption: 0,
           explanation: 'The hosted pilot requires provider-backed road-network routing and resolved blockers.',
+        },
+        {
+          id: 'confirm-job-load',
+          prompt: 'You verified that an approved fleet profile matches the load. What comes next?',
+          options: [
+            'Assume the profile applies to every imported job',
+            'Wait for the driver to confirm the weight after dispatch',
+            'Confirm the matching profile on this job and reopen it to check the load',
+          ],
+          correctOption: 2,
+          explanation: 'A profile does not confirm a job on its own. Check the saved quantities. If no approved profile fits, enter and verify the measured cargo.',
+        },
+        {
+          id: 'correct-stop-signature',
+          prompt: 'The delivery now requires a signature. What do you do with the draft you already solved?',
+          options: [
+            'Send the existing draft and tell the driver',
+            'Save each stop’s decision, reopen the job, then solve again',
+            'Leave the signature choice blank until arrival',
+          ],
+          correctOption: 1,
+          explanation: 'A blank signature choice is not a waiver. Verify Required or Not required for each applicable stop, then review a new solve before publishing.',
         },
       ],
     },

@@ -1,3 +1,4 @@
+import { useVisibleReceipts } from '../features/dispatch/useVisibleReceipts';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Add, ChevronLeft, ExpandMore } from '@mui/icons-material';
@@ -291,6 +292,7 @@ export default function RouteRunDetailPage() {
   };
   const routeMessages: RouteRunMessageRecord[] =
     routeMessagesQuery.data?.messages || detail?.messages || [];
+  const receiptList = useVisibleReceipts<HTMLUListElement>(id, routeMessages, 'DISPATCH');
 
   const eventsByStop = useMemo(() => {
     const events = detail?.stopEvents || [];
@@ -746,7 +748,7 @@ export default function RouteRunDetailPage() {
             ) : routeMessagesQuery.isLoading ? (
               <Typography role="status" variant="body2">Loading messages…</Typography>
             ) : null}
-            <List disablePadding>
+            <List ref={receiptList} disablePadding>
               {routeMessages.map((message) => (
                 <ListItem
                   key={message.id}
@@ -763,7 +765,7 @@ export default function RouteRunDetailPage() {
                         ? 'Driver'
                         : 'Dispatch'
                     }
-                    secondary={`${formatWhen(message.createdAt)}\n${message.body}`}
+                    secondary={<span data-receipt-id={message.id}>{formatWhen(message.createdAt)}{'\n'}{message.body}</span>}
                     secondaryTypographyProps={{ sx: { whiteSpace: 'pre-line' } }}
                   />
                   <Chip

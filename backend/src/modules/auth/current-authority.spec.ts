@@ -10,15 +10,30 @@ describe('current local authority', () => {
     const manager: any = { getRepository: (entity: any) => ({ findOne: vi.fn(async () => entity === AppUser ? user : entity.name === 'OrganizationMembership' ? membership : null) }) };
     return { user, membership, manager };
   }
+  it('checks authority without touching lastSeenAt on passive probes and refuses revoked sessions', async () => {
+    const f = fixture();
+    const session = { id: 's', organizationId: 'o' };
+    const authSessions = { manager: f.manager, findOne: vi.fn().mockResolvedValue(session), update: vi.fn() };
+    const strategy = Object.assign(Object.create(JwtStrategy.prototype), { authSessions });
+    const req = { method: 'GET', route: { path: '/api/auth/session-status' } };
+    const payload = { sub: 'u', sid: 's', organizationId: 'o', email: 'user@example.test' };
+    await expect(strategy.validate(req, payload)).resolves.toMatchObject({ sessionId: 's' });
+    f.user.isActive = false;
+    await expect(strategy.validate(req, payload)).rejects.toThrow('membership');
+    f.user.isActive = true;
+    authSessions.findOne.mockResolvedValueOnce(session).mockResolvedValueOnce(null);
+    await expect(strategy.validate(req, payload)).rejects.toThrow('expired');
+    expect(authSessions.update).not.toHaveBeenCalled();
+  });
   it('uses downgraded local roles instead of stale administrator claims', async () => {
     const f = fixture();
     const strategy = Object.assign(Object.create(JwtStrategy.prototype), {
       configService: { get: () => 'true' },
       authSessions: { manager: f.manager, findOne: async () => ({ id: 's', organizationId: 'o' }), update: async () => ({ affected: 1 }) },
     });
-    expect(await strategy.validate({ sub: 'u', sid: 's', organizationId: 'o', email: 'old@example.test', roles: ['ADMIN'] })).toMatchObject({ roles: ['VIEWER'], email: f.user.email, membershipId: 'm' });
+    expect(await strategy.validate({}, { sub: 'u', sid: 's', organizationId: 'o', email: 'old@example.test', roles: ['ADMIN'] })).toMatchObject({ roles: ['VIEWER'], email: f.user.email, membershipId: 'm' });
     f.user.isActive = false;
-    await expect(strategy.validate({ sub: 'u', sid: 's', organizationId: 'o', email: 'old@example.test' })).rejects.toThrow('membership');
+    await expect(strategy.validate({}, { sub: 'u', sid: 's', organizationId: 'o', email: 'old@example.test' })).rejects.toThrow('membership');
   });
   it('rejects a staff-looking bearer when its stored session was issued by local password auth', async () => {
     const f = fixture();
@@ -29,7 +44,7 @@ describe('current local authority', () => {
         update: async () => ({ affected: 1 }),
       },
     });
-    await expect(strategy.validate({
+    await expect(strategy.validate({}, {
       sub: 'u', sid: 's', organizationId: 'o', email: 'staff@example.test',
       authProvider: 'workos', authAudience: 'staff',
     })).rejects.toThrow('provider mismatch');
@@ -70,9 +85,9 @@ describe('current local authority', () => {
     const service = Object.assign(Object.create(AuthService.prototype), { authSessions: repository });
     const strategy = Object.assign(Object.create(JwtStrategy.prototype), { configService: { get: () => 'false' }, authSessions: repository });
     const payload = { sub: 'u', sid: 's', organizationId: 'o', email: 'user@example.test' };
-    await expect(strategy.validate(payload)).resolves.toMatchObject({ userId: 'u' });
+    await expect(strategy.validate({}, payload)).resolves.toMatchObject({ userId: 'u' });
     await service.getLogoutUrl('s', 'u');
-    await expect(strategy.validate(payload)).rejects.toThrow('expired');
+    await expect(strategy.validate({}, payload)).rejects.toThrow('expired');
     await expect(service.getLogoutUrl('s', 'u')).resolves.toBeNull();
   });
 });

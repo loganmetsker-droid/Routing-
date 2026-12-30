@@ -1,6 +1,37 @@
 import { expect, test } from '@playwright/test';
 import { preparePreviewSession } from './helpers/preview-session';
 
+test('changing basemaps while a zoom frame is pending leaves the next map usable', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await preparePreviewSession(page, { role: 'dispatcher' });
+  await page.route(/https:\/\/[^/]*(?:arcgis\.com|arcgisonline\.com)\//, route => route.abort());
+  await page.goto('/fleet-map?dataMode=preview');
+  const map = page.locator('.leaflet-container');
+  const canvas = map.locator('.leaflet-gl-layer canvas');
+  await expect(canvas).toBeVisible();
+  const dusk = page.getByRole('button', { name: 'Dusk', exact: true });
+  // Dispatch in one turn so React replaces the layer before the next frame.
+  await dusk.evaluate(button => {
+    const proxy = document.querySelector('.leaflet-proxy');
+    if (!proxy) throw new Error('Missing Leaflet zoom proxy');
+    const end = 'webkitTransition' in document.documentElement.style ? 'webkitTransitionEnd' : 'transitionend';
+    proxy.dispatchEvent(new TransitionEvent(end, { propertyName: 'transform' }));
+    button.click();
+  });
+  await expect(map).toHaveAttribute('data-basemap-appearance', 'streets');
+  await expect(canvas).toBeVisible();
+  const initialWidth = (await canvas.boundingBox())!.width;
+  await page.setViewportSize({ width: 898, height: 850 });
+  await expect.poll(async () => (await canvas.boundingBox())!.width).toBeLessThan(initialWidth - 100);
+  const marker = map.locator('.custom-vehicle-marker').first();
+  const before = (await marker.boundingBox())!.x;
+  await map.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(async () => Math.abs((await marker.boundingBox())!.x - before)).toBeGreaterThan(20);
+  expect(errors).toEqual([]);
+});
+
 test('desk opens two independent authenticated fleet monitors without sharing its opener', async ({ page, context }) => {
   await preparePreviewSession(page, { role: 'dispatcher' });
   await page.goto('/dispatch?dataMode=preview');
@@ -83,6 +114,63 @@ test('monitor hides private data on denied recheck and retries without displayin
   await other.evaluate(() => localStorage.removeItem('authToken'));
   await expect(page.locator('.leaflet-container')).toHaveCount(0);
   await expect(page.getByRole('option', { name: 'MONITOR-TEST' })).toHaveCount(0);
+});
+
+test('denied desk cannot request route messages or steer a following monitor; keyboard retry restores both', async ({ page, context }) => {
+  const routeId = 'route-scope-1';
+  const monitor = await context.newPage();
+  for (const tab of [page, monitor]) {
+    await preparePreviewSession(tab, { role: 'dispatcher', authToken: 'synthetic-fleet-scope' });
+    await tab.route(/arcgisonline\.com|arcgis\.com/, route => route.abort());
+  }
+  let denied = true;
+  let onBoard = true;
+  const reads: boolean[] = [];
+  const feeds = {
+    '/api/auth/me': { user: { id: 'desk', organizationId: 'test-org', sessionId: 'test-session', role: 'DISPATCHER' } },
+    '/api/dispatch/routes': { routes: [{ id: routeId, status: 'planned', jobIds: [] }] },
+    '/api/jobs': { jobs: [] }, '/api/drivers': { drivers: [] }, '/api/vehicles': { vehicles: [] },
+    '/api/tracking/overview': { vehicles: [] },
+  };
+  for (const [path, json] of Object.entries(feeds)) await context.route('**' + path, route => route.fulfill({ json }));
+  await page.route('**/api/drivers', route => denied
+    ? route.fulfill({ status: 403, json: { message: 'Denied' } })
+    : route.fulfill({ json: { drivers: [] } }));
+  await page.route('**/api/dispatch/board', route => route.fulfill({ json: {
+    routeRuns: onBoard ? [{ id: routeId, status: 'assigned' }] : [], routeRunStops: [], exceptions: [],
+  } }));
+  await page.route('**/api/route-runs/*/messages', route => {
+    reads.push(denied);
+    return route.fulfill({ json: { messages: [], unreadCount: 0 } });
+  });
+  await monitor.goto('/fleet-map?dataMode=live');
+  const follow = monitor.getByRole('checkbox', { name: 'Follow Dispatch selection' });
+  const scope = monitor.getByLabel('Map scope');
+  await expect(scope.locator('option')).toHaveCount(2);
+  await follow.check();
+  await page.clock.install();
+  await page.goto('/dispatch?dataMode=live');
+  await expect(page.getByRole('heading', { name: 'Dispatch access unavailable' })).toBeVisible();
+  await expect(page.getByTestId('dispatch-board-page')).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Affected sources: Drivers');
+  await expect.soft(scope).toHaveValue('');
+  expect.soft(reads).toEqual([]);
+
+  denied = false;
+  await page.getByRole('button', { name: 'Retry dispatch data' }).press('Enter');
+  await expect(page.getByTestId('dispatch-route-card-' + routeId)).toBeVisible();
+  await expect(scope).toHaveValue('route:' + routeId);
+  await expect.poll(() => reads).toEqual([false]);
+
+  // A route may still exist in the monitor's own snapshot after leaving the desk.
+  onBoard = false;
+  await page.clock.fastForward(31_000);
+  await expect(page.getByTestId('dispatch-route-card-' + routeId)).toHaveCount(0);
+  await scope.selectOption('');
+  await expect(follow).not.toBeChecked();
+  await follow.check();
+  await expect(follow).toBeChecked();
+  await expect(scope).toHaveValue('');
 });
 
 test('a driver-only session never loads the fleet monitor', async ({ page }) => {

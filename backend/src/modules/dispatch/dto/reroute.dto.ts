@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsIn, IsOptional, IsString, IsUUID, MinLength } from 'class-validator';
+import { IsIn, IsOptional, IsString, IsUUID, Matches, MinLength } from 'class-validator';
 import {
   RerouteAction,
   RerouteExceptionCategory,
@@ -37,6 +37,7 @@ export class RequestRerouteDto {
   @ApiProperty({ description: 'Operator rationale for reroute request' })
   @IsString()
   @MinLength(3)
+  @Matches(/\S/, { message: 'reason must not be blank' })
   reason: string;
 
   @ApiPropertyOptional({ description: 'Operator/request context identifier' })

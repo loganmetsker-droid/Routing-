@@ -177,7 +177,13 @@ export default function StaffPilotTermsControls({ organizationId, organizationNa
       </Stack>
     </Box>}
     <Dialog open={Boolean(draft)} onClose={(_event, reason) => { if (reason !== 'backdropClick') dismiss(); }}
-      TransitionProps={{ onEntered: () => timeField.current?.focus() }}
+      TransitionProps={{ onEntered: () => {
+        // The focus trap may land on the dialog itself. Do not pull a user
+        // back to the first input if they already moved during the animation.
+        const input = timeField.current;
+        const active = input?.ownerDocument.activeElement;
+        if (input && (!active || active.contains(input))) input.focus();
+      } }}
       aria-labelledby={titleId} disableEscapeKeyDown={working === 'save'} fullWidth maxWidth="sm">
       <DialogTitle id={titleId}>{terminating ? 'Record signed termination' : 'Record signed terms'}</DialogTitle>
       <DialogContent dividers>

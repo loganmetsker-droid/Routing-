@@ -109,7 +109,7 @@ export type DispatchVersionResponse = {
 export type RouteRunsBoardResponse = {
   ok: true;
   routes: Route[];
-  routeRunStops: RouteRunStop[];
+  routeRunStops: PresentedRouteRunStop[];
   exceptions: DispatchException[];
   dispatchReadiness?: Record<string, DispatchReadiness>;
 };

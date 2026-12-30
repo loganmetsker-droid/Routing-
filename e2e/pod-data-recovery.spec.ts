@@ -7,7 +7,7 @@ const board = {
   exceptions: [], dispatchReadiness: {},
 };
 const feeds = {
-  'Proof queue': { path: '/api/dispatch/board', body: board },
+  'Proof queue': { path: '/api/dispatch/board?proofStatus=true', body: board },
   Drivers: { path: '/api/drivers', body: { drivers: [{ id: 'proof-driver', firstName: 'Proof', lastName: 'Driver', status: 'ACTIVE' }] } },
   Vehicles: { path: '/api/vehicles', body: { vehicles: [{ id: 'proof-vehicle', make: 'Proof', model: 'Van', status: 'AVAILABLE' }] } },
 };

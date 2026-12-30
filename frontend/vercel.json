@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "review/fleet-recovery-ba02330": false,
       "review/staff-rehearsal-9a60d9b": false,
       "product/fleet-desk-refresh": false,
       "review/fleet-desk-paid": false,

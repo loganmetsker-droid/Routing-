@@ -20,6 +20,36 @@ async function setup(page: Page) {
   return statuses;
 }
 
+test('session recheck hides cached dispatch on outage and clears it on suspension', async ({ page, baseURL }) => {
+  test.skip(!baseURL || new URL(baseURL).hostname !== '127.0.0.1', 'Synthetic session on loopback only');
+  await setup(page);
+  let status = 503;
+  await page.route('**/api/auth/session-status', route => route.fulfill({ status }));
+  await page.goto('/dispatch?dataMode=live');
+  const board = page.getByTestId('dispatch-board-page');
+  await expect(board).toBeVisible();
+  const resume = () => page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    window.dispatchEvent(new PageTransitionEvent('pageshow'));
+  });
+  const unavailable = page.waitForResponse(r => r.url().endsWith('/api/auth/session-status') && r.status() === 503);
+  await resume();
+  await unavailable;
+  const cover = page.getByRole('dialog', { name: 'Workspace hidden' });
+  await expect(cover).toBeVisible();
+  await expect(board).toBeHidden();
+  await page.keyboard.press('Escape');
+  await expect(cover).toBeVisible();
+  status = 204;
+  await cover.getByRole('button', { name: 'Check access' }).press('Enter');
+  await expect(board).toBeVisible();
+  status = 401;
+  await resume();
+  await expect(page).toHaveURL(/\/login(?:\?|$)/);
+  await expect(board).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('authToken'))).toBeNull();
+});
+
 for (const name of Object.keys(feeds) as Feed[]) {
   test(`Dispatch does not treat failed ${name} as an empty operation`, async ({ page }) => {
     const statuses = await setup(page);

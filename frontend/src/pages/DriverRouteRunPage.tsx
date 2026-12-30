@@ -1,4 +1,6 @@
+import { useVisibleReceipts } from '../features/dispatch/useVisibleReceipts';
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -54,12 +56,14 @@ import {
   type RouteRunMessageRecord,
   type RouteRunStopRecord,
   useCreateRouteRunMessageMutation,
-  useMarkRouteRunMessagesReadMutation,
+
   useRouteRunDetailQuery,
   useRouteRunMessagesQuery,
   useRouteRunStopMutation,
 } from '../features/dispatch/api/routeRunsApi';
 import { appendSignaturePoint, isValidSignatureProofMetadata, parseSignatureStrokes, startSignatureStroke } from '../features/dispatch/signatureProof';
+import { proofFileAccept, proofFileHelp, proofFileSelectionError } from '../features/dispatch/proofUploadSelection';
+import { proofRetry, type ProofKind } from '../features/dispatch/proofRetry';
 import { sendDriverTelemetry } from '../services/trackingApi';
 import { fleetDesk } from '../theme/operationalTheme';
 
@@ -281,26 +285,47 @@ function SignatureCapture({
   );
 }
 
+// A refreshed route can advance while a drawer is open. Never present the
+// previous stop's draft for submission to the new one, even for one render.
+function useStopDraft(routeId: string, stopId: string | undefined, unavailable: boolean) {
+  const [draft, setDraft] = useState<{ routeId: string; stopId?: string; text: string } | null>(null);
+  const current = !unavailable && draft?.routeId === routeId && draft.stopId === stopId;
+  if (draft && !current) setDraft(null);
+
+  return [
+    current ? draft.text : '',
+    (text: string) => setDraft({ routeId, stopId, text }),
+    // A late success must not erase text typed since the request started.
+    () => setDraft(latest => latest === draft ? null : latest),
+  ] as const;
+}
+
 export default function DriverRouteRunPage() {
   const { id = '' } = useParams();
   const routeRunQuery = useRouteRunDetailQuery(id);
+  const [manualCheck, setManualCheck] = useState<{ id: string; at: number } | null>(null);
+  const refreshRoute = async () => {
+    setManualCheck(null);
+    const result = await routeRunQuery.refetch();
+    if (result.isSuccess && result.fetchStatus === 'idle' && result.data.routeRun.id === id) {
+      setManualCheck({ id, at: result.dataUpdatedAt });
+    }
+  };
   const messagesQuery = useRouteRunMessagesQuery(id);
   const organization = useCurrentOrganizationQuery();
   const { timeZone } = resolvePodTimezone(organization.data?.serviceTimezone);
   const { when: formatWhen } = useMemo(() => routeClock(timeZone), [timeZone]);
   const stopMutation = useRouteRunStopMutation();
   const createMessageMutation = useCreateRouteRunMessageMutation();
-  const markMessagesReadMutation = useMarkRouteRunMessagesReadMutation();
+
   const bolInputRef = useRef<HTMLInputElement | null>(null);
   const documentInputRef = useRef<HTMLInputElement | null>(null);
-  const [noteDraft, setNoteDraft] = useState('');
-  const [messageDraft, setMessageDraft] = useState('');
   const [signatureStop, setSignatureStop] = useState<RouteRunStopRecord | null>(null);
   const [messageDrawerOpen, setMessageDrawerOpen] = useState(false);
   const [detailsDrawerOpen, setDetailsDrawerOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [showAccessCode, setShowAccessCode] = useState(false);
+  const [revealedCode, setRevealedCode] = useState<{ routeId: string; stopId: string; code: string } | null>(null);
 
   const detail = routeRunQuery.data ?? null;
   const routeRun = detail?.routeRun ?? null;
@@ -323,6 +348,57 @@ export default function DriverRouteRunPage() {
     </Alert>
   );
   const nextStop = terminalRoute ? null : orderedStops.find((stop) => !isStopClosed(stop.status)) || null;
+  const [noteDraft, setNoteDraft, clearSavedNote] = useStopDraft(id, nextStop?.id, routeRunQuery.isError);
+  const [messageDraft, setMessageDraft, clearSentMessage] = useStopDraft(id, nextStop?.id, routeRunQuery.isError);
+  const capture = useMemo(() => proofRetry(nextStop?.id ?? '', id, routeRun?.driverId ?? '', routeRun?.organizationId ?? ''),
+    [nextStop?.id, id, routeRun?.driverId, routeRun?.organizationId]);
+  const [retry, setRetry] = useState<{ capture: typeof capture; kind: ProofKind | 'CHECK' } | null>(null);
+  const retryKind = retry?.capture === capture ? retry.kind : null;
+  const { refetch } = routeRunQuery;
+  const refreshProof = useCallback(async (proofId: string) => {
+    const fresh = await refetch();
+    return fresh.isSuccess && fresh.data.proofArtifacts.some(p => p.id === proofId && p.routeRunStopId === nextStop?.id);
+  }, [refetch, nextStop?.id]);
+  const currentCapture = useRef(capture);
+  const checkProof = useCallback(async (failure?: unknown) => {
+    try {
+      const pending = capture.pending();
+      if (!pending) {
+        if (failure) setError(getRouteRunsErrorMessage(failure));
+        return;
+      }
+      const result = await capture.reconcile(refreshProof);
+      if (currentCapture.current !== capture || !result) return;
+      if (result === 'missing') {
+        setRetry({ capture, kind: pending.kind });
+        setError(pending.kind === 'SIGNATURE'
+          ? 'Signature not confirmed. Accept again to retry the same signature.'
+          : 'Upload not confirmed. Select the same file to retry.');
+      } else {
+        setRetry(null);
+        setError(null);
+        setSignatureStop(null);
+        setNotice('Proof already saved. No need to upload it again.');
+      }
+    } catch {
+      if (currentCapture.current === capture) {
+        setRetry({ capture, kind: 'CHECK' });
+        setError('Unable to confirm proof. Check saved proof or contact dispatch before continuing.');
+      }
+    }
+  }, [capture, refreshProof]);
+  useEffect(() => {
+    currentCapture.current = capture;
+    if (nextStop?.id && started) void checkProof();
+  }, [capture, checkProof, nextStop?.id, started]);
+
+  const currentAccessCode = nextStop?.presentation?.access?.code;
+  // A recipient may be holding the phone as soon as the signature dialog opens.
+  // Remove the code from the underlying page in the same render, not after the transition.
+  const showAccessCode = Boolean(!messageDrawerOpen && !detailsDrawerOpen && !signatureStop &&
+    !routeRunQuery.isError && currentAccessCode && revealedCode?.routeId === id &&
+    revealedCode?.stopId === nextStop?.id && revealedCode?.code === currentAccessCode);
+  if (revealedCode && !showAccessCode) setRevealedCode(null);
   const noNextStopTitle = routeStatus === 'completed' ? 'Route complete'
     : terminalRoute ? 'Route closed'
     : orderedStops.length ? 'No remaining stops' : 'No stops assigned';
@@ -390,17 +466,23 @@ export default function DriverRouteRunPage() {
             ? 'documents'
             : 'depart';
 
-  useEffect(() => {
-    if (id && unreadCount > 0) {
-      markMessagesReadMutation.mutate(id);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, unreadCount]);
+  const receiptList = useVisibleReceipts(id, messages, 'DRIVER', messageDrawerOpen);
 
   useEffect(() => {
-    setNoteDraft('');
-    setShowAccessCode(false);
-  }, [nextStop?.id]);
+    const conceal = () => setRevealedCode(null);
+    document.addEventListener('visibilitychange', conceal);
+    window.addEventListener('blur', conceal);
+    window.addEventListener('pagehide', conceal);
+    return () => {
+      document.removeEventListener('visibilitychange', conceal);
+      window.removeEventListener('blur', conceal);
+      window.removeEventListener('pagehide', conceal);
+    };
+  }, []);
+
+  const checkReceiptButton = retryKind === 'CHECK' && (
+    <Button onClick={() => void checkProof()} disabled={syncing}>Check saved proof</Button>
+  );
 
   const runStopAction = async (stopId: string, action: 'arrived' | 'serviced') => {
     if (!started || stopMutation.isPending || nextStop?.id !== stopId || (action === 'arrived' && arrived)) return;
@@ -432,7 +514,7 @@ export default function DriverRouteRunPage() {
         kind: 'note',
         value: noteDraft.trim(),
       });
-      setNoteDraft('');
+      clearSavedNote();
       setNotice('Note saved.');
     } catch (err: unknown) {
       setError(getRouteRunsErrorMessage(err));
@@ -446,49 +528,52 @@ export default function DriverRouteRunPage() {
     if (!signatureStop || !started || stopMutation.isPending || signatureStop.id !== nextStop?.id) return;
     setError(null);
     try {
-      await stopMutation.mutateAsync({
+      const confirmed = await capture.run('SIGNATURE', (actionId, capturedAt) => stopMutation.mutateAsync({
         routeRunId: id,
         stopId: signatureStop.id,
         kind: 'proof',
         proof: {
+          actionId,
           type: 'SIGNATURE',
           uri: 'inline-signature',
-          metadata: {
-            source: 'driver-pwa',
-            signerName: payload.signerName,
-            capturedAt: new Date().toISOString(),
-            strokes: payload.strokes,
-          },
+          metadata: { source: 'driver-pwa', signerName: payload.signerName, capturedAt, strokes: payload.strokes },
         },
-      });
+      }), refreshProof);
+      if (!confirmed) return;
+      setRetry(null);
       setSignatureStop(null);
-      setNotice('Signature captured.');
-    } catch (err: unknown) {
-      setError(getRouteRunsErrorMessage(err));
+      setNotice(confirmed === 'recovered'
+        ? 'Previous signature confirmed. The new signature was not submitted.'
+        : 'Signature captured.');
+    } catch (failure) {
+      await checkProof(failure);
     }
   };
 
   const uploadProofFile = async (type: 'BOL' | 'DOCUMENT', file?: File | null) => {
-    if (!nextStop || !file) return;
-    setError(null);
+    if (!nextStop || !file || !started || stopMutation.isPending) return;
     setNotice(null);
+    const selectionError = proofFileSelectionError(file);
+    setError(selectionError);
+    if (selectionError) return;
     try {
-      await stopMutation.mutateAsync({
+      const confirmed = await capture.run(type, (actionId, capturedAt) => stopMutation.mutateAsync({
         routeRunId: id,
         stopId: nextStop.id,
         kind: 'proofFile',
-        proofFile: {
-          type,
-          file,
-          metadata: {
-            source: 'driver-pwa',
-            capturedAt: new Date().toISOString(),
-          },
-        },
-      });
+        proofFile: { actionId, type, file, metadata: { source: 'driver-pwa', capturedAt } },
+      }), refreshProof);
+      if (!confirmed) return;
+      setRetry(null);
+      if (confirmed === 'recovered') {
+        setNotice(type === 'BOL'
+          ? 'Previous BOL confirmed. This selection was not uploaded.'
+          : 'Previous document confirmed. To add a different document, select it again.');
+        return;
+      }
       setNotice(type === 'BOL' ? 'BOL uploaded.' : 'Document uploaded.');
-    } catch (err: unknown) {
-      setError(getRouteRunsErrorMessage(err));
+    } catch (failure) {
+      await checkProof(failure);
     }
   };
 
@@ -524,7 +609,7 @@ export default function DriverRouteRunPage() {
           routeRunStopId: nextStop?.id || null,
         },
       });
-      setMessageDraft('');
+      clearSentMessage();
     } catch (err: unknown) {
       setError(getRouteRunsErrorMessage(err));
     }
@@ -546,7 +631,7 @@ export default function DriverRouteRunPage() {
         navigator.geolocation.getCurrentPosition(resolve, reject, {
           enableHighAccuracy: true,
           timeout: 10000,
-          maximumAge: 30000,
+          maximumAge: 0,
         }),
       );
       await sendDriverTelemetry({
@@ -556,7 +641,11 @@ export default function DriverRouteRunPage() {
         timestamp: new Date(position.timestamp).toISOString(),
         speed: position.coords.speed,
         heading: position.coords.heading,
-        metadata: { source: 'driver-pwa', routeRunId: id },
+        metadata: {
+          source: 'driver-pwa', routeRunId: id,
+          ...(Number.isFinite(position.coords.accuracy) && position.coords.accuracy >= 0
+            ? { accuracyMeters: position.coords.accuracy } : {}),
+        },
       });
       setNotice('Location shared with dispatch.');
     } catch (err: unknown) {
@@ -568,17 +657,27 @@ export default function DriverRouteRunPage() {
 
   const onProofFileChange =
     (type: 'BOL' | 'DOCUMENT') => (event: ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0];
-      event.target.value = '';
+      const input = event.currentTarget;
+      const activeInput = (type === 'BOL' ? bolInputRef : documentInputRef).current;
+      // A native file picker can remain open as the route refreshes. Never
+      // apply a selection returned for an input from an earlier stop.
+      if (input !== activeInput || !input.isConnected) return;
+      const file = input.files?.[0];
+      input.value = '';
       void uploadProofFile(type, file);
     };
 
   const renderStep = () => {
     const refresh = (
-      <Button variant="outlined" onClick={() => void routeRunQuery.refetch()}
-        disabled={routeRunQuery.isFetching || syncing} sx={driverSecondaryButtonSx}>
-        {routeRunQuery.isFetching ? 'Checking route…' : 'Refresh route'}
-      </Button>
+      <>
+        <Button variant="outlined" onClick={() => void refreshRoute()}
+          disabled={routeRunQuery.isFetching || syncing} sx={driverSecondaryButtonSx}>
+          {routeRunQuery.isFetching ? 'Checking route…' : 'Refresh route'}
+        </Button>
+        {!routeRunQuery.isFetching && manualCheck?.id === id && manualCheck.at === routeRunQuery.dataUpdatedAt && (
+          <Typography role="status" variant="caption" color="text.secondary">Route refreshed.</Typography>
+        )}
+      </>
     );
     if (!nextStop) {
       const allRecorded = orderedStops.length > 0 && completedStops === orderedStops.length;
@@ -679,12 +778,14 @@ export default function DriverRouteRunPage() {
           <Typography variant="body2" color="text.secondary">
             Upload the BOL or mark that one is not needed for this stop.
           </Typography>
+          <Typography variant="caption" color="text.secondary">{proofFileHelp}</Typography>
           <input
+            key={`${id}:${nextStop?.id}:bol`}
             ref={bolInputRef}
             aria-label="BOL file"
             hidden
             type="file"
-            accept=".pdf,.png,.jpg,.jpeg,.heic,image/*,application/pdf"
+            accept={proofFileAccept}
             onChange={onProofFileChange('BOL')}
           />
           <Button
@@ -696,7 +797,7 @@ export default function DriverRouteRunPage() {
             fullWidth
             sx={driverPrimaryButtonSx}
           >
-            Upload BOL
+            {retryKind === 'BOL' ? 'Retry BOL upload' : 'Upload BOL'}
           </Button>
           {proofRequirements.bol !== 'required' ? (
             <Button
@@ -724,12 +825,14 @@ export default function DriverRouteRunPage() {
           <Typography variant="body2" color="text.secondary">
             Upload any extra documents or mark that none are needed.
           </Typography>
+          <Typography variant="caption" color="text.secondary">{proofFileHelp}</Typography>
           <input
+            key={`${id}:${nextStop?.id}:document`}
             ref={documentInputRef}
             aria-label="Document file"
             hidden
             type="file"
-            accept=".pdf,.png,.jpg,.jpeg,.heic,image/*,application/pdf"
+            accept={proofFileAccept}
             onChange={onProofFileChange('DOCUMENT')}
           />
           <Button
@@ -741,7 +844,7 @@ export default function DriverRouteRunPage() {
             fullWidth
             sx={driverPrimaryButtonSx}
           >
-            Upload document
+            {retryKind === 'DOCUMENT' ? 'Retry document upload' : 'Upload document'}
           </Button>
           {proofRequirements.documents !== 'required' ? (
             <Button
@@ -781,6 +884,16 @@ export default function DriverRouteRunPage() {
         >
           Depart
         </Button>
+        {documentsCaptured && (
+          <>
+            <input key={`${id}:${nextStop?.id}:additional`} ref={documentInputRef}
+              aria-label="Additional document file" type="file" hidden accept={proofFileAccept}
+              onChange={onProofFileChange('DOCUMENT')} />
+            <Button onClick={() => documentInputRef.current?.click()} disabled={syncing} sx={driverSecondaryButtonSx}>
+              {retryKind === 'DOCUMENT' ? 'Retry document upload' : 'Upload another document'}
+            </Button>
+          </>
+        )}
       </Stack>
     );
   };
@@ -892,62 +1005,58 @@ export default function DriverRouteRunPage() {
                   </Typography>
                 </Stack>
                 {nextStop.presentation?.instructions ? (
-                  <Typography
-                    variant="caption"
-                    sx={{
-                      display: '-webkit-box',
-                      WebkitLineClamp: 2,
-                      WebkitBoxOrient: 'vertical',
-                      overflow: 'hidden',
-                      color: 'text.secondary',
-                    }}
+                  <Box
+                    component="details"
+                    key={`${id}:${nextStop.id}`}
+                    onToggle={event => { if (!event.currentTarget.open) setRevealedCode(null); }}
+                    sx={{ minWidth: 0 }}
                   >
-                    {nextStop.presentation.instructions}
-                  </Typography>
+                    <Box component="summary" sx={{ color: 'primary.main', cursor: 'pointer', py: 0.75 }}>
+                      Delivery instructions
+                    </Box>
+                    <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>
+                      {nextStop.presentation.instructions}
+                    </Typography>
+                  </Box>
                 ) : null}
                 {nextStop.presentation?.access ? (
                   <Alert
                     severity={nextStop.presentation.access.codeRequired ? 'warning' : 'info'}
                     icon={<VpnKey />}
-                    action={nextStop.presentation.access.code ? (
-                      <Button
-                        color="inherit"
-                        size="small"
-                        startIcon={showAccessCode ? <VisibilityOff /> : <Visibility />}
-                        onClick={() => setShowAccessCode((current) => !current)}
-                      >
-                        {showAccessCode ? 'Hide' : 'Reveal'}
-                      </Button>
-                    ) : undefined}
-                    sx={{ alignItems: 'center' }}
+                    sx={{ '& .MuiAlert-message': { minWidth: 0, flex: 1, overflowWrap: 'anywhere' } }}
                   >
                     <Typography variant="subtitle2">
                       {nextStop.presentation.access.codeRequired
                         ? 'Access code required'
                         : 'Site access'}
                     </Typography>
-                    {nextStop.presentation.access.code ? (
-                      <Typography
-                        variant="h6"
-                        sx={{
-                          fontFamily: 'monospace',
-                          letterSpacing: showAccessCode ? '0.12em' : '0.25em',
-                        }}
-                      >
-                        {showAccessCode
-                          ? nextStop.presentation.access.code
-                          : '•'.repeat(
-                              Math.max(4, nextStop.presentation.access.code.length),
-                            )}
-                      </Typography>
+                    {currentAccessCode ? (
+                      <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={0.5}>
+                        <Typography
+                          variant="h6"
+                          sx={{ fontFamily: 'monospace', letterSpacing: showAccessCode ? '0.12em' : '0.25em' }}
+                        >
+                          {showAccessCode ? currentAccessCode : '•'.repeat(Math.max(4, currentAccessCode.length))}
+                        </Typography>
+                        <Button
+                          color="inherit"
+                          size="small"
+                          startIcon={showAccessCode ? <VisibilityOff /> : <Visibility />}
+                          onClick={() => setRevealedCode(showAccessCode
+                            ? null : { routeId: id, stopId: nextStop.id, code: currentAccessCode })}
+                          sx={{ minHeight: 44 }}
+                        >
+                          {showAccessCode ? 'Hide' : 'Reveal'}
+                        </Button>
+                      </Stack>
                     ) : null}
                     {nextStop.presentation.access.gateInstructions ? (
-                      <Typography variant="body2">
+                      <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>
                         {nextStop.presentation.access.gateInstructions}
                       </Typography>
                     ) : null}
                     {nextStop.presentation.access.notes ? (
-                      <Typography variant="body2">
+                      <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>
                         {nextStop.presentation.access.notes}
                       </Typography>
                     ) : null}
@@ -995,6 +1104,7 @@ export default function DriverRouteRunPage() {
         </SurfacePanel>
 
         {error ? <Alert severity="error">{error}</Alert> : null}
+        {!signatureStop && checkReceiptButton}
         {!detailsDrawerOpen && !messageDrawerOpen && !signatureStop && syncNotice}
         {notice && !detailsDrawerOpen && !messageDrawerOpen ? (
           <Alert severity="success">{notice}</Alert>
@@ -1048,7 +1158,7 @@ export default function DriverRouteRunPage() {
           </Stack>
           {syncNotice}
           {error && <Alert severity="error">{error}</Alert>}
-          <Stack spacing={1} sx={{ overflowY: 'auto', maxHeight: '52dvh', pr: 0.3 }}>
+          <Stack ref={receiptList} spacing={1} sx={{ overflowY: 'auto', maxHeight: '52dvh', pr: 0.3 }}>
             {messages.map((message) => {
               const fromDriver = String(message.senderRole).toUpperCase() === 'DRIVER';
               return (
@@ -1067,7 +1177,7 @@ export default function DriverRouteRunPage() {
                   <Typography variant="caption" color="text.secondary">
                     {fromDriver ? 'You' : 'Dispatch'} • {formatWhen(message.createdAt)}
                   </Typography>
-                  <Typography variant="body2" sx={{ whiteSpace: 'pre-line' }}>
+                  <Typography data-receipt-id={message.id} variant="body2" sx={{ whiteSpace: 'pre-line' }}>
                     {message.body}
                   </Typography>
                 </Box>
@@ -1240,6 +1350,7 @@ export default function DriverRouteRunPage() {
         <DialogContent sx={{ px: { xs: 2, sm: 3 }, py: 1 }}>
           {syncNotice}
           {error && <Alert severity="error">{error}</Alert>}
+          {checkReceiptButton}
           <SignatureCapture busy={stopMutation.isPending} onAccept={(payload) => void saveSignature(payload)} />
         </DialogContent>
         <DialogActions sx={{ px: { xs: 2, sm: 3 }, pb: { xs: 2, sm: 2.4 } }}>

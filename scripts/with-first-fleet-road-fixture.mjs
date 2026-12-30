@@ -21,12 +21,24 @@ export const reviewedRoad = Object.freeze({
 const ownerLabel = 'com.trovan.first-fleet.fixture';
 const hexId = /^[a-f0-9]{64}$/;
 const plainEnv = () => Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'SystemRoot'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
+export function fixtureFailure(args, error) {
+  const command = args[0] === '--host' ? args[2] : args[0];
+  const service = command === 'run' && ['road','optimizer'].find(kind => reviewedRoad[kind] === args.at(-1));
+  const stderr = String(error.stderr ?? '');
+  const reason = error.code === 'ETIMEDOUT' ? 'command timeout'
+    : /no space left on device/i.test(stderr) ? 'disk full'
+    : /mounts denied|mount denied/i.test(stderr) ? 'mount denied'
+    : /cannot allocate memory|resource temporarily unavailable/i.test(stderr) ? 'resource pressure'
+    : Number.isInteger(error.status) ? 'exit ' + error.status : 'unavailable';
+  return (service ? service + ' ' : '') + command + ': ' + reason;
+}
+
 function cli(args, options = {}) {
   try {
     return execFileSync('docker', args, {
       env: plainEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, ...options,
     }).trim();
-  } catch { throw Error('Local Docker command failed (' + (args[0] === '--host' ? args[2] : args[0]) + ')'); }
+  } catch (error) { throw Error('Local Docker command failed (' + fixtureFailure(args, error) + ')'); }
 }
 
 export function localSocketPath(endpoint) {
@@ -122,6 +134,20 @@ export async function loopbackStdioBridge(openTransport) {
   }) };
 }
 
+// Both HTTP relays spawn Python inside the CPU-limited optimizer. Wait for
+// its own loopback health check first so cold imports don't compete with
+// repeated docker exec requests. This is not a substitute for the road tests.
+export async function waitForFixtureStartup(inspect, pause = () => new Promise(resolve => setTimeout(resolve, 5000))) {
+  const deadline = Date.now() + 300_000;
+  for (let attempt = 0; attempt < 60 && Date.now() < deadline; attempt++) {
+    const state = inspect();
+    if (state === 'running healthy') return;
+    assert.ok(['running starting', 'running unhealthy'].includes(state), 'Unexpected local optimizer startup state');
+    await pause();
+  }
+  throw Error('The isolated optimizer never became healthy');
+}
+
 export async function withReviewedRoadFixture(callback, {candidateOptimizer = false} = {}) {
   assert.equal(typeof callback, 'function');
   assert.equal(typeof candidateOptimizer, 'boolean');
@@ -157,6 +183,9 @@ export async function withReviewedRoadFixture(callback, {candidateOptimizer = fa
       assert.ok(hexId.test(id), 'Docker did not return a container ID');
       owned.push(id);
     }
+    await waitForFixtureStartup(() => client(['container', 'inspect', '--format',
+      '{{.State.Status}} {{.State.Health.Status}}', owned[1]]));
+    console.log('Local optimizer healthy; starting independent road checks.');
     for (const port of [5000, 8000]) {
       bridges.push(await loopbackStdioBridge(() => spawn('docker', [...target, 'exec', '-i', owned[1], 'python', '-I', '-u', '-c', fixtureSocketCopy, String(port)],
         { env: plainEnv(), stdio: ['pipe', 'pipe', 'ignore'] })));

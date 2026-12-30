@@ -195,6 +195,8 @@ const normalizeManifestRoute = (value: unknown): DriverManifestRouteRecord => {
           : null,
       plannedStart:
         typeof routeRun.plannedStart === 'string' ? routeRun.plannedStart : null,
+      actualStart:
+        typeof routeRun.actualStart === 'string' ? routeRun.actualStart : null,
       completedAt:
         typeof routeRun.completedAt === 'string' ? routeRun.completedAt : null,
       totalDistanceKm:
@@ -352,7 +354,7 @@ const buildPreviewManifest = async (): Promise<DriverManifestRecord> => {
           id: route.id,
           status: String(route.status),
           workflowStatus: route.workflowStatus || null,
-          plannedStart: route.dispatchedAt || route.createdAt || null,
+          plannedStart: null,
           completedAt: route.completedAt || null,
           totalDistanceKm: route.totalDistanceKm || null,
           totalDurationMinutes: route.totalDurationMinutes || null,
@@ -447,4 +449,7 @@ export const useDriverManifestQuery = () =>
   useQuery({
     queryKey: queryKeys.driverManifest,
     queryFn: getDriverManifest,
+    // Refresh on foreground return if stale; no background polling.
+    staleTime: 60_000,
+    refetchOnWindowFocus: true,
   });

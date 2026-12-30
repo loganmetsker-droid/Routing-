@@ -2,9 +2,56 @@
 // independent database, browser, provenance and dispatch evidence.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assertOfflineRefusal, assertRoadReady, readCollection } from './rehearse-first-fleet-planning.mjs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { assertOfflineRefusal, assertRoadReady, assertSentNotStarted, readCollection, runPlanningJourney } from './rehearse-first-fleet-planning.mjs';
 
 const planId = '11111111-2222-4333-8444-555555555555';
+test('exports must follow the stop, even when the visit order changes', async () => {
+  const { assertProofCsv, assertReport } = await import('./first-fleet-exports.mjs');
+  const visits = [
+    { routeId: 'r', stopId: 's2', jobId: 'j2', signatureRequired: false },
+    { routeId: 'r', stopId: 's1', jobId: 'j1', signatureRequired: true },
+  ];
+  const csv = [
+    '"POD ID","Evidence status","Operational time","Customer","Driver","Route","Stop","Job"',
+    '"s1","Evidence complete","time","Test, ""quoted""","D","r","2","j1"',
+    '"s2","Not required","time","Test","D","r","1","j2"',
+  ].join('\n');
+  assertProofCsv(csv, visits);
+  for (const change of [csv.replace('j1', 'j2'), csv.replace('s2', 's1'), csv.replace('Evidence complete', 'Evidence missing'),
+    csv.replace('"r"', '"other"'), csv.replace('"D"', '"D","extra"'), csv.replace('"j1"', 'j1')]) {
+    assert.throws(() => assertProofCsv(change, visits));
+  }
+  assert.throws(() => assertProofCsv(csv, []));
+  const report = { routeStatusBreakdown: [{ status: 'completed', count: 1 }], operations: { totalRouteRuns: 1 }, workload: { servicedStops: 2 } };
+  assertReport(report, visits);
+  assert.throws(() => assertReport({ ...report, routeStatusBreakdown: [] }, visits));
+  assert.throws(() => assertReport(report, []));
+});
+
+test('dispatch needs a receipt for the same route and must not start it', () => {
+  const sent = { id: planId, status: 'assigned', dispatchedAt: '2030-01-02T15:00:00Z', actualStart: null };
+  assertSentNotStarted(sent, planId);
+  for (const change of [
+    { id: '21111111-2222-4333-8444-555555555555' }, { dispatchedAt: null }, { dispatchedAt: 'unknown' },
+    { actualStart: sent.dispatchedAt }, { status: 'in_progress' },
+  ]) assert.throws(() => assertSentNotStarted({ ...sent, ...change }, planId));
+});
+
+test('browser actions require a local road fixture and reject external targets before setup', async () => {
+  await assert.rejects(runPlanningJourney({}, false, { browserActions: true }), /requires the local road fixture/);
+  await assert.rejects(runPlanningJourney({}, true, { correctStops: true }), /Corrections require browser handoff/);
+  const script = fileURLToPath(new URL('./rehearse-first-fleet-restored-proof.mjs', import.meta.url));
+  for (const args of [['--browser-actions'], ['--same-jobs', '--browser-actions', '--target'],
+    ['--corrected-stops', '--browser-actions', '--target'], ['--same-jobs', '--corrected-stops']]) {
+    const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env: {}, timeout: 15000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /No targets or files may be supplied/);
+  }
+});
+
 test('HTTP collection adapter never substitutes invented scores, groups or route runs', () => {
   const items = [{ id: planId }];
   assert.equal(readCollection({ total: 1, items }, 'routeRuns').routeRuns, items);

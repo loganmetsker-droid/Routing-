@@ -65,6 +65,9 @@ export default function DriverHelpPage() {
           <Typography color="text.secondary" sx={{ mt: 0.8 }}>{module.summary}</Typography>
           {existing?.status === 'COMPLETED' ? <Alert severity="success" icon={<CheckCircleOutlined />} sx={{ mt: 1.2 }}>Training complete · {existing.score}%</Alert> : null}
         </SurfacePanel>
+        <Alert severity="info">
+          Use the written steps below for the current route start and proof controls. The video is an overview.
+        </Alert>
         <SurfacePanel variant="command" padding={0} sx={{ overflow: 'hidden' }}>
           <Box ref={videoRef} component="video" id="training-video" aria-label="Driver Quick Start training video" controls playsInline preload="metadata" poster={module.posterSrc} onTimeUpdate={(event) => setActiveChapterStart(currentTrainingChapter(module.videoChapters, event.currentTarget.currentTime))} onPlay={() => setPlaybackHint('')} sx={{ display: 'block', width: '100%', aspectRatio: '16 / 9', bgcolor: '#000' }}>
             <source src={module.videoSrc} type="video/mp4" onError={() => setMediaUnavailable(true)} />

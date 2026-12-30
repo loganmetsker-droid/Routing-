@@ -10,6 +10,31 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { fixtureSocketCopy, localSocketPath, loopbackStdioBridge, roadLaunchArgs, reviewedRoad, validateReviewedRoadImage } from './with-first-fleet-road-fixture.mjs';
 
+test('Docker launch diagnostics identify the failing service without leaking arguments or stderr', async () => {
+  const { fixtureFailure } = await import('./with-first-fleet-road-fixture.mjs');
+  const args = ['--host', 'unix:///private', 'run', '--env', 'secret', reviewedRoad.optimizer];
+  assert.equal(fixtureFailure(args, { code:'ETIMEDOUT', stderr:'secret' }), 'optimizer run: command timeout');
+  assert.equal(fixtureFailure(args, { status:125, stderr:'mounts denied: secret' }), 'optimizer run: mount denied');
+  assert.equal(fixtureFailure([...args.slice(0, -1), reviewedRoad.road], { status:125, stderr:'secret' }),
+    'road run: exit 125');
+});
+
+test('cold optimizer readiness precedes relay traffic and never accepts an unhealthy or exited fixture', async () => {
+  const { waitForFixtureStartup } = await import('./with-first-fleet-road-fixture.mjs');
+  const samples = ['running starting', 'running unhealthy', 'running healthy'];
+  let ticks = 0;
+  const advance = async () => { ticks++; };
+  await waitForFixtureStartup(() => samples.shift(), advance);
+  assert.equal(ticks, 2);
+  assert.equal(samples.length, 0);
+  for (const status of ['exited unhealthy', 'dead healthy', 'running unknown', '']) {
+    await assert.rejects(waitForFixtureStartup(() => status, advance), /startup state/);
+  }
+  assert.equal(ticks, 2);
+  await assert.rejects(waitForFixtureStartup(() => 'running unhealthy', advance), /never became healthy/);
+  assert.ok(ticks > 2 && ticks < 100);
+});
+
 test('only the reviewed image/config IDs, Linux platform, role and extract digest qualify', () => {
   const correct = [reviewedRoad.road, 'linux/amd64', 'staging-road-fixture', reviewedRoad.extract];
   validateReviewedRoadImage('road', correct.join('|'));

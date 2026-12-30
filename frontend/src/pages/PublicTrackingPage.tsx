@@ -67,8 +67,11 @@ export default function PublicTrackingPage() {
   const latestTelemetry = !summaryOnly && tracking.locationSharing?.state === 'active'
     && now - trackingQuery.dataUpdatedAt < 20_000 ? tracking.latestTelemetry : null;
   const status = tracking.routeRun.status.toLowerCase();
+  // The public summary belongs to a route, not a particular recipient's job.
+  // After reassignment the link can contain a frozen, nonterminal status.
+  const frozen = summaryOnly && status !== 'completed' && status !== 'cancelled';
   const headline = summaryOnly
-    ? status === 'completed' ? 'Delivery completed' : status === 'cancelled' ? 'Delivery canceled' : 'Location sharing ended'
+    ? status === 'completed' ? 'Route completed' : status === 'cancelled' ? 'Route canceled' : 'Location sharing ended'
     : tracking.organization.branding.trackingHeadline || 'Delivery tracking';
 
   return (
@@ -105,16 +108,16 @@ export default function PublicTrackingPage() {
                 {headline}
               </Typography>
               <Typography variant="body1" component="p" sx={{ maxWidth: 720, color: alpha('#FFF8ED', 0.74) }}>
-                {summaryOnly ? 'Live location is no longer shared. This status summary remains available until the link expires.' :
-                  'View the current delivery status. Location is shared only during the original active journey.'}
+                {summaryOnly ? 'Live location is no longer shared. This summary is available until the link expires.' :
+                  'View the current route status. Location is shared only during the original active journey.'}
               </Typography>
-              <Stack direction="row" spacing={1} flexWrap="wrap">
+              {!summaryOnly && <Stack direction="row" spacing={1} flexWrap="wrap">
                 <StatusPill
                   label={tracking.routeRun.status.replace(/_/g, ' ')}
                   tone={statusColor(tracking.routeRun.status)}
                 />
-                {!summaryOnly && <StatusPill label={`${tracking.stops.length} stops`} tone="default" />}
-              </Stack>
+                <StatusPill label={`${tracking.stops.length} stops`} tone="default" />
+              </Stack>}
             </Stack>
           </SurfacePanel>
 
@@ -125,8 +128,16 @@ export default function PublicTrackingPage() {
                   <Stack spacing={1.5}>
                     <Stack direction="row" spacing={1} alignItems="center">
                       <AccessTime fontSize="small" />
-                      <Typography variant="h4" component="h2">Delivery status</Typography>
+                      <Typography variant="h4" component="h2">Route status</Typography>
                     </Stack>
+                    {frozen && <Typography variant="body2">
+                      Last reported route status: {status.replace(/_/g, ' ')}. This link no longer updates.
+                    </Typography>}
+                    {summaryOnly && !frozen && <Typography variant="body2">
+                      {status === 'completed'
+                        ? 'This does not confirm an individual delivery.'
+                        : 'Contact the sender to check your delivery.'}
+                    </Typography>}
                     {!summaryOnly && <Typography variant="body2" color="text.secondary">
                       Planned start: {tracking.routeRun.plannedStart || 'Pending'}
                     </Typography>}

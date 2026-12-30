@@ -52,11 +52,11 @@ async function existingStopFixture(stack, owner) {
     INSERT INTO routes (id, organization_id, vehicle_id, driver_id, status, workflow_status, job_ids, job_count)
       VALUES ('${route}','${org}','${vehicle}','${driver}','in_progress','in_progress','["${openJob}","${job}"]',2);
     INSERT INTO job_stops (organization_id, job_id, stop_order, address)
-      VALUES ('${org}','${job}',1,'Fixture drop-off'), ('${org}','${openJob}',1,'Fixture deferred stop') ON CONFLICT (job_id,stop_order) DO NOTHING;
+      VALUES ('${org}','${job}',1,'Fixture drop-off'), ('${org}','${openJob}',1,'Fixture deferred stop') ON CONFLICT (job_id,stop_order) WHERE superseded_at IS NULL DO NOTHING;
     INSERT INTO route_run_stops (id,organization_id,route_id,job_id,job_stop_id,stop_sequence,proof_required)
-      SELECT '${stop}','${org}','${route}','${job}',id,2,true FROM job_stops WHERE job_id='${job}' AND stop_order=1;
+      SELECT '${stop}','${org}','${route}','${job}',id,2,true FROM job_stops WHERE organization_id='${org}' AND superseded_at IS NULL AND job_id='${job}' AND stop_order=1;
     INSERT INTO route_run_stops (id,organization_id,route_id,job_id,job_stop_id,stop_sequence,proof_required)
-      SELECT '${deferredStop}','${org}','${route}','${openJob}',id,1,false FROM job_stops WHERE job_id='${openJob}' AND stop_order=1;
+      SELECT '${deferredStop}','${org}','${route}','${openJob}',id,1,false FROM job_stops WHERE organization_id='${org}' AND superseded_at IS NULL AND job_id='${openJob}' AND stop_order=1;
     COMMIT;`);
   assert.equal(stack.checkDb('SELECT count(*) FROM route_versions'), '0', 'Fixture must not manufacture publish evidence');
   const rescheduled = await signedApi(owner.page, stack.api, 'route-run-stops/' + deferredStop + '/reschedule', { reason: 'Synthetic receiver requested follow-up' });
@@ -64,7 +64,7 @@ async function existingStopFixture(stack, owner) {
   return { route, stop, job, openJob };
 }
 
-export async function proveDriverStop(stack, browser, { route, stop, job, signatureRequired = true, checkGlassRule = true, openJob }) {
+export async function proveDriverStop(stack, browser, { route, stop, job, signatureRequired = true, checkGlassRule = true, openJob, expectedPin }) {
   uuid(route); uuid(stop); uuid(job);
   assert.equal(typeof signatureRequired, 'boolean');
   const evidenceDir = process.env.FLEET_EVIDENCE_DIR && mkdtempSync(join(process.env.FLEET_EVIDENCE_DIR, 'driver-proof-'));
@@ -91,6 +91,12 @@ export async function proveDriverStop(stack, browser, { route, stop, job, signat
   await alert.getByRole('button', { name: 'Retry' }).press('Enter');
   await expect(page.getByText('1 assigned route', { exact: true })).toBeVisible();
   await page.getByRole('link', { name: /Start stop flow/i }).first().click();
+  if (expectedPin) {
+    const link = page.getByRole('link', { name: 'Open map', exact: true });
+    await expect(link).toBeVisible();
+    await expect(link).toHaveAttribute('href', `https://maps.google.com/?q=${expectedPin.lat},${expectedPin.lng}`);
+    console.log('PASS assigned driver map link targets the corrected stop without contacting a map provider.');
+  }
   if (checkGlassRule) await expect(page.getByText(/Glass handling: Do not double-stack glass pallets/)).toBeVisible();
   await page.getByRole('button', { name: /^Arrive$/i }).click();
   await expect(page.getByText('Arrival recorded.', { exact: true })).toBeVisible();
@@ -149,6 +155,19 @@ export async function proveDriverStop(stack, browser, { route, stop, job, signat
     console.log('PASS rescheduled job remained open and no finished stop was offered for a second arrival.');
   }
   await capture(page, 'mobile-serviced-stop');
+  await page.goto('/driver');
+  await expect(page.getByRole('link', { name: /Driver Quick Start/ })).toBeVisible();
+  const ended = page.waitForResponse(response =>
+    response.url() === stack.api + '/api/auth/logout' && response.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).press('Enter');
+  assert.equal((await ended).status(), 201);
+  await expect(page).toHaveURL(/\/login$/);
+  assert.equal(await page.evaluate(() => localStorage.getItem('authToken')), null);
+  assert.equal(stack.checkDb("SELECT count(*) FROM auth_sessions WHERE id='" + uuid(actor.sessionId) + "' AND revoked_at IS NOT NULL"), '1');
+  await page.goBack();
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByRole('link', { name: /Driver Quick Start/ })).toHaveCount(0);
+  console.log('PASS driver keyboard sign-out revoked the session; Back did not restore the workspace.');
   await actor.context.close();
   console.log('PASS driver-only mobile login, matching manifest, real arrival, ' + (signatureRequired ? 'drawn signature, ' : '') + 'two proof files and serviced stop in PostgreSQL.');
 

@@ -35,6 +35,8 @@ test.describe('Trovan self-service onboarding', () => {
     await expect(page.getByRole('img', { name: /Academy overview with the Launch readiness panel/i })).toBeVisible();
     await expect(page.getByRole('heading', { name: /Common Q&A/i })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Troubleshooting', exact: true })).toBeVisible();
+    await expect(page.getByText('Cargo confirmation → Enter measured cargo or Use an approved fleet profile', { exact: false })).toBeVisible();
+    await expect(page.getByText('Stop signatures → Required or Not required → Save signature requirements', { exact: false })).toBeVisible();
 
     await page.getByRole('textbox', { name: /Search written implementation guide/i }).fill('proof will not save');
     const troubleshootingItem = page.getByText('Arrival, departure, or proof will not save', { exact: true });
@@ -54,6 +56,7 @@ test.describe('Trovan self-service onboarding', () => {
     await preparePreviewSession(page, { role: 'owner' });
     await page.goto('/academy');
     await expect(page.getByRole('heading', { name: 'Academy', exact: true })).toBeVisible();
+    await expect(page.getByText(/activities may come from different route days/)).toBeVisible();
     await expect(page.getByRole('link', { name: /Download launch docket/i })).toHaveAttribute('href', /trovan-customer-launch-docket-v1\.zip/);
 
     await page.getByRole('link', { name: /^Watch video$/ }).first().click();
@@ -72,6 +75,52 @@ test.describe('Trovan self-service onboarding', () => {
     expect(stored).toEqual(expect.arrayContaining([expect.objectContaining({ moduleKey: 'start-here', status: 'COMPLETED', score: 100, contentVersion: '1.2.0' })]));
     await page.getByRole('link', { name: /Back to Academy/i }).click();
     await expect(page.getByRole('link', { name: 'Review video' }).first()).toBeVisible();
+  });
+
+  test('route-day lesson reviews the import first and requires a safe correction before passing', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await preparePreviewSession(page, { role: 'owner' });
+    await page.goto('/academy/route-operations');
+    const procedures = page.locator('#guide-import-jobs, #guide-review-import, #guide-plan-route');
+    await expect(procedures).toHaveCount(3);
+    expect(await procedures.evaluateAll(nodes => nodes.map(node => node.id))).toEqual([
+      'guide-import-jobs', 'guide-review-import', 'guide-plan-route',
+    ]);
+
+    const answer = (name: string) => page.getByRole('radio', { name, exact: true }).press('Space');
+    const submit = page.getByRole('button', { name: 'Submit knowledge check' });
+    await answer('Correct or validate the locations');
+    await answer('A provider-backed route with blockers resolved');
+    await answer('Confirm the matching profile on this job and reopen it to check the load');
+    await expect(submit).toBeDisabled();
+    await answer('Send the existing draft and tell the driver');
+    await submit.press('Enter');
+    await expect(page.getByText(/Score: 75%/)).toBeVisible();
+    await expect(page.getByText(/A blank signature choice/)).toBeVisible();
+    await answer('Save each stop’s decision, reopen the job, then solve again');
+    await submit.press('Enter');
+    await expect(page.getByText('Passed with 100%. Lesson complete.')).toBeVisible();
+    await page.reload();
+    await expect(page.getByText('Complete · 100%', { exact: true })).toBeVisible();
+  });
+
+  test('route-day lesson preserves prior completion when opened for review', async ({ page }) => {
+    await preparePreviewSession(page, { role: 'owner' });
+    const progressKey = 'trovan.preview.onboarding-progress.v1';
+    const completed = {
+      moduleKey: 'route-operations', contentVersion: '1.2.0', status: 'COMPLETED', score: 100,
+      signoffAcknowledged: false, startedAt: '2026-08-20T12:00:00.000Z',
+      completedAt: '2026-08-20T12:40:00.000Z', updatedAt: '2026-08-20T12:40:00.000Z',
+    };
+    await page.goto('/academy');
+    await page.evaluate(({ key, record }) => localStorage.setItem(key, JSON.stringify([record])),
+      { key: progressKey, record: completed });
+    await page.goto('/academy/route-operations');
+    await expect(page.getByText('Complete · 100%', { exact: true })).toBeVisible();
+    await expect(page.getByRole('radio', { name: /Confirm the matching profile/ })).toBeVisible();
+    await page.getByRole('link', { name: /Back to Academy/i }).press('Enter');
+    await expect(page.getByRole('heading', { name: 'Academy', exact: true })).toBeVisible();
+    expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key) || '[]'), progressKey)).toEqual([completed]);
   });
 
   test('Driver Quick Start is mobile-safe and captioned', async ({ page }) => {

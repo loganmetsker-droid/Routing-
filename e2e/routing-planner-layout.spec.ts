@@ -1,11 +1,94 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { preparePreviewSession } from './helpers/preview-session';
 
-test.beforeEach(async ({ page }) => {
-  await preparePreviewSession(page, { role: 'dispatcher' });
+async function routingReads(page: Page) {
+  await preparePreviewSession(page, { role: 'dispatcher', authToken: 'synthetic-routing' });
+  const failures = new Map<string, number>();
+  const writes: string[] = [];
+  const days: string[] = [];
+  const feeds: Record<string, unknown> = {
+    '/api/auth/me': { user: { id: 'dispatcher', organizationId: 'test-org', role: 'DISPATCHER' } },
+    '/api/organizations/current': { organization: { id: 'test-org', serviceTimezone: 'America/Chicago' } },
+    '/api/jobs': { jobs: [] }, '/api/vehicles': { vehicles: [] }, '/api/drivers': { drivers: [] },
+  };
+  await page.route(/arcgisonline\.com|arcgis\.com/, route => route.abort());
+  await page.route('**/api/**', route => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (route.request().method() !== 'GET') {
+      writes.push(path);
+      return route.abort();
+    }
+    if (path === '/api/planner') days.push(url.searchParams.get('serviceDate') ?? '');
+    const status = failures.get(path);
+    if (status) return route.fulfill({ status, json: { message: 'Test service error' } });
+    if (path === '/api/planner') return route.fulfill({ json: {
+      plan: { id: 'plan-test', status: 'draft', serviceDate: days.at(-1) },
+      groups: [], stops: [], unassignedJobs: [],
+    } });
+    return route.fulfill({ json: feeds[path] ?? {} });
+  });
+  return { failures, writes, days };
+}
+
+for (const [path, status, heading] of [
+  ['/api/planner', 503, 'Routing data unavailable'],
+  ['/api/drivers', 403, 'Routing access unavailable'],
+  ['/api/organizations/current', 403, 'Routing access unavailable'],
+] as const) {
+  test(`planner recovery: ${path} ${status} is not an empty route day`, async ({ page }) => {
+    const { failures, writes, days } = await routingReads(page);
+    failures.set(path, status);
+    await page.goto('/routing?dataMode=live&workspaceMode=production');
+    await expect(page.getByRole('alert').filter({ hasText: heading })).toBeVisible();
+    await expect(page.getByTestId('routing-workspace-page')).toHaveCount(0);
+    if (path === '/api/organizations/current') expect(days).toEqual([]);
+    failures.clear();
+    await page.getByRole('button', { name: 'Retry routing data' }).press('Enter');
+    await expect(page.getByTestId('routing-map-panel')).toBeVisible();
+    expect(writes).toEqual([]);
+  });
+}
+
+test('planner recovery: denied refresh hides cached map and cannot report success', async ({ page }) => {
+  const { failures, writes, days } = await routingReads(page);
+  await page.goto('/routing?dataMode=live&workspaceMode=production&serviceDate=2030-06-15');
+  const refresh = page.getByTestId('routing-draft-refresh-button');
+  await expect(refresh).toHaveText('Refresh draft');
+  failures.set('/api/planner', 403);
+  await refresh.click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Routing access unavailable' })).toBeVisible();
+  await expect(page.getByTestId('routing-map-panel')).toHaveCount(0);
+  await expect(refresh).toHaveCount(0);
+  failures.clear();
+  await page.getByRole('button', { name: 'Retry routing data' }).press('Enter');
+  await expect(refresh).toBeVisible();
+  const success = page.getByText(/Route draft (saved|refreshed)/);
+  await expect(success).toHaveCount(0);
+  await refresh.press('Enter');
+  await expect(success).toHaveText('Route draft refreshed from the latest planner data.');
+  expect(days).toEqual(Array(4).fill('2030-06-15'));
+  expect(writes).toEqual([]);
+});
+
+test('planner recovery: a failed day change retries the chosen date, not the previous plan', async ({ page }) => {
+  const { failures, writes, days } = await routingReads(page);
+  await page.goto('/routing?dataMode=live&workspaceMode=production&serviceDate=2030-06-15');
+  const day = page.getByTestId('routing-service-date-control').locator('input');
+  await expect(day).toHaveValue('2030-06-15');
+  failures.set('/api/planner', 403);
+  await page.getByRole('button', { name: 'Next route day' }).press('Enter');
+  await expect(page.getByRole('alert').filter({ hasText: 'Routing access unavailable' })).toBeVisible();
+  await expect(page.getByTestId('routing-map-panel')).toHaveCount(0);
+  failures.clear();
+  await page.getByRole('button', { name: 'Retry routing data' }).press('Enter');
+  await expect(day).toHaveValue('2030-06-16');
+  expect(days).toEqual(['2030-06-15', '2030-06-16', '2030-06-16']);
+  expect(writes).toEqual([]);
 });
 
 test('wide font metrics keep tablet planning actions beside the date and the map in view', async ({ page }) => {
+  await preparePreviewSession(page, { role: 'dispatcher' });
   await page.setViewportSize({ width: 898, height: 778 });
   await page.goto('/routing');
   await page.getByTestId('routing-optimize-routes-button').waitFor();
@@ -24,6 +107,7 @@ test('wide font metrics keep tablet planning actions beside the date and the map
 });
 
 test('the route list, selected route and real map share the tablet’s first screen', async ({ page }) => {
+  await preparePreviewSession(page, { role: 'dispatcher' });
   await page.setViewportSize({ width: 898, height: 778 });
   await page.goto('/routing');
   const map = page.getByTestId('routing-map-panel').locator('.leaflet-container');
@@ -68,6 +152,7 @@ test('the route list, selected route and real map share the tablet’s first scr
 });
 
 test('Today uses the fleet day across UTC midnight and preserves a chosen date', async ({ page }) => {
+  await preparePreviewSession(page, { role: 'dispatcher' });
   // The preview fleet is in Chicago, still on December 15.
   await page.clock.setFixedTime(new Date('2026-12-16T01:30:00Z'));
   await page.goto('/routing');
@@ -83,6 +168,7 @@ test('Today uses the fleet day across UTC midnight and preserves a chosen date',
 });
 
 test('dark mode keeps the map drawing control legible before and during selection', async ({ page }) => {
+  await preparePreviewSession(page, { role: 'dispatcher' });
   await page.addInitScript(() => localStorage.setItem('trovan.theme.mode', 'dark'));
   await page.goto('/routing');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
@@ -107,6 +193,7 @@ test('dark mode keeps the map drawing control legible before and during selectio
 });
 
 test('phone planner switches between the map, route list and jobs without losing route focus', async ({ page }) => {
+  await preparePreviewSession(page, { role: 'dispatcher' });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/routing');
   const views = page.getByTestId('routing-compact-panel-toggle');

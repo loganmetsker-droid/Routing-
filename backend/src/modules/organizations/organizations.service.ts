@@ -103,37 +103,6 @@ export class OrganizationsService {
     };
   }
 
-  private async createOrganizationForIdentity(
-    email: string,
-    providerOrganizationId?: string,
-  ) {
-    const emailDomain = email.split('@')[1] || 'trovan.local';
-    const baseName = `${emailDomain.replace(/\..+$/, '')} workspace`;
-    const slugBase = slugify(baseName);
-
-    let slug = slugBase;
-    let counter = 1;
-    while (await this.organizations.findOne({ where: { slug } })) {
-      counter += 1;
-      slug = `${slugBase}-${counter}`;
-    }
-
-    return this.organizations.save(
-      this.organizations.create({
-        name: baseName.replace(/\b\w/g, (value) => value.toUpperCase()),
-        slug,
-        serviceTimezone: 'UTC',
-        settings: {
-          identity: providerOrganizationId
-            ? {
-                workosOrganizationId: providerOrganizationId,
-              }
-            : {},
-        },
-      }),
-    );
-  }
-
   async ensureBootstrapOrganization(email: string, displayName: string, roles: string[]) {
     let organization = await this.organizations.findOne({
       where: { slug: DEFAULT_ORG_SLUG },

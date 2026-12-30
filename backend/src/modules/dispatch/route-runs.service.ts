@@ -22,6 +22,7 @@ import { exceptionTransitionEventType, transitionDispatchException } from './exc
 import { assertRouteResourcesAvailable } from '../planning/route-reservation';
 import { routeEventTime } from './route-event-time';
 import { ProofArtifact } from './entities/proof-artifact.entity';
+import { proofDigest, proofScope, readCapture, replayCapture, reserveCapture, settleCapture } from './proof-capture-action';
 import { ProofUploadIntent } from './entities/proof-upload-intent.entity';
 import { RouteRunMessage, RouteRunMessageSenderRole } from './entities/route-run-message.entity';
 import { Driver } from '../drivers/entities/driver.entity';
@@ -1261,7 +1262,36 @@ export class RouteRunsService {
     return { processedRoutes: routes.length, eligibleStops };
   }
 
-  async board(actor?: Actor): Promise<RouteRunsBoardResponse> {
+  private async withBoardProofStatus(stops: RouteRunStop[], organizationId: string) {
+    const scoped = stops.filter(stop => stop.organizationId === organizationId);
+    if (!scoped.length) return scoped;
+    const byStop = new Map<string, ProofArtifact[]>();
+    // Bound the query parameters, and do not load proof files or storage URIs.
+    for (let i = 0; i < scoped.length; i += 500) {
+      const proofs = await this.proofs.find({
+        where: { organizationId, routeRunStopId: In(scoped.slice(i, i + 500).map(stop => stop.id)) },
+        select: { id: true, routeRunStopId: true, type: true, metadata: true },
+      });
+      for (const proof of proofs) {
+        const list = byStop.get(proof.routeRunStopId) ?? [];
+        list.push(proof);
+        byStop.set(proof.routeRunStopId, list);
+      }
+    }
+    return scoped.map(stop => {
+      const status = this.getStopProofStatus(stop, byStop.get(stop.id) ?? []);
+      // Use the detail validator, but keep proof identifiers and content out of the board.
+      return { ...stop, proofStatus: {
+        proofRequired: status.proofRequired, requiredProofComplete: status.requiredProofComplete,
+        proofCaptured: status.proofCaptured, signatureCaptured: status.signatureCaptured,
+        bolCaptured: status.bolCaptured, documentsCaptured: status.documentsCaptured,
+        bolSkipped: status.bolSkipped, documentsSkipped: status.documentsSkipped,
+        proofCount: status.proofCount, capturedCount: status.capturedCount, skippedCount: status.skippedCount,
+      } };
+    });
+  }
+
+  async board(actor?: Actor, includeProofStatus = false): Promise<RouteRunsBoardResponse> {
     const organizationId = actor?.organizationId;
     const routes = await this.routes.find({
       where: this.routeListWhere(organizationId),
@@ -1303,7 +1333,9 @@ export class RouteRunsService {
     return {
       ok: true,
       routes,
-      routeRunStops: stops,
+      routeRunStops: includeProofStatus && organizationId
+        ? await this.withBoardProofStatus(stops, organizationId)
+        : stops,
       exceptions,
       dispatchReadiness,
     };
@@ -1725,7 +1757,14 @@ export class RouteRunsService {
     return { ok: true, stop, exception };
   }
 
-  async addProof(stopId: string, payload: { type: string; uri: string; metadata?: Record<string, unknown> }, actor?: Actor) {
+  async proofReceipt(stopId: string, actionId: string, actor?: Actor) {
+    return this.withActiveStopRead(stopId, actor, async (current, manager) => {
+      const result = await readCapture(manager, proofScope(current, actor?.userId, actionId));
+      return { status: result?.status ?? 'missing', proofId: result?.proof?.id ?? null };
+    });
+  }
+
+  async addProof(stopId: string, payload: { actionId?: string; type: string; uri: string; metadata?: Record<string, unknown> }, actor?: Actor) {
     const stop = await this.getStop(stopId, actor);
     const proofType = String(payload.type || '').trim().toUpperCase();
     const metadata = payload.metadata || {};
@@ -1741,7 +1780,14 @@ export class RouteRunsService {
         throw new BadRequestException('Signature proof requires a valid drawn trace');
       }
     }
-    const proof = await this.withActiveStopMutation(stopId, actor, async (current, manager, route) => {
+    const digest = payload.actionId ? proofDigest([proofType, payload.uri, metadata]) : '';
+    const { proof, replayed } = await this.withActiveStopMutation(stopId, actor, async (current, manager, route) => {
+      const scope = payload.actionId && proofScope(current, actor?.userId, payload.actionId);
+      if (scope) {
+        const prior = await replayCapture(manager, scope, proofType, digest);
+        if (prior) return { proof: prior, replayed: true };
+      }
+      if (!this.isOutstandingStop(current)) throw new BadRequestException('Stop is no longer active');
       const saved = await manager.getRepository(ProofArtifact).save(this.proofs.create({
         organizationId: current.organizationId,
         routeRunStopId: current.id,
@@ -1750,6 +1796,7 @@ export class RouteRunsService {
         createdByUserId: actor?.userId || null,
         metadata,
       }));
+      if (scope) await reserveCapture(manager, scope, proofType, digest, null, saved.id);
       await manager.getRepository(StopEvent).save(this.stopEvents.create({
         organizationId: current.organizationId,
         routeRunStopId: current.id,
@@ -1760,8 +1807,9 @@ export class RouteRunsService {
       await this.stageWebhookEvent(manager, route.organizationId, 'proof.captured', {
         stop: current, proof: saved,
       });
-      return saved;
+      return { proof: saved, replayed: false };
     });
+    if (replayed) return { ok: true, proof };
     this.audit.record({
       actorId: actor?.userId || 'system',
       actorType: 'user',
@@ -1777,7 +1825,7 @@ export class RouteRunsService {
 
   async addProofFile(
     stopId: string,
-    payload: { type: 'BOL' | 'DOCUMENT'; metadata?: string },
+    payload: { actionId?: string; type: 'BOL' | 'DOCUMENT'; metadata?: string },
     file: UploadedProofFile | undefined,
     actor?: Actor,
   ) {
@@ -1809,14 +1857,23 @@ export class RouteRunsService {
       buffer: file.buffer,
     };
     const planned = this.getProofStorage().planProofFile(fileInput);
+    const digest = payload.actionId ? proofDigest([
+      proofType, fileInput.originalName, resolvedMimeType, file.buffer.length, planned.metadata.checksumSha256, userMetadata,
+    ]) : '';
     // The reservation commits before storage. If the process dies or PUT times out,
     // an operator can locate the exact possible object without exposing it as proof.
-    const intent = await this.withActiveStopMutation(stopId, actor, async (current, manager) => {
+    const reservation = await this.withActiveStopMutation(stopId, actor, async (current, manager) => {
       if (current.organizationId !== fileInput.organizationId || current.id !== fileInput.routeRunStopId) {
         throw new ServiceUnavailableException('Proof ownership changed before upload');
       }
+      const scope = payload.actionId && proofScope(current, actor?.userId, payload.actionId);
+      if (scope) {
+        const prior = await replayCapture(manager, scope, proofType, digest);
+        if (prior) return { replay: prior };
+      }
+      if (!this.isOutstandingStop(current)) throw new BadRequestException('Stop is no longer active');
       const repository = manager.getRepository(ProofUploadIntent);
-      return repository.save(repository.create({
+      const intent = await repository.save(repository.create({
         organizationId: current.organizationId,
         routeRunStopId: current.id,
         storageUri: planned.uri,
@@ -1827,11 +1884,18 @@ export class RouteRunsService {
         proofId: null,
         settledAt: null,
       }));
+      if (scope) await reserveCapture(manager, scope, proofType, digest, intent.id, null);
+      return { intent };
     });
+    if (reservation.replay) return { ok: true, proof: reservation.replay };
+    const { intent } = reservation;
     let storedForCleanup: StoredProofFile | undefined;
     let savedProof!: { proof: ProofArtifact; stored: StoredProofFile };
     try {
       savedProof = await this.withActiveStopMutation(stopId, actor, async (current, manager, route) => {
+        if (!this.isOutstandingStop(current) || current.routeId !== stop.routeId) {
+          throw new BadRequestException('Stop is no longer active');
+        }
         const intentRepository = manager.getRepository(ProofUploadIntent);
         const currentIntent = await intentRepository.findOne({
           where: { id: intent.id, organizationId: current.organizationId, routeRunStopId: current.id, status: 'pending' },
@@ -1881,6 +1945,9 @@ export class RouteRunsService {
         currentIntent.proofId = proof.id;
         currentIntent.settledAt = new Date();
         await intentRepository.save(currentIntent);
+        if (payload.actionId) {
+          await settleCapture(manager, proofScope(current, actor?.userId, payload.actionId), intent.id, proof.id);
+        }
         await this.stageWebhookEvent(manager, route.organizationId, 'proof.captured', {
           stop: current, proof,
         });
@@ -1937,6 +2004,7 @@ export class RouteRunsService {
       source: 'driver-pwa',
     };
     const proof = await this.withActiveStopMutation(stopId, actor, async (current, manager) => {
+      if (!this.isOutstandingStop(current)) throw new BadRequestException('Stop is no longer active');
       const proofRepository = manager.getRepository(ProofArtifact);
       const existing = await proofRepository.findOne({
         where: {
@@ -2132,8 +2200,13 @@ export class RouteRunsService {
 
   async markRouteMessagesRead(
     routeId: string,
+    messageIds: string[],
     actor?: Actor,
   ): Promise<RouteRunMessagesResponse> {
+    if (!Array.isArray(messageIds) || !messageIds.length || messageIds.length > 100) {
+      throw new BadRequestException('Provide between one and 100 observed message IDs');
+    }
+    const observed = new Set(messageIds);
     this.getMessagesRepository();
     return this.withActiveRouteMutation(routeId, actor, async (route, manager) => {
       const repository = manager.getRepository(RouteRunMessage);
@@ -2144,6 +2217,7 @@ export class RouteRunsService {
       const now = new Date();
       const senderRole = this.getMessageSenderRole(actor);
       const changed = messages.filter((message) => {
+        if (!observed.has(message.id)) return false;
         if (senderRole === 'DRIVER') {
           if (message.senderRole === 'DRIVER' || message.readByDriverAt) return false;
           message.readByDriverAt = now;

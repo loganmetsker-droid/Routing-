@@ -323,6 +323,10 @@ async function clickAuditableControls(page: Page, routePath: string) {
   const loadControls = async () => {
     await gotoReady(page, routePath, { settle: false });
     if (readyMarker) await expect(page.getByTestId(readyMarker)).toBeVisible();
+    if (routePath === '/dashboard') {
+      // The shell can be visible before Today has any controls to audit.
+      await expect(page.getByRole('button', { name: 'Open dispatch', exact: true })).toBeVisible();
+    }
   };
   await loadControls();
   const inventory = await collectInteractiveInventory(page);
@@ -1033,10 +1037,14 @@ test.describe('launch UI audit', () => {
           mapTarget.title,
           `${route.slug}: every interactive map target must have an accessible name: ${mapTarget.html}`,
         ).not.toBe('');
-        const target = page.getByTitle(mapTarget.title, { exact: true }).first();
+        const marker = mapTarget.className.includes('leaflet-marker-icon');
+        // Planning moves zoom actions out of the overlay so pins remain clickable.
+        // Require exactly one accessible control, whether it's native Leaflet or the toolbar.
+        const target = marker
+          ? page.getByTitle(mapTarget.title, { exact: true }).first()
+          : page.getByRole('button', { name: mapTarget.title, exact: true });
         await expect(target).toBeVisible();
         const before = await collectOutcomeSignals(page);
-        const marker = mapTarget.className.includes('leaflet-marker-icon');
         if (marker) {
           await target.press('Enter');
         } else {
@@ -1045,6 +1053,7 @@ test.describe('launch UI audit', () => {
         await page.waitForTimeout(marker ? 400 : 650);
         const after = await collectOutcomeSignals(page);
         expect(JSON.stringify(after), `${route.slug}: ${mapTarget.title}`).not.toBe(JSON.stringify(before));
+        if (!marker) expect(after.mapState, `${route.slug}: ${mapTarget.title}`).not.toEqual(before.mapState);
         checks.push({
           route: route.slug,
           control: mapTarget.title,

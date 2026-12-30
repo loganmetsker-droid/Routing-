@@ -19,6 +19,8 @@ for (const mode of ['light', 'dark']) {
         routeStatusBreakdown: [{ status: 'assigned', count: 7 }],
         exceptionStatusBreakdown: [{ status: 'OPEN', count: 2 }],
       };
+      const { routeStatusBreakdown, ...summary } = report;
+      const envelope = { data: { ...summary, items: routeStatusBreakdown, total: routeStatusBreakdown.length } };
       let status = 503;
       let reads = 0;
       let hold = false;
@@ -26,7 +28,7 @@ for (const mode of ['light', 'dark']) {
       await page.route('**/api/metrics/overview', async route => {
         reads++;
         if (hold) await new Promise<void>(resolve => { release = resolve; });
-        await route.fulfill({ status, json: status === 200 ? report : { message: 'Report unavailable' } });
+        await route.fulfill({ status, json: status === 200 ? (mode === 'light' ? envelope : report) : { message: 'Report unavailable' } });
       });
       await page.goto('/analytics?dataMode=live', { waitUntil: 'domcontentloaded' });
       await expect(page.getByRole('heading', { name: 'Reports', level: 1, exact: true })).toHaveCount(1);

@@ -197,14 +197,19 @@ export async function startStaffSupportSession(
   let closing: Promise<void> | null = null;
   const basePath = `/api/staff/support-sessions/${encodeURIComponent(id)}`;
   const targetPath = `${basePath}/organizations/${encodeURIComponent(organizationId)}`;
-  const isActive = () => capability !== null && Date.parse(expiresAt) > Date.now();
+  let effectiveExpiry = expiresAt;
+  const isActive = () => capability !== null && Date.parse(effectiveExpiry) > Date.now();
   const confirmsRevocation = (record: SupportRevocation | null, requireTarget: boolean) =>
     record?.id === id && (record.targetOrganizationId === organizationId ||
       (!requireTarget && record.targetOrganizationId === undefined)) &&
     typeof record.revokedAt === 'string' && validOptionalIsoTime(record.revokedAt);
   const revokeAndConfirm = async () => {
     try {
-      const revoked = await read<SupportRevocation>(basePath, { method: 'DELETE' });
+      // A pagehide can otherwise cancel the close during CORS preflight.
+      // Only this bodyless revocation may finish after navigation.
+      const revoked = await read<SupportRevocation>(basePath, {
+        method: 'DELETE', keepalive: true, redirect: 'error',
+      });
       if (!confirmsRevocation(revoked, false)) {
         throw new Error('Support session revocation could not be confirmed.');
       }
@@ -240,6 +245,11 @@ export async function startStaffSupportSession(
         capability = null;
         throw new Error('Support readback did not match the active session.');
       }
+      // Concurrent reads can arrive out of order. A previous, longer deadline
+      // must never restore time removed by a scoped read or availability check.
+      if (Date.parse(result.supportSession.expiresAt) < Date.parse(effectiveExpiry)) {
+        effectiveExpiry = result.supportSession.expiresAt;
+      }
       return result;
     } catch (error) {
       if (error instanceof ApiError && (error.status === 401 || error.status === 403)) capability = null;
@@ -262,7 +272,7 @@ export async function startStaffSupportSession(
   return {
     id,
     organizationId,
-    expiresAt,
+    get expiresAt() { return effectiveExpiry; },
     isActive,
     async checkAvailability() {
       try {

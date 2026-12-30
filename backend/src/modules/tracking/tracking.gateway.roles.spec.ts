@@ -63,6 +63,23 @@ describe('TrackingGateway fleet-read roles', () => {
     errorLog.mockRestore();
   });
 
+  it('uses the authenticated fleet, forwards the run and broadcasts only the first persisted accuracy', async () => {
+    const { gateway, service, client, authority } = fixture(['DRIVER']);
+    const point = { vehicleId: 'vehicle-1', lat: 39, lng: -105, timestamp: '2026-09-29T11:00:00.000Z',
+      routeRunId: 'run-1', accuracyMeters: 12.25, organizationId: 'other' };
+    service.ingestTelemetry.mockResolvedValueOnce({ ...point, persisted: true })
+      .mockResolvedValueOnce({ ...point, persisted: false, currentPositionUpdated: false });
+    await gateway.handleDriverLocation(client as never, point);
+    expect(service.ingestTelemetry).toHaveBeenCalledWith(expect.objectContaining({
+      organizationId: 'org-1', metadata: { routeRunId: 'run-1', accuracyMeters: 12.25 },
+    }), expect.objectContaining({ organizationId: 'org-1' }));
+    const duplicate = await gateway.handleDriverLocation(client as never, point);
+    expect(duplicate.data).toMatchObject({ duplicate: true, currentPositionUpdated: false });
+    expect(authority.emit).toHaveBeenCalledTimes(1);
+    expect(authority.emit).toHaveBeenCalledWith('tracking:org:org-1', 'vehicle:location-update',
+      expect.objectContaining({ organizationId: 'org-1', accuracyMeters: 12.25 }), expect.anything());
+  });
+
   it('stores late driver history without broadcasting it as the current location', async () => {
     const { gateway, service, client, authority } = fixture(['DRIVER']);
     service.ingestTelemetry.mockResolvedValueOnce({

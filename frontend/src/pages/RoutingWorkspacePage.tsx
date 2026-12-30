@@ -56,6 +56,7 @@ import {
   type DriverRecord,
   type VehicleRecord,
 } from '../services/api.types';
+import { isAccessDeniedError } from '../services/apiClient';
 import { useDriversQuery, useVehiclesQuery } from '../services/fleetApi';
 import { useJobsQuery } from '../services/jobsApi';
 import { useCurrentOrganizationQuery } from '../services/organizationsApi';
@@ -781,8 +782,37 @@ function buildMarketingPlannerSeed(serviceDate: string) {
 }
 
 
+function RoutingReadError({ denied, retrying, retry }: {
+  denied: boolean;
+  retrying: boolean;
+  retry: () => void;
+}) {
+  return (
+    <Alert severity="error">
+      <Typography component="h2" variant="subtitle1">
+        {denied ? 'Routing access unavailable' : 'Routing data unavailable'}
+      </Typography>
+      {denied
+        ? 'Check your fleet access before retrying.'
+        : 'The complete route day could not be loaded. Check your connection and retry.'}
+      <Box mt={1}>
+        <Button variant="outlined" color="inherit" disabled={retrying} onClick={retry}>
+          Retry routing data
+        </Button>
+      </Box>
+    </Alert>
+  );
+}
+
 export default function RoutingWorkspacePage() {
   const organization = useCurrentOrganizationQuery();
+  if (organization.isError) {
+    return <RoutingReadError
+      denied={isAccessDeniedError(organization.error)}
+      retrying={organization.isFetching}
+      retry={() => void organization.refetch()}
+    />;
+  }
   // Resolve the initial service day once, before fetching a plan. A background
   // organization refresh must not change the day a dispatcher is editing.
   if (organization.isLoading) return <RoutingWorkspaceSkeleton />;
@@ -923,6 +953,11 @@ function RoutingWorkspace({ timezone }: { timezone: ReturnType<typeof resolvePod
   const vehiclesQuery = useVehiclesQuery();
   const driversQuery = useDriversQuery();
   const plannerQuery = usePlannerQuery(serviceDate);
+  // A failed refetch can retain the previous result. Never present those
+  // cached rows as an authorized plan, or turn a failed read into an empty day.
+  const failedReads = isLocalPlannerScenario ? [] :
+    [jobsQuery, vehiclesQuery, driversQuery, plannerQuery].filter(query => query.isError);
+  const planAvailable = failedReads.length === 0;
   const driverFamiliarityShapeKey = useMemo(
     () => [
       ...stops.map((stop) => `${stop.id}:${stop.routePlanGroupId}:${stop.jobStopId}`),
@@ -931,10 +966,10 @@ function RoutingWorkspace({ timezone }: { timezone: ReturnType<typeof resolvePod
     [drivers, stops],
   );
   const publishReadinessQuery = useRoutePlanPublishReadinessQuery(
-    routingWorkspaceCapabilities.publishReadinessApi ? plan?.id : null,
+    planAvailable && routingWorkspaceCapabilities.publishReadinessApi ? plan?.id : null,
   );
   const driverFamiliarityQuery = useRoutePlanDriverFamiliarityQuery(
-    plan?.id,
+    planAvailable ? plan?.id : null,
     driverFamiliarityShapeKey,
     isLocalPlannerScenario
       ? {
@@ -2013,7 +2048,8 @@ function RoutingWorkspace({ timezone }: { timezone: ReturnType<typeof resolvePod
         if (publishResult?.ok !== true || !isConfirmedPublishedPlan(publishResult.routePlan, plan.id)) {
           throw new Error('The server did not confirm publication. Refresh the route day before dispatching.');
         }
-        const refreshedPlan = (await plannerQuery.refetch()).data?.plan;
+        const readback = await plannerQuery.refetch();
+        const refreshedPlan = readback.isSuccess ? readback.data.plan : null;
         if (!isConfirmedPublishedPlan(refreshedPlan, plan.id)) {
           throw new Error('Publication could not be verified from the route day. Refresh before dispatching.');
         }
@@ -2184,11 +2220,13 @@ function RoutingWorkspace({ timezone }: { timezone: ReturnType<typeof resolvePod
     if (!plan?.id) return;
     setSaving(true);
     setError(null);
+    setRoutingActionNotice(null);
     try {
       if (forcedFailure === 'save-draft') {
         throw new Error(draftActionFailureMessage);
       }
-      await plannerQuery.refetch();
+      const readback = await plannerQuery.refetch();
+      if (!readback.isSuccess) return;
       setRoutingActionNotice(
         hasDurableDraftSave
           ? 'Route draft saved.'
@@ -2710,6 +2748,17 @@ function RoutingWorkspace({ timezone }: { timezone: ReturnType<typeof resolvePod
       return true;
     });
   }, [groupedStops, vehicleQuickFilter, vehicleSearch, vehicles]);
+
+  if (!planAvailable) {
+    return <RoutingReadError
+      denied={failedReads.some(query => isAccessDeniedError(query.error))}
+      retrying={failedReads.some(query => query.isFetching)}
+      retry={() => {
+        setRoutingActionNotice(null);
+        failedReads.forEach(query => void query.refetch());
+      }}
+    />;
+  }
 
   if (loading || (!isLocalPlannerScenario && plannerQuery.isLoading)) {
     return <RoutingWorkspaceSkeleton />;

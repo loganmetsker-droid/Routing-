@@ -27,7 +27,7 @@ describe('Concurrent revocation versus heartbeat', () => {
         const strategy = Object.assign(Object.create(JwtStrategy.prototype), {
           configService: { get: () => 'true' }, authSessions: repository,
         });
-        const result = transport === 'http' ? strategy.validate(payload) : authenticateSocket(
+        const result = transport === 'http' ? strategy.validate({}, payload) : authenticateSocket(
           { verifyAsync: async () => payload } as any,
           { handshake: { auth: { token: 'test-token' }, headers: {}, query: {} } } as any,
           repository,

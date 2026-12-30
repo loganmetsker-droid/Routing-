@@ -25,12 +25,14 @@ const normalizeTrackingLocation = (
   const value = isRecord(location) ? location : {};
   const nestedLocation = isRecord(value.location) ? value.location : {};
   // A null or blank reading is not a reported position at zero degrees.
-  const numericCoordinate = (raw: unknown) =>
+  const numericReading = (raw: unknown) =>
     typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN;
-  const latitude = numericCoordinate(
+  const speed = numericReading(value.speed);
+  const heading = numericReading(value.heading);
+  const latitude = numericReading(
     value.latitude ?? value.lat ?? nestedLocation.lat ?? nestedLocation.latitude,
   );
-  const longitude = numericCoordinate(
+  const longitude = numericReading(
     value.longitude ?? value.lng ?? nestedLocation.lng ?? nestedLocation.longitude,
   );
 
@@ -59,10 +61,8 @@ const normalizeTrackingLocation = (
     longitude,
     ...(typeof value.accuracyMeters === 'number' && Number.isFinite(value.accuracyMeters) && value.accuracyMeters >= 0
       ? { accuracyMeters: value.accuracyMeters } : {}),
-    speed: Number.isFinite(Number(value.speed)) ? Number(value.speed) : undefined,
-    heading: Number.isFinite(Number(value.heading))
-      ? Number(value.heading)
-      : undefined,
+    speed: Number.isFinite(speed) ? speed : undefined,
+    heading: Number.isFinite(heading) ? heading : undefined,
     timestamp,
     vehicleInfo:
       isRecord(value.vehicleInfo) ||
@@ -87,19 +87,23 @@ const normalizeTrackingLocation = (
   };
 };
 
+// HTTP moves the first collection to items. Socket and older responses
+// keep the named field. Never present a truncated HTTP list as an empty map.
+function trackingRows(data: JsonRecord, name: 'vehicles' | 'history'): unknown[] | null {
+  const rows = 'items' in data ? data.items : data[name];
+  return Array.isArray(rows) && (!('total' in data) || data.total === rows.length) ? rows : null;
+}
+
 const normalizeTrackingSnapshot = (
   payload: unknown,
-): TrackingLocationsSnapshot => {
+): TrackingLocationsSnapshot | null => {
   const data = isRecord(payload)
     ? isRecord(payload.data)
       ? payload.data
       : payload
     : {};
-  const rawVehicles = Array.isArray(data)
-    ? data
-    : Array.isArray(data.vehicles)
-      ? data.vehicles
-      : [];
+  const rawVehicles = trackingRows(data, 'vehicles');
+  if (!rawVehicles) return null;
   const vehicles = rawVehicles
     .map(normalizeTrackingLocation)
     .filter(
@@ -132,7 +136,8 @@ export const normalizeTrackingHistoryResponse = (
 ): TrackingVehicleHistory => {
   const unwrapped = unwrapApiData<unknown>(payload);
   const value = isRecord(unwrapped) ? unwrapped : {};
-  const rawHistory = Array.isArray(value.history) ? value.history : [];
+  const rawHistory = trackingRows(value, 'history');
+  if (!rawHistory) throw new Error('Location history is incomplete. Please refresh.');
   const history = rawHistory
     .map(normalizeTrackingLocation)
     .filter(
@@ -261,7 +266,9 @@ export const getTrackingLocations = async (): Promise<TrackingLocationsSnapshot>
   const response = await apiFetch('/api/tracking/overview');
   const payload = await response.json();
   const data = unwrapApiData<unknown>(payload);
-  return normalizeTrackingSnapshot(data);
+  const snapshot = normalizeTrackingSnapshot(data);
+  if (!snapshot) throw new Error('Tracking data is incomplete. Please refresh.');
+  return snapshot;
 };
 
 export const subscribeToTrackingLocations = (
@@ -274,7 +281,8 @@ export const subscribeToTrackingLocations = (
 
   const socket = getTrackingSocket();
   const handleSnapshot = (payload: unknown) => {
-    onSnapshot(normalizeTrackingSnapshot(payload));
+    const snapshot = normalizeTrackingSnapshot(payload);
+    if (snapshot) onSnapshot(snapshot);
   };
   const handleConnect = () => {
     socket.emit('subscribe:locations');
@@ -306,7 +314,7 @@ export const getVehicleTrackingHistory = async (
   hours = 24,
 ): Promise<TrackingVehicleHistory> => {
   if (!vehicleId) {
-    return normalizeTrackingHistoryResponse({}, vehicleId, hours);
+    return normalizeTrackingHistoryResponse({ history: [] }, vehicleId, hours);
   }
 
   if (isPreview()) {

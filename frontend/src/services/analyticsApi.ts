@@ -1,4 +1,4 @@
-import { unwrapApiData } from '@shared/contracts';
+import { isApiListData, unwrapApiData } from '@shared/contracts';
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from './api.session';
 import {
@@ -174,6 +174,12 @@ export const normalizeOverview = (value: unknown): AnalyticsOverviewRecord => {
   const fallback = defaultOverview();
   const timedStops = sampleSize(serviceLevel.timedStops);
   const proofScopeStops = sampleSize(serviceLevel.proofScopeStops);
+  // The HTTP interceptor lifts the first array into items. Only use it for
+  // routes when the separate exception series is accounted for.
+  const routeStatuses = !('routeStatusBreakdown' in record)
+    && Array.isArray(record.exceptionStatusBreakdown) && isApiListData(record)
+    ? record.items
+    : record.routeStatusBreakdown;
 
   return {
     generatedAt:
@@ -249,7 +255,7 @@ export const normalizeOverview = (value: unknown): AnalyticsOverviewRecord => {
           ? workload.openExceptions
           : Number(workload.openExceptions || 0),
     },
-    routeStatusBreakdown: normalizeBreakdown(record.routeStatusBreakdown),
+    routeStatusBreakdown: normalizeBreakdown(routeStatuses),
     exceptionStatusBreakdown: normalizeBreakdown(record.exceptionStatusBreakdown),
   };
 };

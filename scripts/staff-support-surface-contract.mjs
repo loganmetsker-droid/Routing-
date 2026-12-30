@@ -22,7 +22,11 @@ const fileParams = new Set(['UploadedFile', 'UploadedFiles']);
 // confirmation. None grant staff support-session access to these operations.
 // Job signature choices are tenant-scoped owner/admin/dispatcher writes only.
 // The staff support write allowlist remains unchanged.
-export const INVENTORIED_SURFACE_SHA256 = '9bf8f7e2d76093b8425967e1b7c102208b84f99cec393028713a596a129c5445';
+// Proof retry adds only an actor-, fleet- and stop-scoped receipt GET (status and
+// proof ID). It is not a Staff workspace action and adds no write permission.
+// Customer access probe: authenticated GET, no content or session refresh.
+// No additional Staff privileges or writes.
+export const INVENTORIED_SURFACE_SHA256 = '43e3f08bb56805af1efff05b577df852b6f36fc3a6ea7577afae888fb40e97cc';
 
 export const APPROVED_SUPPORT_WRITE_IDS = [
   'HTTP_WRITE|backend/src/modules/staff-operations/staff-support-sessions.controller.ts|StaffSupportSessionsController.start|POST staff/support-sessions',

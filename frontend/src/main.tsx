@@ -1,4 +1,5 @@
 import ReactDOM from 'react-dom/client';
+import { customerAppHostname, publicSiteOrigin } from './services/publicSiteLinks';
 import './styles/index.css';
 
 const publicMarketingPaths = new Set([
@@ -37,8 +38,8 @@ async function bootstrap() {
   }
 
   const pathname = normalizedPathname(window.location.pathname);
-  if (window.location.hostname === 'app.trytrovan.com' && publicMarketingPaths.has(pathname)) {
-    window.location.replace(pathname === '/' ? '/login' : `https://trytrovan.com${pathname}`);
+  if (window.location.hostname === customerAppHostname && publicMarketingPaths.has(pathname)) {
+    window.location.replace(pathname === '/' ? '/login' : `${publicSiteOrigin}${pathname}`);
     return;
   }
   if (!publicMarketingPaths.has(pathname)) document.getElementById('public-fallback')?.remove();

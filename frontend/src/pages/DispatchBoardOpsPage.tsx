@@ -1,3 +1,4 @@
+import { useVisibleReceipts } from '../features/dispatch/useVisibleReceipts';
 import { useEffect, useMemo, useState } from 'react';
 import { Link as RouterLink } from '../router';
 import {
@@ -35,7 +36,7 @@ import { getTrackingLocations } from '../services/trackingApi';
 import { fleetMapSnapshot } from './fleet-map/fleetMapSnapshot';
 import { usePublishDeskSelection } from './fleet-map/monitorSession';
 import { runDispatchBatch } from './dispatchBatch';
-import { ApiError } from '../services/apiClient';
+import { isAccessDeniedError } from '../services/apiClient';
 import { StatusPill as BaseStatusPill, type StatusPillTone } from '../components/StatusPill';
 import { SurfacePanel } from '../components/SurfacePanel';
 import LoadingState from '../components/ui/LoadingState';
@@ -289,12 +290,17 @@ export default function DispatchBoardOpsPage() {
   const jobs = jobsQuery.data ?? [];
   const drivers = driversQuery.data ?? [];
   const vehicles = vehiclesQuery.data ?? [];
-  const loading =
-    boardQuery.isLoading ||
-    routesQuery.isLoading ||
-    jobsQuery.isLoading ||
-    driversQuery.isLoading ||
-    vehiclesQuery.isLoading;
+  const sources = [
+    { name: 'Dispatch board', query: boardQuery },
+    { name: 'Routes', query: routesQuery },
+    { name: 'Jobs', query: jobsQuery },
+    { name: 'Drivers', query: driversQuery },
+    { name: 'Vehicles', query: vehiclesQuery },
+  ];
+  const loading = sources.some(({ query }) => query.isLoading);
+  const failedSources = sources.filter(({ query }) => query.isError);
+  const accessDenied = failedSources.some(({ query }) => isAccessDeniedError(query.error));
+  const unavailable = accessDenied || failedSources.some(({ query }) => !query.data);
 
   const jobById = useMemo(
     () => new Map(jobs.map((job) => [job.id, job])),
@@ -371,9 +377,13 @@ export default function DispatchBoardOpsPage() {
     orderedRouteLanes.find((item) => item.route.id === selectedRouteId) ||
     orderedRouteLanes[0] ||
     null;
-  const selectedRouteMessagesQuery = useRouteRunMessagesQuery(selectedLane?.route.id || '');
+  // Hooks run even when the desk returns its loading or access-denied screen.
+  // Only a lane in the current, usable board can drive messages or another window.
+  const activeRouteId = loading || unavailable ? null : selectedLane?.route.id ?? null;
+  const selectedRouteMessagesQuery = useRouteRunMessagesQuery(activeRouteId || '');
   const selectedRouteMessages = selectedRouteMessagesQuery.data?.messages || [];
-  usePublishDeskSelection(boardQuery.isSuccess && routesQuery.isSuccess ? selectedRouteId : null);
+  const receiptList = useVisibleReceipts(activeRouteId || '', selectedRouteMessages, 'DISPATCH');
+  usePublishDeskSelection(boardQuery.isSuccess && routesQuery.isSuccess ? activeRouteId : null);
 
   const mapSnapshot = useMemo(() => fleetMapSnapshot(
     buildDispatchMapRoutes({ routes, jobs, drivers, vehicles }),
@@ -630,18 +640,9 @@ export default function DispatchBoardOpsPage() {
     return <LoadingState label="Loading dispatch board..." minHeight="50vh" />;
   }
 
-  const sources = [
-    { name: 'Dispatch board', query: boardQuery },
-    { name: 'Routes', query: routesQuery },
-    { name: 'Jobs', query: jobsQuery },
-    { name: 'Drivers', query: driversQuery },
-    { name: 'Vehicles', query: vehiclesQuery },
-  ];
-  const failedSources = sources.filter(source => source.query.isError);
-  const accessDenied = failedSources.some(({ query }) => query.error instanceof ApiError && [401, 403].includes(query.error.status));
   const retryFailedSources = () => { void Promise.all(failedSources.map(({ query }) => query.refetch())); };
   const retryingSources = failedSources.some(({ query }) => query.isFetching);
-  if (accessDenied || failedSources.some(({ query }) => !query.data)) {
+  if (unavailable) {
     return (
       <Stack spacing={2}>
         <Typography component="h2" variant="h5">{accessDenied ? 'Dispatch access unavailable' : 'Dispatch data unavailable'}</Typography>
@@ -1222,7 +1223,7 @@ export default function DispatchBoardOpsPage() {
 
             <SurfacePanel variant="subtle" padding={1}>
               <Typography variant="subtitle2" sx={{ mb: 1, fontWeight: 600 }}>Route conversation</Typography>
-              <Stack spacing={0.75}>
+              <Stack ref={receiptList} spacing={0.75}>
                 {selectedRouteMessages.slice(-5).reverse().map((message) => (
                   <Stack key={message.id} direction="row" spacing={0.9} alignItems="flex-start">
                     <Box
@@ -1254,7 +1255,8 @@ export default function DispatchBoardOpsPage() {
                           {formatClock(message.createdAt)}
                         </Typography>
                       </Stack>
-                      <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block' }}>
+                      <Typography data-receipt-id={message.id} variant="caption" color="text.secondary"
+                        sx={{ display: 'block', overflowWrap: 'anywhere', whiteSpace: 'pre-line' }}>
                         {message.body}
                       </Typography>
                     </Box>

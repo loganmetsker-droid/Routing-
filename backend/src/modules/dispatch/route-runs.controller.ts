@@ -5,8 +5,10 @@ import {
   Get,
   Header,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
+  Query,
   Req,
   Res,
   StreamableFile,
@@ -25,6 +27,7 @@ import {
   CreateDispatchExceptionDto,
   DispatchRouteRunDto,
   ReassignRouteRunDto,
+  ReadRouteMessagesDto,
   RouteRunMessageDto,
   StopNoteDto,
   StopProofDecisionDto,
@@ -58,7 +61,9 @@ export class RouteRunsController {
 
   @Get('dispatch/board')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
-  board(@Req() req: AuthenticatedRequest) { return this.routeRuns.board(req.user); }
+  board(@Req() req: AuthenticatedRequest, @Query('proofStatus') proofStatus?: string) {
+    return this.routeRuns.board(req.user, proofStatus === 'true');
+  }
 
   @Get('route-runs')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER')
@@ -86,8 +91,8 @@ export class RouteRunsController {
 
   @Post('route-runs/:id/messages/read')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER', 'DRIVER')
-  markMessagesRead(@Req() req: AuthenticatedRequest, @Param('id') routeId: string) {
-    return this.routeRuns.markRouteMessagesRead(routeId, req.user);
+  markMessagesRead(@Req() req: AuthenticatedRequest, @Param('id') routeId: string, @Body() body: ReadRouteMessagesDto) {
+    return this.routeRuns.markRouteMessagesRead(routeId, body.messageIds, req.user);
   }
 
   @Post('route-runs/:id/share-link')
@@ -151,6 +156,14 @@ export class RouteRunsController {
   @Get('route-run-stops/:id/proofs')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'VIEWER', 'DRIVER')
   proofs(@Req() req: AuthenticatedRequest, @Param('id') stopId: string) { return this.routeRuns.getStopProofs(stopId, req.user); }
+
+  @Get('route-run-stops/:id/proof-actions/:actionId')
+  @Header('Cache-Control', 'private, no-store')
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'DRIVER')
+  proofReceipt(@Req() req: AuthenticatedRequest, @Param('id') stopId: string,
+    @Param('actionId', new ParseUUIDPipe({ version: '4' })) actionId: string) {
+    return this.routeRuns.proofReceipt(stopId, actionId, req.user);
+  }
 
   @Post('route-run-stops/:id/mark-arrived')
   @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'DRIVER')

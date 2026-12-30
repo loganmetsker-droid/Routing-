@@ -19,7 +19,9 @@ for (const width of [1536, 898, 390]) {
       const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
       await page.route('**/api/public/tracking/**', route => route.fulfill({ json: payload() }));
       await page.goto('/track/synthetic-lifetime?dataMode=live');
-      await expect(page.getByRole('heading', { name: 'Delivery completed', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Route completed', exact: true })).toBeVisible();
+      await expect(page.getByText('This does not confirm an individual delivery.', { exact: false })).toBeVisible();
+      await expect(page.getByText(/Delivery completed|Delivery status/i)).toHaveCount(0);
       await expect(page.getByText('Live location is no longer shared.', { exact: false })).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Vehicle', exact: true })).toHaveCount(0);
       await expect(page.getByText('39.750', { exact: false })).toHaveCount(0);
@@ -33,6 +35,38 @@ for (const width of [1536, 898, 390]) {
   }
 }
 
+test('HTTP items render as stops only while shared; a missing expiry hides the page', async ({ page }) => {
+  await page.clock.install();
+  const { stops: _stops, ...active } = payload('active', '');
+  const items = [
+    { id: 'public-stop-1', stopSequence: 1, status: 'ARRIVED' },
+    { id: 'public-stop-2', stopSequence: 2, status: 'DISPATCHED' },
+  ];
+  let data: Record<string, unknown> = { ...active, items, total: 2 };
+  await page.route('**/api/public/tracking/**', route => route.fulfill({ json: { data } }));
+  await page.goto('/track/synthetic-lifetime?dataMode=live');
+  await expect(page.getByText('2 stops', { exact: true })).toBeVisible();
+  await expect(page.getByText('Stop 2', { exact: true })).toBeVisible();
+  data = { ...data, locationSharing: { state: 'summary', reason: 'reassigned' } };
+  await page.clock.fastForward(15_100);
+  await expect(page.getByText(/Last reported route status: in progress/i)).toBeVisible();
+  await expect(page.getByText('Stop 2', { exact: true })).toHaveCount(0);
+  await expect(page.getByText(/39\.750/)).toHaveCount(0);
+  data = { ...active, items, total: 2, expiresAt: undefined };
+  await page.clock.fastForward(15_100);
+  await expect(page.getByRole('heading', { name: 'Tracking link unavailable' })).toBeVisible();
+  await expect(page.getByText(/39\.750/)).toHaveCount(0);
+});
+
+test('a canceled route does not imply a canceled delivery', async ({ page }) => {
+  const summary = payload('summary', 'cancelled');
+  summary.routeRun.status = 'cancelled';
+  await page.route('**/api/public/tracking/**', route => route.fulfill({ json: summary }));
+  await page.goto('/track/synthetic-lifetime?dataMode=live');
+  await expect(page.getByRole('heading', { name: 'Route canceled', exact: true })).toBeVisible();
+  await expect(page.getByText(/Delivery canceled|Delivery status|39\.750/i)).toHaveCount(0);
+});
+
 test('active location is removed on next lifecycle refresh; errors hide cached location and retry works by keyboard', async ({ page }) => {
   await page.clock.install();
   let state = 'active'; let fail = false;
@@ -43,6 +77,8 @@ test('active location is removed on next lifecycle refresh; errors hide cached l
   await expect(page.getByText('39.750', { exact: false })).toBeVisible();
   state = 'summary'; await page.clock.fastForward(15_100);
   await expect(page.getByRole('heading', { name: 'Location sharing ended', exact: true })).toBeVisible();
+  await expect(page.getByText(/Last reported route status: assigned/i)).toBeVisible();
+  await expect(page.getByText('assigned', { exact: true })).toHaveCount(0);
   await expect(page.getByText('39.750', { exact: false })).toHaveCount(0);
   fail = true; await page.clock.fastForward(15_100);
   await expect(page.getByRole('heading', { name: 'Tracking link unavailable' })).toBeVisible();
@@ -56,7 +92,7 @@ test('an open page removes its summary when the link expires', async ({ page }) 
   await page.clock.install();
   await page.route('**/api/public/tracking/**', route => route.fulfill({ json: { ...payload(), expiresAt: new Date(Date.now() + 5000).toISOString() } }));
   await page.goto('/track/synthetic-lifetime?dataMode=live');
-  await expect(page.getByRole('heading', { name: 'Delivery completed', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Route completed', exact: true })).toBeVisible();
   await page.clock.fastForward(6000);
   await expect(page.getByRole('heading', { name: 'Tracking link unavailable' })).toBeVisible();
 });

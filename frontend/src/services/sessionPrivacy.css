@@ -1,0 +1,22 @@
+/* Include portaled drawers, tooltips and maps as well as the React root. */
+body[data-session-masked] :not(.session-privacy, .session-privacy *) {
+  visibility: hidden !important;
+}
+.session-privacy, .session-privacy * { visibility: visible !important; }
+.session-privacy::backdrop { background: #f3f6f6; }
+.session-privacy {
+  max-width: min(24rem, 90vw);
+  border: 0;
+  border-radius: 12px;
+  padding: 1.5rem;
+  color: #173544;
+  background: white;
+}
+.session-privacy button {
+  background: #006d69;
+  color: white;
+  border: 0;
+  padding: 0.75rem 1rem;
+  border-radius: 6px;
+  cursor: pointer;
+}

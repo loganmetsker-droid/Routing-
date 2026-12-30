@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { MapContainer, Marker, Polygon, Polyline, Popup, useMap, useMapEvents } from 'react-leaflet';
 import { FleetBasemap } from './FleetBasemap';
 import { FleetVehicleMarker } from './FleetVehicleMarker';
-import type { FleetMapVehicle } from './fleetIdentity';
+import { truckBadgeSize, type FleetMapVehicle } from './fleetIdentity';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { Box, Button, Chip, MenuItem, Paper, Stack, TextField, Typography } from '@mui/material';
@@ -98,7 +98,61 @@ const createNearbyStopIcon = (count: number, color: string) =>
     iconAnchor: [18, 18],
   });
 
+// Leaflet positions a truck by the bottom tip, but a stop by its center.
+// Move only the numbered badge, never the underlying stop or GPS point.
+function stopBadgeLayout(zoom: number, vehicles: FleetMapVehicle[]) {
+  const project = (point: MapPoint) =>
+    L.CRS.EPSG3857.latLngToPoint(L.latLng(point.lat, point.lng), zoom).round();
+  const { size: [width, height] } = truckBadgeSize(zoom);
+  type Target = { x: number; y: number; w: number; h: number };
+  const cell = Math.max(width, height, 40) + 4;
+  const occupied = new Map<string, Target[]>();
+  const reserve = (target: Target) => {
+    const key = Math.floor(target.x / cell) + ':' + Math.floor(target.y / cell);
+    const bucket = occupied.get(key);
+    if (bucket) bucket.push(target);
+    else occupied.set(key, [target]);
+  };
+  for (const vehicle of vehicles) {
+    if (!vehicle.currentLocation) continue;
+    const point = project(vehicle.currentLocation);
+    reserve({ x: point.x, y: point.y - height / 2, w: width, h: height });
+  }
+  const offsets = [[0, 0], [0, 24], [24, 0], [-24, 0], [0, -24],
+    [32, 24], [-32, 24], [32, -24], [-32, -24], [0, 44], [44, 0], [-44, 0], [0, -44]];
+  return (stop: MapPoint, size: number) => {
+    const point = project(stop);
+    // Bound displacement in a dense yard; the stop picker remains independent.
+    const [dx, dy] = offsets.find(([x, y]) => {
+      const col = Math.floor((point.x + x) / cell);
+      const row = Math.floor((point.y + y) / cell);
+      for (let i = col - 1; i <= col + 1; i++) {
+        for (let j = row - 1; j <= row + 1; j++) {
+          if (occupied.get(i + ':' + j)?.some(other =>
+            Math.abs(point.x + x - other.x) < (size + other.w) / 2 + 3 &&
+            Math.abs(point.y + y - other.y) < (size + other.h) / 2 + 3)) return false;
+        }
+      }
+      return true;
+    }) ?? offsets[0];
+    reserve({ x: point.x + dx, y: point.y + dy, w: size, h: size });
+    return { dx, dy };
+  };
+}
+
+function badgeLeader(target: number, dx: number, dy: number, markerColor: string) {
+  if (!dx && !dy) return '';
+  const center = target / 2;
+  return `<svg aria-hidden="true" width="${target}" height="${target}"
+    style="position:absolute;inset:0;z-index:-1;overflow:visible;pointer-events:none">
+    <line x1="${center}" y1="${center}" x2="${center - dx}" y2="${center - dy}"
+      stroke="${markerColor}" stroke-width="2"/>
+    <circle cx="${center - dx}" cy="${center - dy}" r="3" fill="${markerColor}" stroke="white"/>
+  </svg>`;
+}
+
 const createStopIcon = ({
+  place,
   index,
   color,
   compact = false,
@@ -108,6 +162,7 @@ const createStopIcon = ({
   importance,
   role,
 }: {
+  place: (size: number) => { dx: number; dy: number };
   index: number;
   color: string;
   compact?: boolean;
@@ -127,16 +182,25 @@ const createStopIcon = ({
         ? '#9a6700'
         : color;
   const markerColor = isImportant ? issueColor : color;
+  const target = Math.max(26, size);
+  const { dx, dy } = place(target);
+  const center = target / 2;
+  const leader = badgeLeader(target, dx, dy, markerColor);
   return L.divIcon({
     className: 'custom-stop-marker',
     html: `
+      ${leader}
       <div
         data-testid="routing-stop-marker"
+        aria-hidden="true"
         data-route-focus="${routeFocus}"
         data-stop-importance="${importance}"
         data-stop-role="${role}"
         style="
         background: ${markerColor};
+        position: relative;
+        top: ${(target - size) / 2}px;
+        left: ${(target - size) / 2}px;
         width: ${size}px;
         height: ${size}px;
         border-radius: 50%;
@@ -159,8 +223,9 @@ const createStopIcon = ({
         }
       </div>
     `,
-    iconSize: [size, size],
-    iconAnchor: [size / 2, size / 2],
+    iconSize: [target, target],
+    iconAnchor: [center - dx, center - dy],
+    popupAnchor: [dx, dy - center],
   });
 };
 
@@ -213,12 +278,12 @@ interface MultiRouteMapProps {
   onAreaSelectionChange?: (jobIds: string[]) => void;
 }
 
-const createUnassignedJobIcon = (label: string, selected: boolean) =>
+const createUnassignedJobIcon = (label: string, selected: boolean, { dx, dy }: { dx: number; dy: number }) =>
   L.divIcon({
     className: 'custom-unassigned-job-marker',
-    html: `<div data-testid="routing-unassigned-map-marker" title="${escapeHtml(label)}" style="width:${selected ? 25 : 19}px;height:${selected ? 25 : 19}px;border-radius:50%;background:${selected ? '#B97129' : '#6B7280'};border:3px solid #FFF8F1;box-shadow:${selected ? '0 0 0 4px rgba(185,113,41,.25)' : '0 3px 8px rgba(36,23,18,.22)'}"></div>`,
-    iconSize: selected ? [25, 25] : [19, 19],
-    iconAnchor: selected ? [12.5, 12.5] : [9.5, 9.5],
+    html: `${badgeLeader(26, dx, dy, selected ? '#B97129' : '#6B7280')}<div data-testid="routing-unassigned-map-marker" title="${escapeHtml(label)}" style="position:relative;width:${selected ? 25 : 19}px;height:${selected ? 25 : 19}px;border-radius:50%;background:${selected ? '#B97129' : '#6B7280'};border:3px solid #FFF8F1;box-shadow:${selected ? '0 0 0 4px rgba(185,113,41,.25)' : '0 3px 8px rgba(36,23,18,.22)'}"></div>`,
+    iconSize: [26, 26],
+    iconAnchor: [13 - dx, 13 - dy],
   });
 
 function AreaSelectionController({
@@ -319,6 +384,9 @@ function MapZoomObserver({
 
   useEffect(() => {
     onZoomChange(map.getZoom());
+    const resize = new ResizeObserver(() => map.invalidateSize({ pan: false, animate: false }));
+    resize.observe(map.getContainer());
+    return () => resize.disconnect();
   }, [map, onZoomChange]);
 
   return null;
@@ -456,6 +524,10 @@ export default function MultiRouteMap({
     return 'normal';
   };
 
+  const placeStop = stopBadgeLayout(zoom, [
+    ...standaloneVehicles,
+    ...(displayMode === 'density' ? [] : Array.from(vehicleAssignments.values(), matches => matches[0].vehicle!)),
+  ]);
   const stopOptions = routes.flatMap(route => (route.stops || []).map((stop, index) => ({
     key: JSON.stringify([route.id, index]), routeId: route.id, stop,
     label: `${routeLabel(route)} stop ${index + 1} — ${stop.address}`,
@@ -508,6 +580,14 @@ export default function MultiRouteMap({
       sx={{
         position: 'relative',
         height,
+        // Keep planning controls out of the map's hit area. Jobs under an
+        // overlay cannot be clicked even if the pin itself is large enough.
+        ...(selectableJobs.length > 0 && {
+          display: 'flex', flexDirection: 'column',
+          '& .leaflet-container': { flex: '1 1 0', minHeight: 0 },
+          '& .fleet-map-style': { position: 'static', maxWidth: '100%',
+            '& button[aria-pressed=true].MuiButton-root': { color: '#fff' } },
+        }),
         // Leaflet panes are zero-sized positioning origins. CSS filters on the
         // pane can clip its SVG children and make valid route paths disappear.
         '& .leaflet-overlay-pane, & .leaflet-overlay-pane path': { filter: 'none' },
@@ -515,9 +595,11 @@ export default function MultiRouteMap({
           imageRendering: 'auto',
         },
         '& .leaflet-control-zoom': {
+          display: selectableJobs.length ? 'none' : undefined,
           border: '1px solid rgba(60,64,67,0.18)',
           boxShadow: '0 1px 4px rgba(60,64,67,0.24)',
         },
+        '& .custom-unassigned-job-marker': { display: 'grid', placeItems: 'center' },
         '& .leaflet-control-zoom a': {
           color: '#3C4043',
           backgroundColor: '#FFFFFF',
@@ -626,22 +708,25 @@ export default function MultiRouteMap({
         </Paper>
       ) : null}
 
-      {!overviewMode && <MapStyleToggle value={mapStyle} onChange={setMapStyle} />}
-
+      {!selectableJobs.length && !overviewMode && <MapStyleToggle value={mapStyle} onChange={setMapStyle} />}
       {selectableJobs.length ? (
         <Paper
           sx={{
-            position: 'absolute',
-            left: 58,
-            top: 58,
-            zIndex: 1000,
-            p: 0,
+            order: 1, flexShrink: 0, display: 'flex', gap: .5, alignItems: 'center',
+            flexWrap: 'wrap', px: .75, py: .5,
             bgcolor: '#FFFFFF',
-            border: '1px solid #D8DDE3',
-            borderRadius: '6px',
-            boxShadow: '0 1px 4px rgba(11,19,36,0.12)',
+            borderTop: '1px solid #D8DDE3', borderRadius: 0, boxShadow: 'none',
           }}
         >
+          {!overviewMode && <MapStyleToggle value={mapStyle} onChange={setMapStyle} />}
+          <Stack direction="row">
+            <Button aria-label="Zoom in" disabled={zoom >= (mapRef.current?.getMaxZoom() ?? Infinity)}
+              sx={{ minWidth: 36, fontSize: 20, lineHeight: 1.2 }}
+              onClick={event => mapRef.current?.zoomIn(event.shiftKey ? 3 : 1)}>+</Button>
+            <Button aria-label="Zoom out" disabled={zoom <= (mapRef.current?.getMinZoom() ?? 0)}
+              sx={{ minWidth: 36, fontSize: 20, lineHeight: 1.2 }}
+              onClick={event => mapRef.current?.zoomOut(event.shiftKey ? 3 : 1)}>−</Button>
+          </Stack>
           <Stack direction="row" spacing={0.75} alignItems="center">
             <Button
               size="small"
@@ -719,7 +804,7 @@ export default function MultiRouteMap({
             key={`unassigned-${job.id}`}
             title={`Unassigned job: ${job.label}`}
             position={[job.lat, job.lng]}
-            icon={createUnassignedJobIcon(job.label, selectedJobIdSet.has(job.id))}
+            icon={createUnassignedJobIcon(job.label, selectedJobIdSet.has(job.id), placeStop(job, 26))}
             zIndexOffset={selectedJobIdSet.has(job.id) ? 800 : 300}
           >
             <Popup>
@@ -975,6 +1060,7 @@ export default function MultiRouteMap({
                 title={`${routeLabel(route)} stop ${originalIndex + 1}`}
                 position={[stop.lat, stop.lng]}
                 icon={createStopIcon({
+                  place: size => placeStop(stop, size),
                   index: originalIndex,
                   color: route.color,
                   compact: stops.length >= 8 && !isDetail,

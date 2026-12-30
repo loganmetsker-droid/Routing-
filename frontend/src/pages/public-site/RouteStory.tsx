@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useState, type KeyboardEvent } from 'react';
 import { Button, Dialog, DialogContent, DialogTitle } from '@mui/material';
 import { sampleFleetAlt } from './publicSiteData';
+import { scrollPreview } from './scrollPreview';
 import './routeStory.css';
 
 const stages = [
@@ -28,6 +29,18 @@ export function RouteStory() {
   const [step, setStep] = useState(1);
   const [expanded, setExpanded] = useState(false);
   const current = stages[step];
+  function wrapStage(event: KeyboardEvent<HTMLFieldSetElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    // WebKit stops at the ends of the group. Leave ordinary navigation native.
+    const first = step === 0 && event.key === 'ArrowLeft';
+    const last = step === stages.length - 1 && event.key === 'ArrowRight';
+    if (!first && !last) return;
+    const next = first ? stages.length - 1 : 0;
+    event.preventDefault();
+    event.currentTarget.querySelectorAll<HTMLInputElement>('input[type="radio"]')[next].focus();
+    setStep(next);
+  }
+
   return (
     <section className="route-story" aria-label="Interactive sample delivery route">
       <button type="button" className="route-story-image" aria-haspopup="dialog"
@@ -39,18 +52,24 @@ export function RouteStory() {
         <span className="route-story-hint">Select to enlarge</span>
       </div>
       <p className="route-story-description">{current.alt}</p>
-      <fieldset className="route-story-controls">
+      <fieldset className="route-story-controls" onKeyDown={wrapStage}>
         <legend>Explore this sample route</legend>
         {stages.map(({ label }, index) => (
           <label key={label}>
-            <input type="radio" name="sample-route-moment" checked={step === index} onChange={() => setStep(index)} />
+            <input
+              type="radio"
+              name="sample-route-moment"
+              checked={step === index}
+              onClick={event => event.currentTarget.focus({ preventScroll: true })}
+              onChange={() => setStep(index)}
+            />
             <span>{label}</span>
           </label>
         ))}
       </fieldset>
       <Dialog open={expanded} onClose={() => setExpanded(false)} fullWidth maxWidth="lg" aria-labelledby="route-story-title">
         <DialogTitle id="route-story-title">Sample fleet · {current.label}</DialogTitle>
-        <DialogContent dividers tabIndex={0} role="region" aria-label="Scrollable sample workspace">
+        <DialogContent dividers tabIndex={0} role="region" aria-label="Scrollable sample workspace" onKeyDown={scrollPreview}>
           <img className="route-story-full" src={current.image} alt={current.alt} />
           <p>{current.detail}</p>
         </DialogContent>

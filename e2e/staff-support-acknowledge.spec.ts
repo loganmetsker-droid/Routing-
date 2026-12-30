@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { workspaceArea } from './helpers/staff-workspace';
 
 const staffUrl = process.env.PLAYWRIGHT_STAFF_BASE_URL;
 test.skip(!staffUrl, 'The separate local staff preview URL is required.');
@@ -31,7 +32,7 @@ async function openSupport(page: import('@playwright/test').Page) {
   const section = page.getByRole('region', { name: 'Scoped support session' });
   await section.getByRole('textbox', { name: 'Support reason' }).fill('Investigate route exception ticket');
   await section.getByRole('button', { name: 'Start audited support session' }).click();
-  await section.getByRole('button', { name: 'Read unresolved exceptions' }).click();
+  await workspaceArea(section, 'Exceptions').click();
   return section;
 }
 

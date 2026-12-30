@@ -1,6 +1,17 @@
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { RouteRunMessageDto } from './route-run-actions.dto';
+import { RouteRunMessageDto, StopReasonDto } from './route-run-actions.dto';
+
+describe('StopReasonDto', () => {
+  it.each(['   ', '\t\n\u00a0', 'x'.repeat(501)])('rejects a blank or overlong stop reason (%#)', async (reason) => {
+    const errors = await validate(plainToInstance(StopReasonDto, { reason }));
+    expect(errors.map(error => error.property)).toEqual(['reason']);
+  });
+
+  it.each(['X', 'Dock closed\nTry tomorrow', 'x'.repeat(500)])('accepts a nonblank reason within bounds (%#)', async (reason) => {
+    expect(await validate(plainToInstance(StopReasonDto, { reason }))).toEqual([]);
+  });
+});
 
 async function validateDto(input: unknown) {
   const instance = plainToInstance(RouteRunMessageDto, input);

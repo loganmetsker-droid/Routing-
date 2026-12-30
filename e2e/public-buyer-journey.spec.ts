@@ -20,6 +20,9 @@ for (const width of [320, 390, 898, 1340]) {
       expect(await region.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
       await page.keyboard.press('ArrowRight');
       await expect.poll(() => region.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+      await page.keyboard.press('ArrowLeft');
+      await expect.poll(() => region.evaluate(el => el.scrollLeft)).toBe(0);
+      await expect(region).toBeFocused();
     }
     await page.keyboard.press('Escape');
     await expect(open).toBeFocused();

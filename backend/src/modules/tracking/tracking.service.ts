@@ -6,7 +6,9 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, LessThanOrEqual, Repository } from 'typeorm';
+import { isUUID } from 'class-validator';
+import { Route, RouteStatus, RouteWorkflowStatus } from '../dispatch/entities/route.entity';
+import { EntityManager, In, IsNull, LessThanOrEqual, Repository } from 'typeorm';
 import { Telemetry } from './entities/telemetry.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Driver } from '../drivers/entities/driver.entity';
@@ -30,6 +32,7 @@ export interface VehicleLocation {
   speed?: number;
   heading?: number;
   timestamp: string;
+  accuracyMeters?: number;
   vehicleInfo?: {
     licensePlate: string;
     make: string;
@@ -82,6 +85,11 @@ export interface TelemetryIngestInput {
   organizationId?: string;
 }
 
+function reportedAccuracy(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? { accuracyMeters: value } : {};
+}
+
 @Injectable()
 export class TrackingService {
   private readonly logger = new Logger(TrackingService.name);
@@ -107,6 +115,7 @@ export class TrackingService {
           ? parseFloat(row.heading)
           : undefined,
       timestamp: row.timestamp,
+      ...reportedAccuracy(row.accuracyMeters),
       vehicleInfo: {
         licensePlate: row.licensePlate,
         make: row.make,
@@ -156,7 +165,7 @@ export class TrackingService {
       ['OWNER', 'ADMIN', 'DISPATCHER'].includes(role),
     );
 
-    if (isOperator && operatorOverrideAllowed) {
+    if (!isDriver && isOperator && operatorOverrideAllowed) {
       return;
     }
 
@@ -172,9 +181,10 @@ export class TrackingService {
       ...(manager ? { lock: { mode: 'pessimistic_write' as const } } : {}),
     });
 
-    if (!driver || driver.currentVehicleId !== vehicle.id) {
+    if (!driver?.id || driver.currentVehicleId !== vehicle.id) {
       throw new ForbiddenException('Driver is not assigned to this vehicle');
     }
+    return driver.id;
   }
 
   private withActiveLocationRead<T>(organizationId: string, read: () => Promise<T>): Promise<T> {
@@ -229,6 +239,7 @@ export class TrackingService {
       .addSelect("(telemetry.location->>'lng')::float", 'longitude')
       .addSelect('telemetry.speed', 'speed')
       .addSelect('telemetry.heading', 'heading')
+      .addSelect("telemetry.metadata->'accuracyMeters'", 'accuracyMeters')
       .addSelect('telemetry.timestamp', 'timestamp')
       .addSelect('vehicle.license_plate', 'licensePlate')
       .addSelect('vehicle.make', 'make')
@@ -280,6 +291,7 @@ export class TrackingService {
       .addSelect("(telemetry.location->>'lng')::float", 'longitude')
       .addSelect('telemetry.speed', 'speed')
       .addSelect('telemetry.heading', 'heading')
+      .addSelect("telemetry.metadata->'accuracyMeters'", 'accuracyMeters')
       .addSelect('telemetry.timestamp', 'timestamp')
       .where('telemetry.vehicle_id = :vehicleId', { vehicleId })
       .andWhere('telemetry.timestamp >= NOW() - (:hours * INTERVAL \'1 hour\')', {
@@ -302,6 +314,7 @@ export class TrackingService {
           ? parseFloat(row.heading)
           : undefined,
       timestamp: row.timestamp,
+      ...reportedAccuracy(row.accuracyMeters),
     })).reverse();
   }
 
@@ -407,6 +420,10 @@ export class TrackingService {
     if (actor?.organizationId && input.organizationId && actor.organizationId !== input.organizationId) {
       throw new NotFoundException(`Vehicle not found: ${input.vehicleId}`);
     }
+    const accuracy = input.metadata?.accuracyMeters;
+    if (accuracy != null && !('accuracyMeters' in reportedAccuracy(accuracy))) {
+      throw new BadRequestException('accuracyMeters must be a finite non-negative number');
+    }
     const timestamp = input.timestamp ? new Date(input.timestamp) : new Date();
 
     if (Number.isNaN(timestamp.getTime())) {
@@ -431,7 +448,7 @@ export class TrackingService {
     if (actor?.organizationId && vehicle.organizationId !== actor.organizationId) {
       throw new NotFoundException(`Vehicle not found: ${input.vehicleId}`);
     }
-    await this.assertTelemetryIngestAllowed(vehicle, actor);
+    const driverId = await this.assertTelemetryIngestAllowed(vehicle, actor);
     const telemetry = this.telemetryRepository.create({
       vehicleId: vehicle.id,
       location: { lat: input.lat, lng: input.lng },
@@ -455,6 +472,25 @@ export class TrackingService {
         throw new NotFoundException(`Vehicle not found: ${input.vehicleId}`);
       }
       await assertOrganizationServiceActive(manager, organization.id);
+      // Lock in dispatch order: org, route, then mutable vehicle/driver.
+      // A profile truck can outlive its assignment. Never infer a new run from it.
+      if (driverId !== undefined) {
+        const id = input.metadata?.routeRunId;
+        if (typeof id !== 'string' || !isUUID(id)) {
+          throw new ForbiddenException('An active driver route is required');
+        }
+        const route = await manager.getRepository(Route).findOne({
+          select: { id: true },
+          where: {
+            id, organizationId: organization.id, vehicleId: vehicle.id, driverId,
+            status: RouteStatus.IN_PROGRESS, completedAt: IsNull(),
+            workflowStatus: In([RouteWorkflowStatus.IN_PROGRESS, RouteWorkflowStatus.REROUTING, RouteWorkflowStatus.DEGRADED]),
+            actualStart: LessThanOrEqual(timestamp),
+          },
+          lock: { mode: 'pessimistic_read' },
+        });
+        if (!route) throw new ForbiddenException('An active driver route is required');
+      }
       const transactionVehicleRepository = manager.getRepository(Vehicle);
       const transactionTelemetryRepository = manager.getRepository(Telemetry);
       const lockedVehicle = await transactionVehicleRepository.findOne({
@@ -468,7 +504,8 @@ export class TrackingService {
       }
       // The assignment is mutable. Check it under a row lock in the same
       // transaction that commits the GPS point, so reassignment cannot race it.
-      await this.assertTelemetryIngestAllowed(lockedVehicle, actor, manager);
+      const lockedDriverId = await this.assertTelemetryIngestAllowed(lockedVehicle, actor, manager);
+      if (lockedDriverId !== driverId) throw new ForbiddenException('Driver assignment changed');
 
       // The vehicle row lock serializes concurrent reports from multiple
       // sockets/replicas, so two copies of the same fix cannot both insert.
@@ -486,6 +523,7 @@ export class TrackingService {
           location: { lat: input.lat, lng: input.lng },
           speed: input.speed,
           heading: input.heading,
+          ...reportedAccuracy(duplicate.metadata?.accuracyMeters),
           timestamp: duplicate.timestamp.toISOString(),
           persisted: false,
           duplicate: true,
@@ -521,6 +559,7 @@ export class TrackingService {
         },
         speed: input.speed,
         heading: input.heading,
+        ...reportedAccuracy(accuracy),
         timestamp: savedTelemetry.timestamp.toISOString(),
         persisted: true,
         currentPositionUpdated,

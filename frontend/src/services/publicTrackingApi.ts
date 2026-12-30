@@ -8,23 +8,33 @@ import {
 } from './api.preview';
 import { queryKeys } from './queryKeys';
 
-const normalizeStop = (value: unknown) => {
-  const record = isRecord(value) ? value : {};
-  return {
-    id:
-      typeof record.id === 'string'
-        ? record.id
-        : `public-stop-${Math.random().toString(36).slice(2, 8)}`,
-    stopSequence:
-      typeof record.stopSequence === 'number' ? record.stopSequence : 0,
-    status: typeof record.status === 'string' ? record.status : 'PENDING',
+const normalizeStop = (record: unknown): PublicTrackingRecord['stops'] => {
+  if (!isRecord(record) || typeof record.id !== 'string' || !record.id ||
+      typeof record.stopSequence !== 'number' || !Number.isSafeInteger(record.stopSequence) ||
+      typeof record.status !== 'string' || !record.status) return [];
+  return [{
+    id: record.id,
+    stopSequence: record.stopSequence,
+    status: record.status,
     plannedArrival:
       typeof record.plannedArrival === 'string' ? record.plannedArrival : null,
     actualArrival:
       typeof record.actualArrival === 'string' ? record.actualArrival : null,
     actualDeparture:
       typeof record.actualDeparture === 'string' ? record.actualDeparture : null,
-    notes: typeof record.notes === 'string' ? record.notes : null,
+  }];
+};
+
+const publicPoint = (value: unknown): PublicTrackingRecord['latestTelemetry'] => {
+  if (!isRecord(value)) return null;
+  const { latitude, longitude, timestamp, speed, heading } = value;
+  if (typeof latitude !== 'number' || !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+      typeof longitude !== 'number' || !Number.isFinite(longitude) || Math.abs(longitude) > 180 ||
+      typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp))) return null;
+  return {
+    latitude, longitude, timestamp,
+    speed: typeof speed === 'number' ? speed : null,
+    heading: typeof heading === 'number' ? heading : null,
   };
 };
 
@@ -35,9 +45,8 @@ const normalizePublicTracking = (value: unknown): PublicTrackingRecord => {
     isRecord(organization.branding) ? organization.branding : {};
   const routeRun = isRecord(record.routeRun) ? record.routeRun : {};
   const vehicle = isRecord(record.vehicle) ? record.vehicle : null;
-  const latestTelemetry = isRecord(record.latestTelemetry)
-    ? record.latestTelemetry
-    : null;
+  // The HTTP interceptor wraps stops as items; the preview uses the named array.
+  const stops = record.stops ?? record.items;
   const sharing = isRecord(record.locationSharing) ? record.locationSharing : {};
   const state = sharing.state === 'active' || sharing.state === 'pending' ? sharing.state : 'summary';
 
@@ -101,7 +110,7 @@ const normalizePublicTracking = (value: unknown): PublicTrackingRecord => {
       vehicleId:
         typeof routeRun.vehicleId === 'string' ? routeRun.vehicleId : null,
     },
-    stops: state !== 'summary' && Array.isArray(record.stops) ? record.stops.map(normalizeStop) : [],
+    stops: state !== 'summary' && Array.isArray(stops) ? stops.flatMap(normalizeStop) : [],
     vehicle: state !== 'summary' && vehicle
       ? {
           id: typeof vehicle.id === 'string' ? vehicle.id : 'vehicle-public',
@@ -114,28 +123,8 @@ const normalizePublicTracking = (value: unknown): PublicTrackingRecord => {
           status: typeof vehicle.status === 'string' ? vehicle.status : undefined,
         }
       : null,
-    latestTelemetry: state === 'active' && latestTelemetry
-      ? {
-          latitude: Number(latestTelemetry.latitude || 0),
-          longitude: Number(latestTelemetry.longitude || 0),
-          speed:
-            latestTelemetry.speed !== undefined
-              ? Number(latestTelemetry.speed)
-              : null,
-          heading:
-            latestTelemetry.heading !== undefined
-              ? Number(latestTelemetry.heading)
-              : null,
-          timestamp:
-            typeof latestTelemetry.timestamp === 'string'
-              ? latestTelemetry.timestamp
-              : new Date().toISOString(),
-        }
-      : null,
-    expiresAt:
-      typeof record.expiresAt === 'string'
-        ? record.expiresAt
-        : new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    latestTelemetry: state === 'active' ? publicPoint(record.latestTelemetry) : null,
+    expiresAt: typeof record.expiresAt === 'string' ? record.expiresAt : '',
   };
 };
 

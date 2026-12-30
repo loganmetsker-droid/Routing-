@@ -8,6 +8,16 @@ This is the acceptance map for the customer-led implementation and training prog
 
 The searchable Academy guide is canonical. The versioned Customer Launch Docket is the printable handoff companion.
 
+### Route Operations and Driver Quick Start update
+
+Use the in-app written guide for cargo, explicit stop signatures, separate route start, and the proof picker. The existing videos and downloaded guides are overviews until reviewed against the new steps. This text update does not reset lesson completion.
+
+Instructor check: import the unchanged two-stop template. Match a measured load or approved fleet profile to each saved job. Save and reopen each signature choice. Correct one routing-critical value and confirm the old draft cannot be used; solve again, then publish and send. Confirm the actual start separately. Reject an unsupported proof file, choose a supported file and verify the correct stop and artifact in a fresh dispatcher session. Record a non-serviced outcome honestly and confirm its follow-up remains open.
+
+Ask the dispatcher to explain why sending is not starting, and what to do when a job changes after solving. Ask the driver which files are supported and whether an unconfirmed upload permits departure. A video watch or correct answer is not evidence that any save occurred.
+
+Recapture after visual review: Jobs cargo and reopening the receipt; explicit pickup and delivery signature choices; correction and re-solve; Dispatch sent versus started; proof rejection and retry; fresh dispatcher readback and a non-serviced follow-up. Update captions, written fallback, downloadable docket, chapter times and media receipts together. Do not replace captions independently of the recorded audio.
+
 For an assisted first-fleet session, use the [operator-led script and two-stop rehearsal file](runbooks/operator-first-fleet-onboarding.md). It separates a successful preview from a verified save and names the stop conditions before dispatch.
 
 ## Start-to-finish curriculum
@@ -64,7 +74,7 @@ The guide contains common implementation Q&A and symptom-first troubleshooting. 
 
 ## Readiness rule
 
-Ready for Review requires the primary depot, active Driver, ready vehicle, validated jobs, provider-backed route, dispatched practice route, persisted proof, required Champion tracks, one Driver Quick Start completion, and customer signoff. The customer corrects the source workspace record through the next-action link; browser-only checkboxes do not replace persisted evidence.
+Implementation progress shows training and workspace activity. Separate counts can come from separate routes and people. A review invitation is not approval to launch. Bring the same practice route and jobs, its provider-backed road evidence, assignment and actual start, terminal stop outcomes, and required proof read back by dispatch. Resolve missing evidence in its source workspace, not with a browser-only checkbox.
 
 ## Ownership boundary
 

@@ -55,7 +55,8 @@ export function FleetBasemap({ appearance = 'clean' }: { appearance?: TrovanMapS
     const access = basemapAccess(location.hostname, localBuild, import.meta.env.VITE_ESRI_BASEMAP_BROWSER_KEY);
     const status = L.DomUtil.create('div', 'fleet-basemap-notice');
     status.setAttribute('role', 'status');
-    const control = new L.Control({ position: 'bottomleft' });
+    // Share Leaflet’s attribution stack so a wrapped credit cannot cover the warning.
+    const control = new L.Control({ position: 'bottomright' });
     control.onAdd = () => status;
     control.addTo(map);
     let layer: L.Layer | undefined;
@@ -64,9 +65,9 @@ export function FleetBasemap({ appearance = 'clean' }: { appearance?: TrovanMapS
       host.dataset.basemapState = state;
       status.textContent = message;
     };
-    const unavailable = () => say('unavailable', 'Basemap unavailable. Route and stop information is still available.');
+    const unavailable = () => say('unavailable', 'Basemap unavailable');
     host.dataset.basemapAppearance = appearance;
-    if (access.kind === 'unconfigured') say('unconfigured', 'Basemap not configured. Route and stop information is still available.');
+    if (access.kind === 'unconfigured') say('unconfigured', 'Basemap not configured');
     else {
       say('loading', 'Loading map…');
       void (async () => {
@@ -88,6 +89,30 @@ export function FleetBasemap({ appearance = 'clean' }: { appearance?: TrovanMapS
         const view = maplibreGL({ style, interactive: false, fadeDuration: 0,
           transformRequest: url => ({ url, referrerPolicy: 'strict-origin' }),
         });
+        // maplibre-gl-leaflet 0.1.4 queues an uncancellable frame on both resize
+        // and zoom. Scope the replacement to this layer: a style change or
+        // navigation can remove it before that frame gets to read the map.
+        const adapter = view as L.MaplibreGL & {
+          _transitionEnd(): void;
+          _resizeContainer(): void;
+          _zoomEnd(): void;
+        };
+        let frame: number | undefined;
+        const cancelFrame = () => {
+          if (frame !== undefined) cancelAnimationFrame(frame);
+          frame = undefined;
+        };
+        adapter._transitionEnd = () => {
+          cancelFrame();
+          frame = requestAnimationFrame(() => {
+            frame = undefined;
+            if (signal.aborted || !map.hasLayer(view)) return;
+            adapter._resizeContainer();
+            view.getMaplibreMap().resize();
+            adapter._zoomEnd();
+          });
+        };
+        view.once('remove', cancelFrame);
         layer = view;
         try {
           view.addTo(map);

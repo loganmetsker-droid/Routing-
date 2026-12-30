@@ -5,6 +5,8 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { AuthGuard } from '@nestjs/passport';
+import { MESSAGE_METADATA } from '@nestjs/websockets/constants';
+import { extractSocketBearerToken } from '../websocket/socket-auth.util';
 import { GqlExecutionContext } from '@nestjs/graphql';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 
@@ -39,6 +41,19 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
 
     if (contextType === 'http') {
       return context.switchToHttp().getRequest();
+    }
+
+    // Adapt only the tracking write; keep Passport session validation and
+    // the gateway's independent SocketAuthority check on every report.
+    if (contextType === 'ws') {
+      const client = context.switchToWs().getClient();
+      if (client.nsp?.name !== '/tracking' ||
+          this.reflector.get(MESSAGE_METADATA, context.getHandler()) !== 'driver:location') {
+        throw new UnauthorizedException('Unsupported socket operation');
+      }
+      const token = extractSocketBearerToken(client);
+      if (!token) throw new UnauthorizedException('Socket authentication required');
+      return { headers: { authorization: 'Bearer ' + token } };
     }
 
     // GraphQL context
