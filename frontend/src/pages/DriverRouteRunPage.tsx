@@ -303,6 +303,14 @@ function useStopDraft(routeId: string, stopId: string | undefined, unavailable: 
 export default function DriverRouteRunPage() {
   const { id = '' } = useParams();
   const routeRunQuery = useRouteRunDetailQuery(id);
+  const [manualCheck, setManualCheck] = useState<{ id: string; at: number } | null>(null);
+  const refreshRoute = async () => {
+    setManualCheck(null);
+    const result = await routeRunQuery.refetch();
+    if (result.isSuccess && result.fetchStatus === 'idle' && result.data.routeRun.id === id) {
+      setManualCheck({ id, at: result.dataUpdatedAt });
+    }
+  };
   const messagesQuery = useRouteRunMessagesQuery(id);
   const organization = useCurrentOrganizationQuery();
   const { timeZone } = resolvePodTimezone(organization.data?.serviceTimezone);
@@ -661,10 +669,15 @@ export default function DriverRouteRunPage() {
 
   const renderStep = () => {
     const refresh = (
-      <Button variant="outlined" onClick={() => void routeRunQuery.refetch()}
-        disabled={routeRunQuery.isFetching || syncing} sx={driverSecondaryButtonSx}>
-        {routeRunQuery.isFetching ? 'Checking route…' : 'Refresh route'}
-      </Button>
+      <>
+        <Button variant="outlined" onClick={() => void refreshRoute()}
+          disabled={routeRunQuery.isFetching || syncing} sx={driverSecondaryButtonSx}>
+          {routeRunQuery.isFetching ? 'Checking route…' : 'Refresh route'}
+        </Button>
+        {!routeRunQuery.isFetching && manualCheck?.id === id && manualCheck.at === routeRunQuery.dataUpdatedAt && (
+          <Typography role="status" variant="caption" color="text.secondary">Route refreshed.</Typography>
+        )}
+      </>
     );
     if (!nextStop) {
       const allRecorded = orderedStops.length > 0 && completedStops === orderedStops.length;

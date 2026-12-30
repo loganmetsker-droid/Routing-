@@ -34,6 +34,12 @@ export default function DriverWorkspacePage() {
   const navigate = useNavigate();
   const [signingOut, setSigningOut] = useState(false);
   const manifestQuery = useDriverManifestQuery();
+  const [manualCheck, setManualCheck] = useState<number | null>(null);
+  const refreshAssignments = async () => {
+    setManualCheck(null);
+    const result = await manifestQuery.refetch();
+    if (result.isSuccess && result.fetchStatus === 'idle') setManualCheck(result.dataUpdatedAt);
+  };
   const organizationQuery = useCurrentOrganizationQuery();
   const fleetTimezone = organizationQuery.data?.serviceTimezone;
   const manifest = manifestQuery.data ?? null;
@@ -152,9 +158,10 @@ export default function DriverWorkspacePage() {
             </Typography>
             <Stack direction="row" alignItems="center" flexWrap="wrap" gap={0.75}>
               <Typography variant="caption" color="text.secondary" role="status">
+                {!manifestQuery.isFetching && manualCheck === manifestQuery.dataUpdatedAt && 'Assignments refreshed. '}
                 {manifestQuery.isFetching ? 'Checking assignments…' : `Last checked ${lastAssignmentCheck(manifestQuery.dataUpdatedAt, fleetTimezone)}`}
               </Typography>
-              <Button size="small" onClick={() => void manifestQuery.refetch()} disabled={manifestQuery.isFetching}>
+              <Button size="small" onClick={() => void refreshAssignments()} disabled={manifestQuery.isFetching}>
                 Refresh assignments
               </Button>
             </Stack>

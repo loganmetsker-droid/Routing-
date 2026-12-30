@@ -133,6 +133,10 @@ test.describe('driver mobile execution flow', () => {
 
     if (!authToken) {
       await expect(page.getByText('Waiting for dispatch', { exact: true })).toBeVisible();
+      await expect(page.getByText('Route refreshed.', { exact: true })).toHaveCount(0);
+      await page.getByRole('button', { name: 'Refresh route', exact: true }).press('Enter');
+      await expect(page.getByText('Route refreshed.', { exact: true })).toBeVisible();
+      await expect(page.getByText('Waiting for dispatch', { exact: true })).toBeVisible();
       await expect(page.getByRole('button', { name: /^Arrive$/i })).toHaveCount(0);
       expect(await loadStartedPreviewRoute(page, 'route-beta-002')).toBe(true);
     } else {
@@ -317,6 +321,7 @@ test('driver manifest checks once on stale return and removes denied assignments
   mode = 'denied';
   await page.getByRole('button', { name: 'Refresh assignments' }).press('Enter');
   await expect(page.getByText('Couldn’t load assigned routes')).toBeVisible();
+  await expect(page.getByText(/Assignments refreshed/)).toHaveCount(0);
   await expect(next).toHaveCount(0);
   await expect(page.getByText('No assigned routes')).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Start stop flow' })).toHaveCount(0);
@@ -341,8 +346,10 @@ test('driver assignments show when the list was checked and can refresh explicit
   await expect(page.getByText('Today route', { exact: true })).toHaveCount(0);
   await expect(page.getByText(/Last checked/)).toBeVisible();
   const refresh = page.getByRole('button', { name: 'Refresh assignments' });
+  await expect(page.getByText(/Assignments refreshed/)).toHaveCount(0);
   await refresh.focus();
   await page.keyboard.press('Enter');
+  await expect(page.getByText(/Assignments refreshed/)).toBeVisible();
   await expect(page.getByRole('heading', { name: /Anna Quinn/i })).toBeVisible();
   await expect(refresh).toBeEnabled();
 });
