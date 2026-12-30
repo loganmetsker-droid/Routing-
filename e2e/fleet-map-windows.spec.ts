@@ -1,6 +1,37 @@
 import { expect, test } from '@playwright/test';
 import { preparePreviewSession } from './helpers/preview-session';
 
+test('changing basemaps while a zoom frame is pending leaves the next map usable', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await preparePreviewSession(page, { role: 'dispatcher' });
+  await page.route(/https:\/\/[^/]*(?:arcgis\.com|arcgisonline\.com)\//, route => route.abort());
+  await page.goto('/fleet-map?dataMode=preview');
+  const map = page.locator('.leaflet-container');
+  const canvas = map.locator('.leaflet-gl-layer canvas');
+  await expect(canvas).toBeVisible();
+  const dusk = page.getByRole('button', { name: 'Dusk', exact: true });
+  // Dispatch in one turn so React replaces the layer before the next frame.
+  await dusk.evaluate(button => {
+    const proxy = document.querySelector('.leaflet-proxy');
+    if (!proxy) throw new Error('Missing Leaflet zoom proxy');
+    const end = 'webkitTransition' in document.documentElement.style ? 'webkitTransitionEnd' : 'transitionend';
+    proxy.dispatchEvent(new TransitionEvent(end, { propertyName: 'transform' }));
+    button.click();
+  });
+  await expect(map).toHaveAttribute('data-basemap-appearance', 'streets');
+  await expect(canvas).toBeVisible();
+  const initialWidth = (await canvas.boundingBox())!.width;
+  await page.setViewportSize({ width: 898, height: 850 });
+  await expect.poll(async () => (await canvas.boundingBox())!.width).toBeLessThan(initialWidth - 100);
+  const marker = map.locator('.custom-vehicle-marker').first();
+  const before = (await marker.boundingBox())!.x;
+  await map.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(async () => Math.abs((await marker.boundingBox())!.x - before)).toBeGreaterThan(20);
+  expect(errors).toEqual([]);
+});
+
 test('desk opens two independent authenticated fleet monitors without sharing its opener', async ({ page, context }) => {
   await preparePreviewSession(page, { role: 'dispatcher' });
   await page.goto('/dispatch?dataMode=preview');

@@ -323,6 +323,10 @@ async function clickAuditableControls(page: Page, routePath: string) {
   const loadControls = async () => {
     await gotoReady(page, routePath, { settle: false });
     if (readyMarker) await expect(page.getByTestId(readyMarker)).toBeVisible();
+    if (routePath === '/dashboard') {
+      // The shell can be visible before Today has any controls to audit.
+      await expect(page.getByRole('button', { name: 'Open dispatch', exact: true })).toBeVisible();
+    }
   };
   await loadControls();
   const inventory = await collectInteractiveInventory(page);
