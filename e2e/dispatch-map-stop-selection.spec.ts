@@ -39,6 +39,8 @@ for (const width of [390, 898, 1536]) {
     await checkMapTargets(page);
     await stop.click();
     await expect(page.locator('.leaflet-popup-content')).toContainText('Stop #1');
+    // Exercise the warning layout deterministically, rather than racing the loading label.
+    await page.route(/https:\/\/[^/]*(?:arcgis\.com|arcgisonline\.com)\//, route => route.abort());
     await page.goto('/routing', { waitUntil: 'domcontentloaded' });
     const unassigned = page.locator('main .custom-unassigned-job-marker');
     await expect(unassigned.first()).toBeAttached();
@@ -46,11 +48,12 @@ for (const width of [390, 898, 1536]) {
       node.clientWidth >= 24 && node.clientHeight >= 24))).toBe(true);
     await page.locator('main .trovan-map').first().screenshot({path: testInfo.outputPath('routing.png')});
     const notice = page.locator('main .fleet-basemap-notice').first();
-    if (await notice.isVisible()) {
-      const warning = await notice.boundingBox();
-      const credits = await page.locator('main .leaflet-control-attribution').first().boundingBox();
-      expect(warning!.y + warning!.height).toBeLessThanOrEqual(credits!.y);
-    }
+    await expect(notice).toContainText(/unavailable|not configured/i);
+    const credit = page.locator('main .leaflet-control-attribution').first();
+    await expect(credit).toBeVisible();
+    const warning = await notice.boundingBox();
+    const credits = await credit.boundingBox();
+    expect(warning!.y + warning!.height).toBeLessThanOrEqual(credits!.y);
     await checkMapTargets(page);
     const zoom = page.getByRole('button', { name: 'Zoom in', exact: true });
     const first = unassigned.first();
