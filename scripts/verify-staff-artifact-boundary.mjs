@@ -13,6 +13,11 @@ const fixtureMarkers = [
   'Staff workspace areas', 'Staff workspace · synthetic fixture', 'VITE_STAFF_WORKSPACE_FIXTURE',
   'Review jobs and correct an unstarted job label',
 ];
+const serverOnlyMarkers = [
+  'TROVAN_PROTECTED_OPERATIONS', 'TROVAN_OPERATIONS_REVIEW', 'TROVAN_PROTECTED_WORKOS_ENABLED',
+  'TROVAN_FINANCE_BINDING_', 'protected.staff_bound', 'assisted_subscription_binding',
+  'protected-operations', 'STAFF_WORKOS_API_KEY', 'TROVAN_FINANCE_APPROVER_WORKOS_USER_IDS',
+];
 const supportMarkers = [
   'x-trovan-support-capability', '/api/staff/support-sessions', 'Support workspace views', 'support_session.start',
 ];
@@ -52,6 +57,7 @@ export async function verifyStaffArtifactBoundary({
   if (!['production', 'staging'].includes(target)) throw new Error('invalid artifact target');
   const common = [
     [fixtureMarkers, 'browser artifact contains local fixture code'],
+    [serverOnlyMarkers, 'browser artifact contains server-only protected operations code'],
     [bridgeMarkers, 'browser artifacts contain private website lead bridge configuration'],
   ];
   const required = new Set(['Website requests', '/api/staff/organizations']);

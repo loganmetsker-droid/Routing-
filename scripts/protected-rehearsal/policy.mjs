@@ -1,11 +1,6 @@
 // Server-side only. No deployable Staff build mode or browser flag enables this adapter.
-import { createHash } from 'node:crypto';
-
-export const writes = Object.freeze(['renameCustomer', 'correctCustomerContact', 'renameJobCustomer',
-  'assignInitialRouteDriver', 'acknowledgeException']);
-export function requirePin(ok) {
-  if (!ok) throw new Error('Protected rehearsal denied');
-}
+import {requirePin, reviewDigest} from '../protected-operations/integrity.mjs';
+export {requirePin, reviewDigest, writes} from '../protected-operations/integrity.mjs';
 const uuid = v => typeof v === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(v);
 const digest = v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const syntheticUser = v => typeof v === 'string' && /^user_synthetic_[a-z0-9_]{1,60}$/.test(v);
@@ -46,13 +41,6 @@ export function sealReview(input) {
   return Object.freeze(r);
 }
 
-function canonical(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  return '{'+Object.keys(value).sort().map(k => JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}';
-}
-export function reviewDigest(review) {
-  return createHash('sha256').update(canonical(review)).digest('hex');
-}
 export function checkRuntime(r, env, origin, now) {
   requirePin(env?.enabled === true && r.origin === origin && Number.isSafeInteger(now) &&
     now >= r.opens && now < r.closes && env.reviewedDigest === reviewDigest(r) &&

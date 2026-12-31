@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "review/protected-operations-8c0a27a": false,
       "review/fleet-recovery-ba02330": false,
       "review/staff-rehearsal-9a60d9b": false,
       "main": false,

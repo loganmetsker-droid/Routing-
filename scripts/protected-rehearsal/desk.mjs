@@ -3,23 +3,8 @@ import {createServer} from 'node:http';
 import {randomBytes} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {once} from 'node:events';
-import {checkRuntime, requirePin, reviewDigest, sealReview, writes} from './policy.mjs';
-
-const enrollment = ['prepare','approve','execute','revoke'];
-const reads = ['readOrganizationProfile','readRecentCustomers','readRecentJobs','readRecentRoutes',
-  'readRecentDrivers','readUnresolvedExceptions','readActivity','checkAvailability'];
-const fields = {
-  renameCustomer:'expectedName name',
-  correctCustomerContact:'expectedEmail expectedPhone email phone',
-  renameJobCustomer:'expectedCustomerName expectedRevision customerName',
-  assignInitialRouteDriver:'driverId expectedUpdatedAt',
-  acknowledgeException:'expectedRevision',
-};
-function exact(data, fields) {
-  const keys = fields.split(' ');
-  requirePin(data && Object.getPrototypeOf(data) === Object.prototype &&
-    Object.keys(data).length === keys.length && keys.every(k=>Object.hasOwn(data,k)));
-}
+import {checkRuntime, requirePin, reviewDigest, sealReview} from './policy.mjs';
+import {operations, exact} from '../protected-operations/actions.mjs';
 async function payload(req) {
   requirePin(req.headers['content-type'] === 'application/json' &&
     Number(req.headers['content-length']) <= 8192 && !req.headers['transfer-encoding']);
@@ -39,75 +24,12 @@ export async function openDesk({review, live, identity, invoke, token}) {
   const sessions = new Map();
   const cookie = 'trovan_local_'+randomBytes(12).toString('hex');
   const cookiePolicy = '; HttpOnly; SameSite=Strict; Path=/';
-  const publicInfo = {digest, closes:r.closes, fleet:r.fleetSlug, request:r.requestId, revision:r.revision,
-    candidateHash:r.candidateHash, recovery:r.recoveryOwner};
+  const operate = operations(r,invoke);
   function check(login) {
     checkRuntime(r,live,r.origin,Date.now());
     const actor = identity.current(login.identity);
     requirePin(live.eligible.includes(actor.externalId) && login.expires > Date.now());
     return actor;
-  }
-  async function operate(login, data) {
-    const {action} = data;
-    const role = login.identity.role;
-    const run = (op, extra={}) => invoke({action:op, token:login.token, organizationId:r.fleetId,
-      confirmation:digest, origin:r.origin, ...extra});
-    // An ambiguous exit can only be reconciled, never refreshed back into
-    // the workspace. Keep the capability private for an idempotent retry.
-    if (login.closing && action !== 'end') {
-      exact(data,'action');
-      requirePin(action === 'review');
-      return {closing:true,digest,role,closes:login.expires};
-    }
-    if (action === 'review') {
-      exact(data,'action');
-      if (role === 'staff') {
-        if (login.grant) await run('checkAvailability',login.grant);
-        else await run('verifyOperator');
-        return {...publicInfo, role, active:Boolean(login.grant), closes:login.expires};
-      }
-      const state = await run('inspect');
-      return {...publicInfo, role, closes:login.expires, owner:r.owner, order:r.orderRef, orderHash:r.orderHash,
-        preparer:r.preparer.externalId, approver:r.approver.externalId, ...state};
-    }
-    requirePin(data.digest === digest);
-    if (enrollment.includes(action)) {
-      exact(data,'action digest confirmed');
-      requirePin(data.confirmed === true && role !== 'staff');
-      return run(action);
-    }
-    requirePin(role === 'staff');
-    if (action === 'start') {
-      exact(data,'action digest confirmed reason');
-      requirePin(!login.grant && data.confirmed === true && typeof data.reason === 'string');
-      const result = await run(action,{confirmed:true,body:{reason:data.reason}});
-      login.grant = {sessionId:result.id,capabilityToken:result.capabilityToken};
-      login.expires = result.expiresAt.getTime();
-      return {expires:login.expires};
-    }
-    requirePin(login.grant);
-    if (action === 'end') {
-      exact(data,'action digest');
-      login.closing = true;
-      const ended = await run(action,login.grant);
-      requirePin(ended.revokedAt);
-      login.grant = null;
-      return {closed:true};
-    }
-    if (reads.includes(action)) {
-      exact(data,'action digest');
-      return run(action,login.grant);
-    }
-    requirePin(typeof data.recordId === 'string' && /^[0-9a-f-]{36}$/.test(data.recordId));
-    if (action === 'readCustomerContact') {
-      exact(data,'action digest recordId');
-      return run(action,{...login.grant,recordId:data.recordId});
-    }
-    exact(data,'action digest recordId confirmed body');
-    requirePin(writes.includes(action) && data.confirmed === true);
-    exact(data.body,fields[action]);
-    await run(action,{...login.grant,recordId:data.recordId,confirmed:true,body:data.body});
-    return {saved:true};
   }
   const server = createServer(async (req,res)=>{
     res.setHeader('Cache-Control','no-store');
@@ -153,16 +75,16 @@ export async function openDesk({review, live, identity, invoke, token}) {
       try {
         if (data.action === 'logout') {
           exact(data,'action');
+          // On an uncertain close retain only the retry path. Never discard
+          // the session cookie until the durable exit has been verified.
+          // An expired grant cannot authorize even an exit. Clear local
+          // identity without representing expiry as an audited early close.
+          const expired = Boolean(login.grant && login.expires <= Date.now());
+          if (login.grant && !expired) await operate(login,{action:'end',digest});
+          identity.revoke(login.identity.role);
           sessions.delete(key);
           res.setHeader('Set-Cookie',cookie+'=; Max-Age=0'+cookiePolicy);
-          try {
-            if (login.grant) await operate(login,{action:'end',digest});
-          } finally {
-            // All browser contexts for this pinned simulated login lose
-            // authority, including when the other party acts later.
-            identity.revoke(login.identity.role);
-          }
-          return json({signedOut:true});
+          return json({signedOut:true,expired});
         }
         check(login);
         const result = await operate(login,data);

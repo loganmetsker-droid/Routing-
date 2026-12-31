@@ -123,7 +123,7 @@ async function endAccess() {
 async function show(data) {
   review = data;
   logout.hidden = false;
-  schedule(data.closes);
+  schedule(Math.min(data.closes,data.decisionExpires ?? data.closes));
   if (data.closing) return showClosing();
   status.textContent = roles[data.role]+' · Access ends '+new Date(data.closes).toLocaleTimeString();
   workspace.replaceChildren(node('h1',data.role==='staff' ? 'Fleet support' : 'First owner enrollment'));
@@ -146,6 +146,8 @@ async function show(data) {
   details([['Fleet',data.fleet],['Owner',data.owner.email],['WorkOS user',data.owner.id],
     ['Organization',data.owner.organizationId],['Order',data.order],['Prepared by',data.preparer],
     ['Approver',data.approver],['Recovery owner',data.recovery],['Review ID',data.digest],
+    ...(data.decisionReceipt ? [['Decision receipt',data.decisionReceipt],
+      ['Decision expires',new Date(data.decisionExpires).toLocaleTimeString()]] : []),
     ...(data.receipt ? [['Receipt',data.receipt]] : [])]);
   const evidence = node('details');
   evidence.append(node('summary','Review evidence'));
@@ -157,13 +159,13 @@ async function show(data) {
   if (next[data.status]) {
     const [action,label] = next[data.status];
     form('',label,[field('I verified this owner, order and fleet','checkbox')],async()=>{
-      await act(action,{confirmed:true});
+      await act(action,{confirmed:true,expectedReceipt:data.decisionReceipt});
       await refresh();
     });
   }
   if (['prepared','approved'].includes(data.status)) workspace.append(button('Revoke request',async()=>{
     if (!window.confirm('Revoke this enrollment request?')) return;
-    await act('revoke',{confirmed:true});
+    await act('revoke',{confirmed:true,expectedReceipt:data.decisionReceipt});
     await refresh();
   }));
 }
@@ -183,29 +185,47 @@ async function support() {
   const driver = one((await act('readRecentDrivers')).drivers);
   const exceptions = (await act('readUnresolvedExceptions')).exceptions;
   const edit = (title, label, fields, action, recordId, body) => {
-    form(title,label,[...fields,field('Confirm: '+label,'checkbox')],async()=>{
-      await act(action,{recordId,confirmed:true,body:body()});
-      await refresh();
-      status.textContent = 'Saved · '+status.textContent;
+    const reviewLabel = {renameCustomer:'Review customer name',correctCustomerContact:'Review contact',
+      renameJobCustomer:'Review job label',assignInitialRouteDriver:'Review assignment',
+      acknowledgeException:'Review acknowledgment'};
+    form(title,reviewLabel[action],fields,async()=>{
+      const {id,changes} = await act('preview',{recordId,correction:action,body:body()});
+      status.textContent = roles[review.role]+' · Access ends '+new Date(review.closes).toLocaleTimeString();
+      const heading = node('h1','Review correction');
+      heading.tabIndex = -1;
+      workspace.replaceChildren(heading,node('p',organization.name+' · '+title));
+      details([['Record',recordId],...changes.flatMap(([key,before,after])=>
+        [[key+' now',before ?? 'Not set'],[key+' after',after ?? 'Not set']])]);
+      const confirm = field('Confirm: '+label,'checkbox');
+      form('', 'Apply correction',[confirm],async()=>{
+        if (!confirm[1].checked) return;
+        await act(action,{recordId,confirmed:true,proposalId:id});
+        await refresh();
+        status.textContent = 'Saved · '+status.textContent;
+      });
+      workspace.append(button('Cancel',refresh),button('End access',endAccess));
+      heading.focus();
     });
   };
   workspace.append(node('p',organization.name+' · All reads and changes are audited.'),
     button('End access',endAccess),button('Refresh',refresh));
   const name = field('Customer name','text',customer.name);
   edit('Customer','Save customer name',[name],'renameCustomer',customer.id,
-    ()=>({expectedName:customer.name,name:name[1].value}));
+    ()=>({expectedName:customer.name,name:name[1].value.trim()}));
   const contact = button('View contact',async()=>{
     const {customer:c} = await act('readCustomerContact',{recordId:customer.id});
-    const email = field('Email','email',c.email), phone = field('Phone','tel',c.phone);
+    const email = field('Email','email',c.email ?? ''), phone = field('Phone','tel',c.phone ?? '');
+    email[1].required = c.email !== null;
+    phone[1].required = c.phone !== null;
     edit('Contact','Save contact',[email,phone],'correctCustomerContact',customer.id,
-      ()=>({expectedEmail:c.email,expectedPhone:c.phone,email:email[1].value,phone:phone[1].value}));
+      ()=>({expectedEmail:c.email,expectedPhone:c.phone,email:email[1].value.trim() || null,phone:phone[1].value.trim() || null}));
     contact.replaceWith(workspace.lastChild);
     email[1].focus();
   });
   workspace.append(contact);
   const label = field('Job customer label','text',job.customerName);
   edit('Unstarted job','Save job label',[label],'renameJobCustomer',job.id,
-    ()=>({expectedRevision:job.revision,expectedCustomerName:job.customerName,customerName:label[1].value}));
+    ()=>({expectedRevision:job.revision,expectedCustomerName:job.customerName,customerName:label[1].value.trim()}));
   const driverName = driver.firstName+' '+driver.lastName;
   if (!route.driverId) edit('Route '+route.id.slice(0,8)+' · '+driverName,'Assign initial driver',[],
     'assignInitialRouteDriver',route.id,()=>({expectedUpdatedAt:route.updatedAt,driverId:driver.id}));
@@ -218,8 +238,22 @@ async function support() {
   }
 }
 async function signOut(message) {
-  try { await request({action:'logout'}); }
-  catch { message = 'Exit not confirmed. Verify revocation before restarting.'; }
+  try {
+    const result = await request({action:'logout'});
+    if (result.expired) message = 'Signed out after expiry. Verify the session record.';
+  } catch {
+    // Recover a lost logout response without repeating any mutation.
+    const state = await request({action:'review'}).catch(()=>null);
+    if (state?.signedOut) return reset('Signed out.');
+    if (review?.active) {
+      review.closing = true;
+      review.active = false;
+      return showClosing();
+    }
+    reset('Exit not confirmed. Verify revocation before restarting.');
+    logout.hidden = false;
+    return;
+  }
   reset(message);
 }
 logout.onclick = ()=>run(()=>signOut('Signed out.'));
@@ -232,7 +266,7 @@ function checkAccess() {
   else if (review.role !== 'staff') run(async()=>{
     const data = await request({action:'review'});
     if (data.signedOut) reset('Signed out.');
-    else if (data.status !== review.status) await show(data);
+    else if (data.status !== review.status || data.decisionReceipt !== review.decisionReceipt) await show(data);
   });
 }
 window.setInterval(checkAccess,10000);

@@ -112,6 +112,15 @@ describe('staff collected recurring Stripe reconciliation', () => {
       globalRefunds: [refund], chargeRefunds: [{ ...refund, amount: 500 }] });
     expect(await service.getStaffCollectedRecurring(asOf, 'operator-1')).toMatchObject({ state: 'unavailable' });
   });
+  it.each([{ amount_captured: 10801 }, { amount: 10801, amount_captured: 10801 }, { refunded: undefined }])(
+    'withholds net cash on contradictory or incomplete charge evidence %o', async (charge) => {
+      const { service } = fixture({ charge });
+      await expect(service.getStaffCollectedRecurring(asOf, 'staff')).resolves.toEqual({
+        state: 'unavailable', reason: 'payment_evidence_review_required',
+      });
+    },
+  );
+
   it('does not query Stripe when disabled', async () => {
     const { service, stripe } = fixture({ enabled: false });
     await expect(service.getStaffCollectedRecurring(asOf, 'operator-1')).resolves.toMatchObject({
