@@ -71,7 +71,10 @@ unexpected outbound request, missing audit or ambiguous access state.
   The synthetic owner cannot be the internal recovery operator.
 - Preparer inspects, prepares, and executes only after a different authenticated
   approver confirms. Either may revoke before execution. Execution checks both
-  again. Pending decisions expire at the earliest applicable actor deadline.
+  again. Each submission quotes the last inspected decision receipt (explicit
+  null for the first preparation). Compare the stored receipt, actor and expiry
+  before commit; a stale tab cannot approve, execute or withdraw a newer step.
+  Pending decisions expire at the earliest applicable actor deadline.
   Recovery checks the linked receipts, saved owner and current directory.
   Audit failure (even an omitted insert) rolls back all three records. Never retry an ambiguous
   success automatically: inspect the receipt and membership on a new connection.
@@ -86,7 +89,14 @@ unexpected outbound request, missing audit or ambiguous access state.
   audit in the same transaction. Exit may be retried against its one receipt.
   If the exit audit fails, do not assume access ended; disable use immediately
   and verify revocation before restoring it. Use only the five explicit
-  corrections in policy.mjs, with confirmation and server-side stale checks.
+  corrections in policy.mjs. Review the exact before/after values from audited
+  reads first. One in-memory proposal per login; refresh or cancellation discards
+  it. Confirm by ID without resending editable values. A write still runs all
+  service guards, checks for stale data, and verifies its scoped, sanitized audit
+  before commit. The assignment fixture uses a job with measured, confirmed
+  cargo and checks its persisted assignment. If a reply is lost, reload to check
+  the record and receipts. A confirmed exit can be reconciled without another
+  end event; clearing a login after expiry does not attest to an early exit.
   No delivery/webhooks or realtime notifications leave this harness.
   End access and verify refusal with a fresh connection. A kill switch blocks
   use but is not revocation; keep it off through expiry if early exit fails.

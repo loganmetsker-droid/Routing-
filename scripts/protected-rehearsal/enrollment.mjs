@@ -3,7 +3,7 @@ import { requirePin } from './policy.mjs';
 
 // Called only inside the guarded transaction. The append-only decision history
 // lives on the operator org; only the final receipt belongs to the new fleet.
-export async function enrollment(manager,r,actor,action,digest,deadline) {
+export async function enrollment(manager,r,actor,action,digest,deadline,expectedReceipt) {
   const events = await manager.query(`SELECT id,actor_id,actor_type,entity_id,organization_id,action,new_value FROM audit_logs
     WHERE source='protected_rehearsal' AND entity_type='first_owner_enrollment'
     AND (entity_id=$1 OR new_value->>'orderRef'=$2 OR new_value->>'orderHash'=$3)`,
@@ -24,10 +24,13 @@ export async function enrollment(manager,r,actor,action,digest,deadline) {
   }
   const prepared = seen.get('enrollment.prepare'), approved = seen.get('enrollment.approve');
   const revoked = seen.get('enrollment.revoke'), applied = seen.get('enrollment.execute');
-  if (approved) requirePin(prepared && approved.new_value.preparation === prepared.id);
-  if (revoked) requirePin(prepared && !applied && revoked.new_value.preparation === prepared.id);
+  if (approved) requirePin(prepared && approved.new_value.preparation === prepared.id &&
+    approved.new_value.expires <= prepared.new_value.expires);
+  if (revoked) requirePin(prepared && !applied && revoked.new_value.preparation === prepared.id &&
+    revoked.new_value.approval === (approved?.id ?? null));
   if (applied) requirePin(approved && applied.new_value.approval === approved.id &&
-    applied.new_value.approvedBy === r.approver.userId);
+    applied.new_value.approvedBy === r.approver.userId && applied.new_value.expires <= approved.new_value.expires);
+  const pending = applied || revoked ? null : approved ?? prepared;
   // Consumed decisions are historical receipts; pending ones must still
   // be live even after waiting for locks and the final directory recheck.
   if (!applied && !revoked && action !== 'revoke') {
@@ -36,12 +39,19 @@ export async function enrollment(manager,r,actor,action,digest,deadline) {
   }
   const audit = async (details = {}) => {
     const id = randomUUID();
-    const inserted = await manager.query(`INSERT INTO audit_logs(id,organization_id,actor_id,actor_type,entity_type,entity_id,action,source,new_value)
-      VALUES ($1,$2,$3,'trovan_operator','first_owner_enrollment',$4,$5,'protected_rehearsal',$6) RETURNING id`,
-    [id,action === 'execute' ? r.fleetId : r.operatorOrg,actor.userId,r.requestId,'enrollment.'+action,
+    const receipt = [id,action === 'execute' ? r.fleetId : r.operatorOrg,actor.userId,r.requestId,'enrollment.'+action,
       { digest,orderRef:r.orderRef,orderHash:r.orderHash,revision:r.revision,recoveryOwner:r.recoveryOwner,
-        expires:deadline.at,...details }]);
+        expires:deadline.at,...details }];
+    const inserted = await manager.query(`INSERT INTO audit_logs(id,organization_id,actor_id,actor_type,entity_type,entity_id,action,source,new_value)
+      VALUES ($1,$2,$3,'trovan_operator','first_owner_enrollment',$4,$5,'protected_rehearsal',$6) RETURNING id`,receipt);
     requirePin(inserted.length === 1 && inserted[0].id === id);
+    // RETURNING alone cannot see changes made by an AFTER INSERT trigger.
+    // Verify the exact payload (including the actor's clipped expiry) before commit.
+    const saved = await manager.query(`SELECT id FROM audit_logs
+      WHERE id=$1 AND organization_id=$2 AND actor_id=$3 AND actor_type='trovan_operator'
+        AND entity_type='first_owner_enrollment' AND entity_id=$4 AND action=$5
+        AND source='protected_rehearsal' AND previous_value IS NULL AND new_value=$6::jsonb`,receipt);
+    requirePin(saved.length === 1 && saved[0].id === id);
     return id;
   };
   // A target without the matching receipt is not a fresh or actionable
@@ -76,12 +86,16 @@ export async function enrollment(manager,r,actor,action,digest,deadline) {
       requirePin(rows.length === 1);
     }
     return { status:applied ? 'applied' : revoked ? 'revoked' : approved ? 'approved' : prepared ? 'prepared' : 'new',
-      receipt:applied?.id, digest };
+      receipt:applied?.id, digest, decisionReceipt:pending?.id ?? null, decisionExpires:pending?.new_value.expires ?? null };
   }
   requirePin(!applied && !revoked);
+  // The static review digest does not identify which decision was seen.
+  // Match the last inspected step while holding the decision locks.
+  if (action === 'prepare') requirePin(expectedReceipt === null);
+  else requirePin(typeof expectedReceipt === 'string' && expectedReceipt === pending?.id);
   if (action === 'revoke') {
     requirePin(prepared);
-    return { status:'revoked', receipt:await audit({ preparation:prepared.id }) };
+    return { status:'revoked', receipt:await audit({ preparation:prepared.id,approval:approved?.id ?? null }) };
   }
   if (action === 'prepare') {
     requirePin(events.length === 0);

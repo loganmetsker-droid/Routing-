@@ -1,8 +1,10 @@
 // Isolated server adapter. Never imported by the application, a Vite build, or a workflow.
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
 import { checkRuntime, requirePin, reviewDigest, sealReview, writes } from './policy.mjs';
 import { enrollment } from './enrollment.mjs';
+import { verifyWriteAudit } from './staff-audit.mjs';
 
 const req = createRequire(new URL('../../backend/package.json', import.meta.url));
 const compiled = path => req('./dist/backend/src/modules/'+path+'.js');
@@ -36,7 +38,7 @@ export function createRehearsal({ review, db, runtime, verifier, directory, disp
   requirePin(process.env.NODE_ENV === 'test' && process.env.TROVAN_PROTECTED_REHEARSAL === 'local-synthetic' &&
     type === 'postgres' && host === '127.0.0.1' && /^trovan6_audit_fleet_[a-f0-9]{10}$/.test(database));
   return async ({ token, origin, confirmation, organizationId, action, sessionId,
-    capabilityToken, recordId, body, after, confirmed }) => {
+    capabilityToken, recordId, body, after, confirmed, expectedReceipt }) => {
     requirePin(confirmation === digest && organizationId === r.fleetId && typeof token === 'string' && token.length <= 4096);
     const claims = verifier.verify(token,{ algorithms:['HS256'] });
     const isEnrollment = ['prepare','approve','execute','revoke','inspect'].includes(action);
@@ -80,9 +82,14 @@ export function createRehearsal({ review, db, runtime, verifier, directory, disp
       // Verify a Staff login before showing the review metadata. This does
       // not open a grant or expose any customer records.
       const result = action === 'verifyOperator' ? {verified:true}
-        : isEnrollment ? await enrollment(manager,r,actor,action,digest,deadline)
+        : isEnrollment ? await enrollment(manager,r,actor,action,digest,deadline,expectedReceipt)
           : await support(manager,r,digest,dispatch,{ action, sessionId, capabilityToken, recordId,
             body, after, confirmed, deadline });
+      // Pending authority is a live claim, unlike a historical receipt.
+      // Recheck the other pinned operator before presenting it as actionable.
+      if (action === 'inspect' && ['prepared','approved'].includes(result.status)) {
+        required.push(actor === r.preparer ? r.approver : r.preparer);
+      }
       await guard();
       // Directory verification or a contended row lock can outlive a window.
       const [{ end }] = await manager.query('SELECT clock_timestamp() AS "end"');
@@ -116,12 +123,27 @@ async function support(manager,r,digest,dispatch,op) {
       notifyDriverAssignmentCommitted: () => {} }); // No outbound delivery or realtime fan-out in rehearsal.
   const request = randomUUID();
   async function requireAudit(id,expectedAction) {
-    const rows = await manager.query(`SELECT action,new_value FROM audit_logs
+    const rows = await manager.query(`SELECT action,entity_type,entity_id,previous_value AS old_value,new_value FROM audit_logs
       WHERE organization_id=$1 AND actor_id=$2 AND actor_type='trovan_operator'
       AND entity_id=$3 AND source='staff_operations' AND new_value->>'requestId'=$4`,
     [fleet,userId,id,request]);
     requirePin(rows.length === 1 && rows[0].action === expectedAction);
-    if (writes.includes(action)) requirePin(rows[0].new_value.supportSessionId === sessionId);
+    if (writes.includes(action)) {
+      requirePin(rows[0].new_value.targetOrganizationId === fleet);
+      verifyWriteAudit(action,rows[0],body,sessionId);
+      if (action === 'assignInitialRouteDriver') {
+        // A plausible receipt alone cannot establish that the right jobs moved.
+        const [route] = await manager.query(`SELECT job_ids,job_count,vehicle_id,driver_id FROM routes
+          WHERE id=$1 AND organization_id=$2`,[recordId,fleet]);
+        const jobs = await manager.query(`SELECT id,status,assigned_route_id AS "assignedRouteId" FROM jobs
+          WHERE assigned_route_id=$1 AND organization_id=$2 ORDER BY id`,[recordId,fleet]);
+        const audit = rows[0].new_value;
+        requirePin(route?.driver_id === body.driverId && route.vehicle_id === audit.vehicleId &&
+          jobs.length > 0 && jobs.length === route.job_count &&
+          isDeepStrictEqual([...route.job_ids].sort(),jobs.map(job=>job.id)) &&
+          isDeepStrictEqual(jobs,audit.effects.jobs));
+      }
+    }
   }
   if (action === 'start') {
     requirePin(!grant && op.confirmed === true);
@@ -138,6 +160,16 @@ async function support(manager,r,digest,dispatch,op) {
       'rehearsal.staff_bound','protected_rehearsal',$5) RETURNING id`,[randomUUID(),fleet,userId,result.id,
       { digest,expiresAt,requestId:r.requestId }]);
     requirePin(inserted.length === 1);
+    const bound = await manager.query(`SELECT a.new_value FROM audit_logs a
+      JOIN staff_support_sessions s ON s.id::text=a.entity_id
+      WHERE a.id=$1 AND a.organization_id=$2 AND a.actor_id=$3 AND a.actor_type='trovan_operator'
+        AND a.entity_type='staff_support_session' AND a.action='rehearsal.staff_bound'
+        AND a.source='protected_rehearsal' AND a.previous_value IS NULL
+        AND s.id=$4 AND s.staff_auth_session_id=$5 AND s.staff_user_id::text=$3
+        AND s.target_organization_id=$2 AND s.expires_at=$6 AND s.revoked_at IS NULL`,
+    [inserted[0].id,fleet,userId,result.id,login,expiresAt]);
+    requirePin(bound.length === 1 && isDeepStrictEqual(bound[0].new_value,
+      {digest,expiresAt:expiresAt.toISOString(),requestId:r.requestId}));
     return {...result,expiresAt};
   }
   requirePin(grant && grant.entity_id === sessionId && grant.new_value.requestId === r.requestId);

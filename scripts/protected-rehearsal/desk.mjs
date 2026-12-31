@@ -20,6 +20,49 @@ function exact(data, fields) {
   requirePin(data && Object.getPrototypeOf(data) === Object.prototype &&
     Object.keys(data).length === keys.length && keys.every(k=>Object.hasOwn(data,k)));
 }
+// Always construct the review from audited server reads. No editable fields
+// travel with confirmation; stale values are checked again by the write service.
+async function preview(action, recordId, body, read) {
+  const one = (rows,id=recordId) => {
+    requirePin(rows.length === 1 && rows[0].id === id);
+    return rows[0];
+  };
+  const changed = (name, before, after) => {
+    requirePin(before !== after && (after === null ||
+      (typeof after === 'string' && after.length > 0 && after === after.trim())));
+    return [name,before,after];
+  };
+  if (action === 'renameCustomer') {
+    const row = one((await read('readRecentCustomers')).customers);
+    requirePin(row.name === body.expectedName && body.name !== null);
+    return [changed('Customer name',row.name,body.name)];
+  }
+  if (action === 'correctCustomerContact') {
+    const {customer:c} = await read('readCustomerContact',{recordId});
+    requirePin(c.id === recordId && body.expectedEmail === c.email && body.expectedPhone === c.phone);
+    const changes = [];
+    if (body.email !== c.email) changes.push(changed('Email',c.email,body.email));
+    if (body.phone !== c.phone) changes.push(changed('Phone',c.phone,body.phone));
+    requirePin(changes.length);
+    return changes;
+  }
+  if (action === 'renameJobCustomer') {
+    const row = one((await read('readRecentJobs')).jobs);
+    requirePin(row.customerName === body.expectedCustomerName && row.revision === body.expectedRevision &&
+      body.customerName !== null);
+    return [changed('Job customer label',row.customerName,body.customerName)];
+  }
+  if (action === 'assignInitialRouteDriver') {
+    const row = one((await read('readRecentRoutes')).routes);
+    const driver = one((await read('readRecentDrivers')).drivers,body.driverId);
+    requirePin(!row.driverId && row.updatedAt.toISOString() === body.expectedUpdatedAt);
+    return [changed('Initial driver',null,driver.firstName+' '+driver.lastName+' · '+driver.id)];
+  }
+  requirePin(action === 'acknowledgeException');
+  const row = one((await read('readUnresolvedExceptions')).exceptions);
+  requirePin(row.revision === body.expectedRevision && row.status === 'OPEN');
+  return [changed(row.code,'Open','Acknowledged')];
+}
 async function payload(req) {
   requirePin(req.headers['content-type'] === 'application/json' &&
     Number(req.headers['content-length']) <= 8192 && !req.headers['transfer-encoding']);
@@ -62,19 +105,24 @@ export async function openDesk({review, live, identity, invoke, token}) {
     if (action === 'review') {
       exact(data,'action');
       if (role === 'staff') {
+        login.proposal = null;
         if (login.grant) await run('checkAvailability',login.grant);
         else await run('verifyOperator');
         return {...publicInfo, role, active:Boolean(login.grant), closes:login.expires};
       }
+      login.inspected = undefined;
       const state = await run('inspect');
+      login.inspected = state.decisionReceipt;
       return {...publicInfo, role, closes:login.expires, owner:r.owner, order:r.orderRef, orderHash:r.orderHash,
         preparer:r.preparer.externalId, approver:r.approver.externalId, ...state};
     }
     requirePin(data.digest === digest);
     if (enrollment.includes(action)) {
-      exact(data,'action digest confirmed');
-      requirePin(data.confirmed === true && role !== 'staff');
-      return run(action);
+      exact(data,'action digest confirmed expectedReceipt');
+      requirePin(data.confirmed === true && role !== 'staff' &&
+        login.inspected !== undefined && login.inspected === data.expectedReceipt);
+      login.inspected = undefined;
+      return run(action,{expectedReceipt:data.expectedReceipt});
     }
     requirePin(role === 'staff');
     if (action === 'start') {
@@ -85,15 +133,19 @@ export async function openDesk({review, live, identity, invoke, token}) {
       login.expires = result.expiresAt.getTime();
       return {expires:login.expires};
     }
-    requirePin(login.grant);
     if (action === 'end') {
       exact(data,'action digest');
+      if (login.ended) return {closed:true};
+      requirePin(login.grant);
       login.closing = true;
+      login.proposal = null;
       const ended = await run(action,login.grant);
       requirePin(ended.revokedAt);
       login.grant = null;
+      login.ended = true;
       return {closed:true};
     }
+    requirePin(login.grant);
     if (reads.includes(action)) {
       exact(data,'action digest');
       return run(action,login.grant);
@@ -103,10 +155,24 @@ export async function openDesk({review, live, identity, invoke, token}) {
       exact(data,'action digest recordId');
       return run(action,{...login.grant,recordId:data.recordId});
     }
-    exact(data,'action digest recordId confirmed body');
-    requirePin(writes.includes(action) && data.confirmed === true);
-    exact(data.body,fields[action]);
-    await run(action,{...login.grant,recordId:data.recordId,confirmed:true,body:data.body});
+    if (action === 'preview') {
+      login.proposal = null;
+      exact(data,'action digest recordId correction body');
+      const {correction,recordId,body} = data;
+      requirePin(writes.includes(correction));
+      exact(body,fields[correction]);
+      const changes = await preview(correction,recordId,body,
+        (read,options)=>run(read,{...login.grant,...options}));
+      const id = randomBytes(24).toString('base64url');
+      login.proposal = {id,correction,recordId,body};
+      return {id,changes};
+    }
+    const proposal = login.proposal;
+    login.proposal = null;
+    exact(data,'action digest recordId confirmed proposalId');
+    requirePin(data.confirmed === true && proposal && proposal.id === data.proposalId &&
+      proposal.correction === action && proposal.recordId === data.recordId);
+    await run(action,{...login.grant,recordId:data.recordId,confirmed:true,body:proposal.body});
     return {saved:true};
   }
   const server = createServer(async (req,res)=>{
@@ -153,16 +219,16 @@ export async function openDesk({review, live, identity, invoke, token}) {
       try {
         if (data.action === 'logout') {
           exact(data,'action');
+          // On an uncertain close retain only the retry path. Never discard
+          // the session cookie until the durable exit has been verified.
+          // An expired grant cannot authorize even an exit. Clear local
+          // identity without representing expiry as an audited early close.
+          const expired = Boolean(login.grant && login.expires <= Date.now());
+          if (login.grant && !expired) await operate(login,{action:'end',digest});
+          identity.revoke(login.identity.role);
           sessions.delete(key);
           res.setHeader('Set-Cookie',cookie+'=; Max-Age=0'+cookiePolicy);
-          try {
-            if (login.grant) await operate(login,{action:'end',digest});
-          } finally {
-            // All browser contexts for this pinned simulated login lose
-            // authority, including when the other party acts later.
-            identity.revoke(login.identity.role);
-          }
-          return json({signedOut:true});
+          return json({signedOut:true,expired});
         }
         check(login);
         const result = await operate(login,data);

@@ -12,15 +12,17 @@ describe('Trovan staff live billing evidence', () => {
     const retrieve = vi.fn(async () => ({ id: subscriptionId, customer: customerId,
       livemode: false, status: 'active' }));
     const list = vi.fn(async () => ({ data: invoice ? [invoice] : [] }));
+    type PaymentSource = { type: string; payment_intent?: string; charge?: string; payment_record?: string };
     const invoicePayments = vi.fn(async () => ({ has_more: false, data: [{
       id: 'ip_pilotA', invoice: 'in_latest', amount_paid: 39900, currency: 'usd',
-      livemode: false, status: 'paid', status_transitions: { paid_at: paidAt },
-      payment: { type: 'payment_intent', payment_intent: 'pi_pilotA' },
+      livemode: false, status: 'paid', created: paidAt - 15,
+      status_transitions: { paid_at: paidAt },
+      payment: { type: 'payment_intent', payment_intent: 'pi_pilotA' } as PaymentSource,
     }] }));
-    const paymentIntents = vi.fn(async () => ({ id: 'pi_pilotA', customer: customerId,
+    const paymentIntents = vi.fn(async (_id: string) => ({ id: 'pi_pilotA', customer: customerId,
       status: 'succeeded', amount_received: 39900, latest_charge: 'ch_pilotA',
       livemode: false, currency: 'usd' }));
-    const charges = vi.fn(async () => ({ id: 'ch_pilotA', customer: customerId,
+    const charges = vi.fn(async (_id: string) => ({ id: 'ch_pilotA', customer: customerId,
       payment_intent: 'pi_pilotA', paid: true, captured: true, status: 'succeeded',
       amount: 39900, amount_captured: 39900, amount_refunded: 0, refunded: false,
       disputed: false, livemode: false, currency: 'usd' }));
@@ -135,6 +137,34 @@ describe('Trovan staff live billing evidence', () => {
     expect(f.refunds).toHaveBeenCalledWith({ charge: 'ch_pilotA', limit: 100 });
   });
 
+  it('does not apply a later receipt to a prior invoice snapshot', async () => {
+    const f = statusFixture();
+    const beforePayment = new Date(f.now.getTime() - 40_000);
+    const facts = await f.service.getStaffInvoiceStatus(beforePayment, ['org-1']);
+    expect(facts).toMatchObject({ state: 'available', paidCompanies: 0, pastDueCompanies: 1,
+      companies: [{ paid: { state: 'unverified' }, pastDue: { state: 'verified' } }] });
+  });
+
+  it('withholds Paid for a receipt predating its own creation', async () => {
+    const f = fixture(invoice('paid'));
+    const page = await f.invoicePayments();
+    page.data[0].created = page.data[0].status_transitions.paid_at + 1;
+    f.invoicePayments.mockResolvedValue(page);
+    await expect(f.service.getStaffBillingEvidence('org-1')).resolves.toMatchObject({
+      state: 'unknown', source: 'payment_unverified',
+    });
+  });
+
+  it.each([{ amount_captured: 39901 }, { amount: 39901, amount_captured: 39901 }, { refunded: undefined }])(
+    'withholds Paid on contradictory or incomplete charge evidence %o', async (change) => {
+      const f = fixture(invoice('paid'));
+      f.charges.mockResolvedValue({ ...await f.charges('ch_pilotA'), ...change });
+      await expect(f.service.getStaffBillingEvidence('org-1')).resolves.toMatchObject({
+        state: 'unknown', source: 'payment_unverified',
+      });
+    },
+  );
+
   it('does not call an invoice paid when Stripe has no matching cash payment', async () => {
     const absent = fixture(invoice('paid'));
     absent.invoicePayments.mockResolvedValueOnce({ has_more: false, data: [] });
@@ -144,7 +174,8 @@ describe('Trovan staff live billing evidence', () => {
     const mismatched = fixture(invoice('paid'));
     mismatched.invoicePayments.mockResolvedValueOnce({ has_more: false, data: [{
       id: 'ip_wrong', invoice: 'in_other', amount_paid: 39900, currency: 'usd',
-      livemode: false, status: 'paid', status_transitions: { paid_at: Math.floor(Date.now() / 1000) },
+      livemode: false, status: 'paid', created: Math.floor(Date.now() / 1000) - 45,
+      status_transitions: { paid_at: Math.floor(Date.now() / 1000) },
       payment: { type: 'payment_intent', payment_intent: 'pi_pilotA' },
     }] });
     await expect(mismatched.service.getStaffBillingEvidence('org-1')).resolves.toMatchObject({
@@ -157,7 +188,8 @@ describe('Trovan staff live billing evidence', () => {
     const f = fixture(invoice('paid'));
     const payment = (suffix: string, amount: number) => ({
       id: `ip_${suffix}`, invoice: 'in_latest', amount_paid: amount, currency: 'usd',
-      livemode: false, status: 'paid', status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
+      livemode: false, status: 'paid', created: Math.floor(Date.now() / 1000) - 45,
+      status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
       payment: { type: 'payment_intent', payment_intent: `pi_${suffix}` },
     });
     f.invoicePayments.mockResolvedValueOnce({ has_more: false, data: [payment('a', 20000), payment('b', 19900)] });
@@ -182,7 +214,8 @@ describe('Trovan staff live billing evidence', () => {
     const direct = fixture(invoice('paid'));
     direct.invoicePayments.mockResolvedValueOnce({ has_more: false, data: [{
       id: 'ip_direct', invoice: 'in_latest', amount_paid: 39900, currency: 'usd',
-      livemode: false, status: 'paid', status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
+      livemode: false, status: 'paid', created: Math.floor(Date.now() / 1000) - 45,
+      status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
       payment: { type: 'charge', charge: 'ch_pilotA' },
     }] });
     direct.charges.mockResolvedValueOnce({ id: 'ch_pilotA', customer: customerId,
@@ -195,10 +228,12 @@ describe('Trovan staff live billing evidence', () => {
     const duplicate = fixture(invoice('paid'));
     duplicate.invoicePayments.mockResolvedValueOnce({ has_more: false, data: [
       { id: 'ip_1', invoice: 'in_latest', amount_paid: 20000, currency: 'usd', livemode: false,
-        status: 'paid', status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
+        status: 'paid', created: Math.floor(Date.now() / 1000) - 45,
+        status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
         payment: { type: 'charge', charge: 'ch_pilotA' } },
       { id: 'ip_2', invoice: 'in_latest', amount_paid: 19900, currency: 'usd', livemode: false,
-        status: 'paid', status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
+        status: 'paid', created: Math.floor(Date.now() / 1000) - 45,
+        status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
         payment: { type: 'charge', charge: 'ch_pilotA' } },
     ] });
     duplicate.charges.mockResolvedValue({ id: 'ch_pilotA', customer: customerId,
@@ -214,7 +249,8 @@ describe('Trovan staff live billing evidence', () => {
     const recorded = fixture(invoice('paid'));
     recorded.invoicePayments.mockResolvedValueOnce({ has_more: false, data: [{
       id: 'ip_external', invoice: 'in_latest', amount_paid: 39900, currency: 'usd',
-      livemode: false, status: 'paid', status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
+      livemode: false, status: 'paid', created: Math.floor(Date.now() / 1000) - 45,
+      status_transitions: { paid_at: Math.floor(Date.now() / 1000) - 30 },
       payment: { type: 'payment_record', payment_record: 'pr_external' },
     }] });
     await expect(recorded.service.getStaffBillingEvidence('org-1')).resolves.toMatchObject({

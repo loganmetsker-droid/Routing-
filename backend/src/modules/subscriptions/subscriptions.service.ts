@@ -135,6 +135,7 @@ export class SubscriptionsService {
     customerId: string, expectedFullRefund?: Stripe.Refund,
     ...options: [] | [Stripe.RequestOptions]): Promise<string | null> {
     let chargeId: string | null = null;
+    let intentReceived: number | null = null;
     let intentId: string | null = null;
     if (payment.payment?.type === 'payment_intent') {
       intentId = this.stripeObjectId(payment.payment.payment_intent);
@@ -144,6 +145,7 @@ export class SubscriptionsService {
         intent.livemode !== invoice.livemode || intent.currency !== invoice.currency ||
         this.stripeObjectId(intent.customer) !== customerId ||
         !Number.isSafeInteger(intent.amount_received) || intent.amount_received < payment.amount_paid!) return null;
+      intentReceived = intent.amount_received;
       chargeId = this.stripeObjectId(intent.latest_charge);
     } else if (payment.payment?.type === 'charge') {
       chargeId = this.stripeObjectId(payment.payment.charge);
@@ -154,12 +156,14 @@ export class SubscriptionsService {
     }
     if (!chargeId) return null;
     const charge = await this.stripe.charges.retrieve(chargeId, ...options);
-    if (charge.id !== chargeId || charge.status !== 'succeeded' || !charge.paid || !charge.captured ||
+    if (charge.id !== chargeId || charge.status !== 'succeeded' || charge.paid !== true || charge.captured !== true ||
       charge.livemode !== invoice.livemode || charge.currency !== invoice.currency ||
       this.stripeObjectId(charge.customer) !== customerId ||
       this.stripeObjectId(charge.payment_intent) !== intentId ||
       !Number.isSafeInteger(charge.amount) || charge.amount < payment.amount_paid! ||
       !Number.isSafeInteger(charge.amount_captured) || charge.amount_captured < payment.amount_paid! ||
+      charge.amount_captured > charge.amount ||
+      (intentReceived !== null && charge.amount_captured > intentReceived) ||
       charge.disputed !== false || !Number.isSafeInteger(charge.amount_refunded)) return null;
     if (expectedFullRefund) {
       // An exact one-charge settlement is required before the tax-excluded
@@ -172,7 +176,7 @@ export class SubscriptionsService {
         expectedFullRefund.currency !== invoice.currency ||
         this.stripeObjectId(expectedFullRefund.charge) !== chargeId ||
         this.stripeObjectId(expectedFullRefund.payment_intent) !== intentId) return null;
-    } else if (charge.amount_refunded !== 0 || charge.refunded) return null;
+    } else if (charge.amount_refunded !== 0 || charge.refunded !== false) return null;
     const refunds = await this.stripe.refunds.list({ charge: chargeId, limit: 100 }, ...options);
     if (refunds.has_more !== false || !Array.isArray(refunds.data)) return null;
     const effective = refunds.data.filter((refund) => !['failed', 'canceled'].includes(refund.status ?? ''));
@@ -197,7 +201,7 @@ export class SubscriptionsService {
   /** An invoice's `paid` status can also result from balance credits or a
    * manual out-of-band mark. Keep the staff paid label for verified Stripe
    * payment allocations only; ambiguous/refunded payments need review. */
-  private async hasVerifiedStripeInvoicePayment(invoice: Stripe.Invoice, customerId: string,
+  private async hasVerifiedStripeInvoicePayment(invoice: Stripe.Invoice, customerId: string, asOf: Date,
     expected?: { payment: Stripe.InvoicePayment; charges: Set<string> }, expectedFullRefund?: Stripe.Refund,
     ...options: [] | [Stripe.RequestOptions]): Promise<boolean> {
     const withOutOfBand = invoice as Stripe.Invoice & { paid_out_of_band?: boolean };
@@ -219,16 +223,18 @@ export class SubscriptionsService {
     }
     const seenPayments = new Set<string>();
     let allocatedCents = 0;
-    const now = Math.floor(Date.now() / 1000);
+    // A later response cannot retroactively verify payment at the snapshot.
+    const through = Math.floor(Math.min(Date.now(), asOf.getTime()) / 1000);
+    if (!Number.isSafeInteger(through)) return false;
     for (const payment of page.data) {
+      const paidAt = payment.status_transitions?.paid_at;
       if (!payment.id || seenPayments.has(payment.id) ||
         this.stripeObjectId(payment.invoice) !== invoice.id ||
         payment.status !== 'paid' || payment.currency !== invoice.currency ||
         payment.livemode !== invoice.livemode ||
         !Number.isSafeInteger(payment.amount_paid) || (payment.amount_paid ?? 0) <= 0 ||
-        !Number.isSafeInteger(payment.status_transitions?.paid_at) ||
-        (payment.status_transitions?.paid_at ?? 0) <= 0 ||
-        (payment.status_transitions?.paid_at ?? 0) > now) return false;
+        !Number.isSafeInteger(payment.created) || payment.created <= 0 ||
+        !Number.isSafeInteger(paidAt) || paidAt < payment.created || paidAt > through) return false;
       seenPayments.add(payment.id);
       allocatedCents += payment.amount_paid!;
       if (!Number.isSafeInteger(allocatedCents) || allocatedCents > invoice.amount_paid) return false;
@@ -374,7 +380,7 @@ export class SubscriptionsService {
         invoiceDate: new Date(invoice.due_date! * 1000).toISOString() };
     } else {
       const verified = await Promise.all(candidateInvoices.map(async (invoice) => ({
-        invoice, verified: await this.hasVerifiedStripeInvoicePayment(invoice, binding.stripeCustomerId,
+        invoice, verified: await this.hasVerifiedStripeInvoicePayment(invoice, binding.stripeCustomerId, asOf,
           undefined, undefined, STAFF_INVOICE_REQUEST).catch(() => false),
       })));
       const match = verified.filter((item) => item.verified)
@@ -532,7 +538,7 @@ export class SubscriptionsService {
           }
         }
         const fullRefund = refundsByPayment.get(payment.id);
-        if (!await this.hasVerifiedStripeInvoicePayment(invoice, bound.customerId, { payment, charges }, fullRefund)) {
+        if (!await this.hasVerifiedStripeInvoicePayment(invoice, bound.customerId, asOf, { payment, charges }, fullRefund)) {
           return unavailable('payment_evidence_review_required');
         }
         if (recentIds.has(payment.id)) amount += BigInt(invoice.total_excluding_tax!);
@@ -659,7 +665,7 @@ export class SubscriptionsService {
       }
       const paidCandidate = invoice.status === 'paid' && invoice.total > 0 &&
         invoice.amount_paid > 0 && invoice.amount_remaining === 0;
-      if (paidCandidate && !await this.hasVerifiedStripeInvoicePayment(invoice, binding.stripeCustomerId)) {
+      if (paidCandidate && !await this.hasVerifiedStripeInvoicePayment(invoice, binding.stripeCustomerId, new Date(checkedAt))) {
         return { ...unknown('payment_unverified'), subscriptionStatus: subscription.status,
           invoiceId: invoice.id, invoiceStatus: invoice.status,
           invoiceCreatedAt: new Date(invoice.created * 1000).toISOString(), currency: invoice.currency };

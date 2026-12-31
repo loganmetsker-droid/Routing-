@@ -132,17 +132,23 @@ async function run({ checkDb }) {
         firstName: 'Scoped', lastName: 'Driver', email: `${randomUUID()}@example.test`,
         phone: '555-0131', licenseNumber: `TEST-${randomUUID()}`,
         licenseExpiryDate: new Date('2031-01-01') });
+      const {makeCargoConfirmation} = compiled('modules/jobs/cargo-confirmation.js');
+      const {solvedCargoInputs} = compiled('modules/dispatch/operational-cargo.js');
+      const input = {id:randomUUID(),organizationId:r.fleetId,customerName:'Original label',
+        pickupAddress:'',deliveryAddress:'Synthetic delivery',timeWindowStart:new Date('2030-01-01T10:00:00Z'),
+        timeWindowEnd:new Date('2030-01-01T11:00:00Z'),routingRequirements:{load:{
+          palletCount:1,palletLengthIn:48,palletWidthIn:40,palletHeightIn:45,palletWeightLb:420,stackable:false,
+        }}};
+      const job = await repo(Job).save({...input,
+        cargoConfirmation:makeCargoConfirmation(input,'synthetic-fleet-operator','measured')});
       const route = await db.getRepository(Route).save({ organizationId: r.fleetId,
-        vehicleId: vehicle.id, jobIds: [], jobCount: 0, routeData: {
+        vehicleId: vehicle.id, jobIds: [job.id], jobCount: 1, routeData: {
+        cargoInputs: solvedCargoInputs([job]),
         data_quality: 'live', optimization_status: 'optimized', is_fallback: false,
         planner_diagnostics: { provenance: { matrix_mode: 'road_network', fallback_used: false } },
         } });
       const exception = await db.getRepository(DispatchException).save({ organizationId: r.fleetId,
         routeId: route.id, code: 'STOP_FAILED', status: 'OPEN', message: 'Private support note' });
-
-      const job = await repo(Job).save({organizationId:r.fleetId,customerName:'Original label',
-        pickupAddress:'Test pickup',deliveryAddress:'Test delivery',timeWindowStart:new Date('2030-01-01T10:00:00Z'),
-        timeWindowEnd:new Date('2030-01-01T11:00:00Z')});
       return {customer,vehicle,driver,route,exception,job};
     }
     if (process.env.TROVAN_REHEARSAL_BROWSER === '1') {
@@ -153,9 +159,14 @@ async function run({ checkDb }) {
       return;
     }
     const deny = /Protected rehearsal denied/;
+    const newDecision = {expectedReceipt:null};
+    async function approvedDecision(exercise,approvalOptions={}) {
+      const preparation = await exercise.call('prepare',preparer,newDecision);
+      const approval = await exercise.call('approve',approver,{...approvalOptions,expectedReceipt:preparation.receipt});
+      return {expectedReceipt:approval.receipt};
+    }
     const interrupted = scenario();
-    await interrupted.call('prepare',preparer);
-    await interrupted.call('approve',approver);
+    const interruptedDecision = await approvedDecision(interrupted);
     let lookups = 0;
     const withdrawn = interrupted.make(db,{
       eligible:()=>interrupted.live.eligible,
@@ -164,7 +175,7 @@ async function run({ checkDb }) {
         return interrupted.binding;
       },
     });
-    const decision = await Promise.allSettled([interrupted.call('execute',preparer,{},withdrawn)]);
+    const decision = await Promise.allSettled([interrupted.call('execute',preparer,interruptedDecision,withdrawn)]);
     assert.equal(lookups,2);
     await fresh(async other=>{
       assert.equal(await other.getRepository(Organization).countBy({id:interrupted.r.fleetId}),0,
@@ -175,99 +186,195 @@ async function run({ checkDb }) {
     assert.match(decision[0].reason.message,deny);
     pass('final directory lookup withdrawal rolls back fleet and receipt');
     const ambiguous = scenario();
-    await ambiguous.call('prepare',preparer);
-    await ambiguous.call('approve',approver);
+    const ambiguousDecision = await approvedDecision(ambiguous);
     await repo(Organization).save({id:ambiguous.r.fleetId,name:'Synthetic unmatched fleet',slug:ambiguous.r.fleetSlug});
     await fresh(other=>assert.rejects(ambiguous.call('inspect',preparer,{},ambiguous.make(other)),deny,
       'unmatched fleet incorrectly presented as approved'));
-    await ambiguous.call('revoke',approver);
+    await ambiguous.call('revoke',approver,ambiguousDecision);
     assert.equal((await ambiguous.call('inspect',preparer)).status,'revoked');
     pass('unmatched fleet is not reported as approved; the pending request can still be revoked');
     const {r,call,live,binding,make} = scenario();
     for (const change of [{host:'staging.example.test'},{database:'customer'},{type:'other'}]) {
       assert.throws(()=>make({options:{...options,...change}}),deny);
     }
-    await assert.rejects(call('prepare',preparer,{token:token(preparer,{authProvider:'local-config'})}),deny);
+    await assert.rejects(call('prepare',preparer,{...newDecision,token:token(preparer,{authProvider:'local-config'})}),deny);
     const unsigned = new JwtService({secret:randomBytes(32).toString('hex')});
-    await assert.rejects(call('prepare',preparer,{token:unsigned.sign({sub:preparer.userId})}),/signature/);
-    assert.equal((await call('inspect',preparer)).status,'new');
+    await assert.rejects(call('prepare',preparer,{...newDecision,token:unsigned.sign({sub:preparer.userId})}),/signature/);
+    const initial = await call('inspect',preparer);
+    assert.equal(initial.status,'new');
+    assert.equal(initial.decisionReceipt,null);
+    assert.equal(initial.decisionExpires,null);
+    await assert.rejects(call('prepare',preparer),deny);
+    await assert.rejects(call('prepare',preparer,ambiguousDecision),deny);
     assert.equal(await repo(Log).countBy({entityId:r.requestId}),0);
-    await assert.rejects(call('execute',preparer),deny);
-    await assert.rejects(call('prepare',approver),deny);
-    await assert.rejects(call('prepare',preparer,{token:token(preparer,{authAudience:'customer'})}),deny);
-    await assert.rejects(call('prepare',preparer,{token:token(preparer,{sid:randomUUID()})}),deny);
-    await assert.rejects(call('prepare',preparer,{confirmation:'0'.repeat(64)}),deny);
-    await assert.rejects(call('prepare',preparer,{origin:'https://production.example.test'}),deny);
-    assert.equal((await call('prepare',preparer)).status,'prepared');
-    await assert.rejects(call('approve',preparer),deny);
-    await assert.rejects(call('execute',preparer),deny);
-    assert.equal((await call('approve',approver)).status,'approved');
+    await assert.rejects(call('execute',preparer,newDecision),deny);
+    await assert.rejects(call('prepare',approver,newDecision),deny);
+    await assert.rejects(call('prepare',preparer,{...newDecision,token:token(preparer,{authAudience:'customer'})}),deny);
+    await assert.rejects(call('prepare',preparer,{...newDecision,token:token(preparer,{sid:randomUUID()})}),deny);
+    await assert.rejects(call('prepare',preparer,{...newDecision,confirmation:'0'.repeat(64)}),deny);
+    await assert.rejects(call('prepare',preparer,{...newDecision,origin:'https://production.example.test'}),deny);
+    const submit = await call('prepare',preparer,{expectedReceipt:initial.decisionReceipt});
+    assert.equal(submit.status,'prepared');
+    await assert.rejects(call('prepare',preparer,newDecision),deny);
+    const prepared = await fresh(other=>call('inspect',approver,{},make(other)));
+    assert.equal(prepared.decisionReceipt,submit.receipt);
+    assert.ok(prepared.decisionExpires > r.opens && prepared.decisionExpires <= r.closes);
+    const submittedDecision = {expectedReceipt:prepared.decisionReceipt};
+    await assert.rejects(call('approve',preparer,submittedDecision),deny);
+    await assert.rejects(call('execute',preparer,submittedDecision),deny);
     await assert.rejects(call('approve',approver),deny);
+    await assert.rejects(call('approve',approver,newDecision),deny);
+    await assert.rejects(call('approve',approver,ambiguousDecision),deny);
+    assert.equal(await repo(Log).countBy({entityId:r.requestId}),1);
+    const approval = await call('approve',approver,submittedDecision);
+    assert.equal(approval.status,'approved');
+    await assert.rejects(call('approve',approver,submittedDecision),deny);
+    const approved = await fresh(other=>call('inspect',preparer,{},make(other)));
+    assert.equal(approved.decisionReceipt,approval.receipt);
+    assert.ok(approved.decisionExpires > r.opens && approved.decisionExpires <= prepared.decisionExpires);
+    const approvedStep = {expectedReceipt:approved.decisionReceipt};
+    await assert.rejects(call('approve',approver,approvedStep),deny);
+    for (const action of ['execute','revoke']) {
+      await assert.rejects(call(action,preparer),deny);
+      await assert.rejects(call(action,preparer,submittedDecision),deny);
+      await assert.rejects(call(action,preparer,ambiguousDecision),deny);
+    }
+    assert.equal(await repo(Log).countBy({entityId:r.requestId}),2);
+    assert.equal(await repo(Organization).countBy({id:r.fleetId}),0);
+    pass('fresh inspections recover each pending receipt; omitted, stale, replayed and unrelated decisions refused');
     pass('dry inspection, enforced order, signed Staff audience, distinct approval and exact confirmation');
     for (const who of [preparer,approver]) {
+      const counterpart = who === preparer ? approver : preparer;
       const allowed = live.eligible;
       live.eligible = allowed.filter(id => id !== who.externalId);
-      await assert.rejects(call('execute',preparer),deny);
+      await assert.rejects(call('inspect',counterpart),deny);
+      await assert.rejects(call('execute',preparer,approvedStep),deny);
       live.eligible = allowed;
       await repo(Session).update(who.sessionId,{revokedAt:new Date()});
-      await assert.rejects(call('execute',preparer),deny);
+      await assert.rejects(call('inspect',counterpart),deny);
+      await assert.rejects(call('execute',preparer,approvedStep),deny);
       await repo(Session).update(who.sessionId,{revokedAt:null});
     }
     for (const change of [{verified:false},{active:false},{owner:{...r.owner,id:'user_synthetic_other'}},
       {owner:{...r.owner,organizationId:'org_synthetic_changed'}},{orderHash:'0'.repeat(64)},{realm:'production'}]) {
       const original = {...binding};
       Object.assign(binding,change);
-      await assert.rejects(call('execute',preparer),deny);
+      await assert.rejects(call('execute',preparer,approvedStep),deny);
       Object.assign(binding,original);
     }
     const revoked = scenario();
     await repo(Membership).update(approver.membershipId,{role:'VIEWER',roles:['VIEWER']});
-    await assert.rejects(call('execute',preparer),deny);
+    await assert.rejects(call('inspect',preparer),deny);
+    await assert.rejects(call('execute',preparer,approvedStep),deny);
     await repo(Membership).update(approver.membershipId,{role:'OWNER',roles:['OWNER']});
-    await revoked.call('prepare',preparer);
-    await revoked.call('approve',approver);
-    await revoked.call('revoke',approver);
-    await assert.rejects(revoked.call('execute',preparer),deny);
-    assert.equal((await revoked.call('inspect',preparer)).status,'revoked');
+    const revokedDecision = await approvedDecision(revoked);
+    revoked.live.eligible = [approver.externalId];
+    const withdrawal = await revoked.call('revoke',approver,revokedDecision);
+    revoked.live.eligible = [preparer.externalId,approver.externalId,staff.externalId];
+    await assert.rejects(revoked.call('revoke',approver,revokedDecision),deny);
+    await assert.rejects(revoked.call('execute',preparer,revokedDecision),deny);
+    await fresh(async other=>{
+      const state = await revoked.call('inspect',preparer,{},revoked.make(other));
+      assert.equal(state.status,'revoked');
+      assert.equal(state.decisionReceipt,null);
+      assert.equal(state.decisionExpires,null);
+      const event = await other.getRepository(Log).findOneByOrFail({id:withdrawal.receipt});
+      assert.equal(event.newValue.approval,revokedDecision.expectedReceipt);
+      assert.equal(await other.getRepository(Organization).countBy({id:revoked.r.fleetId}),0);
+    });
     pass('live eligibility and logout of either actor, changed owner/org/order, revoked approval');
     checkDb(`CREATE FUNCTION force_audit_error() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN IF NEW.action=current_setting('rehearsal.omit',true) THEN RETURN NULL; END IF;
       IF NEW.action='support_customer.rename' AND current_setting('rehearsal.fail', true)='delay'
         THEN PERFORM pg_sleep(2); END IF;
+      IF current_setting('rehearsal.fail',true)='wrong_content' THEN
+        CASE NEW.action
+          WHEN 'rehearsal.staff_bound' THEN NEW.new_value := NEW.new_value #- '{expiresAt}';
+          WHEN 'support_customer.rename' THEN NEW.previous_value := NULL;
+          WHEN 'support_customer.correct_contact' THEN NEW.new_value := NEW.new_value || '{"email":"after@example.test"}'::jsonb;
+          WHEN 'support_job.correct_customer_name' THEN NEW.new_value := NEW.new_value || '{"revision":0}'::jsonb;
+          WHEN 'support_exception.acknowledge' THEN NEW.new_value := NEW.new_value || '{"status":"OPEN"}'::jsonb;
+          WHEN 'support_route.assign_initial_driver' THEN NEW.new_value := NEW.new_value #- '{effects,vehicle}';
+          ELSE NULL;
+        END CASE;
+      END IF;
       IF NEW.action IN ('enrollment.execute','support_customer.rename') AND
         current_setting('rehearsal.fail', true) = 'yes' THEN RAISE EXCEPTION 'fixture audit unavailable'; END IF;
       RETURN NEW; END $$;
-      CREATE TRIGGER audit_outage BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION force_audit_error();`);
+      CREATE TRIGGER audit_outage BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION force_audit_error();
+      CREATE FUNCTION extend_approval() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF current_setting('rehearsal.fail',true)='extend_approval' THEN
+          UPDATE audit_logs SET new_value=jsonb_set(new_value,'{expires}',to_jsonb((new_value->>'expires')::bigint + 1000))
+            WHERE id=NEW.id;
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER approval_drift AFTER INSERT ON audit_logs FOR EACH ROW
+        WHEN (NEW.action='enrollment.approve') EXECUTE FUNCTION extend_approval();`);
+    const extended = scenario();
+    const preparedStep = await extended.call('prepare',preparer,newDecision);
+    const pinned = await extended.call('inspect',approver);
+    const limitedToken = token(approver,{},60);
+    const extendedExpiry = signer.verify(limitedToken).exp*1000 + 1000;
+    assert.ok(extendedExpiry < pinned.decisionExpires);
+    const driftedAudit = extended.make({options,transaction:work=>db.transaction(async manager=>{
+      await manager.query("SET LOCAL rehearsal.fail = 'extend_approval'");
+      try { return await work(manager); }
+      finally {
+        // Prove the AFTER INSERT trigger actually changed the stored receipt before rollback.
+        const [stored] = await manager.query(`SELECT new_value FROM audit_logs
+          WHERE entity_id=$1 AND action='enrollment.approve'`,[extended.r.requestId]);
+        assert.equal(stored?.new_value.expires,extendedExpiry);
+      }
+    })});
+    await assert.rejects(extended.call('approve',approver,
+      {expectedReceipt:pinned.decisionReceipt,token:limitedToken},driftedAudit),deny);
+    await fresh(async other=>{
+      const state = await extended.call('inspect',approver,{},extended.make(other));
+      assert.equal(state.status,'prepared');
+      assert.equal(state.decisionReceipt,preparedStep.receipt);
+      assert.equal(state.decisionExpires,pinned.decisionExpires);
+      assert.equal(await other.getRepository(Log).countBy({entityId:extended.r.requestId}),1);
+    });
+    pass('altered approval expiry within preparation window rolls back to the exact prepared receipt');
     const brokenAudit = make({options, transaction:work=>db.transaction(async manager => {
       await manager.query("SET LOCAL rehearsal.fail = 'yes'");
       return work(manager);
     })});
-    await assert.rejects(call('execute',preparer,{},brokenAudit),/fixture audit unavailable/);
+    await assert.rejects(call('execute',preparer,approvedStep,brokenAudit),/fixture audit unavailable/);
     assert.equal(await repo(Organization).countBy({id:r.fleetId}),0);
     assert.equal(await repo(User).countBy({externalId:r.owner.id}),0);
     assert.equal(await repo(Membership).countBy({organizationId:r.fleetId}),0);
-    const race = await Promise.allSettled([call('execute',preparer),call('execute',preparer)]);
+    const race = await Promise.allSettled([call('execute',preparer,approvedStep),call('execute',preparer,approvedStep)]);
     assert.equal(race.filter(x=>x.status==='fulfilled').length,1);
     assert.match(race.find(x=>x.status==='rejected').reason.message,deny);
     const result = race.find(x=>x.status==='fulfilled').value;
     assert.equal(result.status,'applied');
-    await assert.rejects(call('execute',preparer),deny);
+    await assert.rejects(call('execute',preparer,approvedStep),deny);
+    const originalEligibility = live.eligible;
+    live.eligible = [preparer.externalId];
     await fresh(async other=>{
       const state = await call('inspect',preparer,{},make(other));
       assert.equal(state.receipt,result.receipt);
       assert.equal(state.status,'applied');
+      assert.equal(state.decisionReceipt,null);
+      assert.equal(state.decisionExpires,null);
       const events = await other.getRepository(Log).findBy({entityId:r.requestId});
       assert.equal(events.length,3);
+      assert.equal(events.find(e=>e.id===approval.receipt).newValue.preparation,submit.receipt);
+      assert.equal(events.find(e=>e.id===result.receipt).newValue.approval,approval.receipt);
       assert.equal(events.find(e=>e.id===result.receipt).newValue.approvedBy,approver.userId);
       assert.equal(await other.getRepository(Membership).countBy({organizationId:r.fleetId,role:'OWNER'}),1);
     });
+    live.eligible = originalEligibility;
     pass('audit failure rolls back all writes; concurrent execution has one winner; exact fresh-connection receipt and OWNER');
     const duplicateOrder = scenario({orderRef:r.orderRef});
-    await assert.rejects(duplicateOrder.call('prepare',preparer),deny);
+    await assert.rejects(duplicateOrder.call('prepare',preparer,newDecision),deny);
     for (const k of ['email','id','organizationId']) {
       const other = scenario();
       const conflict = scenario({owner:{...other.r.owner,[k]:r.owner[k]}});
-      await assert.rejects(conflict.call('prepare',preparer),deny);
+      await assert.rejects(conflict.call('prepare',preparer,newDecision),deny);
     }
     const owner = await repo(User).findOneByOrFail({externalId:r.owner.id});
     await repo(User).update(owner.id,{isActive:false});
@@ -285,6 +392,17 @@ async function run({ checkDb }) {
     const use = (action,extra={},handler) => call(action,staff,{...access,...extra},handler);
     assert.equal(started.expiresAt.getTime(),r.closes);
     assert.equal((await repo(Support).findOneByOrFail({id:started.id})).expiresAt.getTime(),r.closes);
+    // The bound receipt records the effective deadline (the start audit alone
+    // describes the service's full 15-minute grant, before the exercise clamp).
+    await fresh(async other=>{
+      const persisted = await other.getRepository(Support).findOneByOrFail({id:started.id});
+      const receipts = await other.getRepository(Log).findBy({entityId:started.id,organizationId:r.fleetId,
+        actorId:staff.userId,action:'rehearsal.staff_bound',source:'protected_rehearsal'});
+      assert.equal(receipts.length,1);
+      assert.deepEqual(receipts[0].newValue,{digest:reviewDigest(r),requestId:r.requestId,
+        expiresAt:persisted.expiresAt.toISOString()});
+      assert.equal(persisted.expiresAt.getTime(),r.closes);
+    });
     await assert.rejects(call('start',staff,start),deny);
     await assert.rejects(use('readOrganizationProfile',{capabilityToken:'x'.repeat(43)}),/capability/);
     await assert.rejects(use('readOrganizationProfile',{organizationId:randomUUID()}),deny);
@@ -328,39 +446,105 @@ async function run({ checkDb }) {
     await assert.rejects(use('renameCustomer',{...rename,confirmed:false}),deny);
     await assert.rejects(use('renameCustomer',rename,brokenAudit),/fixture audit unavailable/);
     assert.equal((await repo(Customer).findOneByOrFail({id:customer.id})).name,customer.name);
-    await use('renameCustomer',rename);
+    const corrections = [
+      ['renameCustomer',rename],
+      ['correctCustomerContact',{confirmed:true,recordId:customer.id,
+        body:{expectedEmail:customer.email,expectedPhone:customer.phone,email:'after@example.test',phone:'555-0132'}}],
+      ['renameJobCustomer',{confirmed:true,recordId:job.id,
+        body:{expectedCustomerName:job.customerName,expectedRevision:job.revision,customerName:'Updated job'}}],
+      ['acknowledgeException',{confirmed:true,recordId:exception.id,body:{expectedRevision:exception.revision}}],
+      ['assignInitialRouteDriver',{confirmed:true,recordId:route.id,
+        body:{driverId:driver.id,expectedUpdatedAt:route.updatedAt.toISOString()}}],
+    ];
+    const wrongContent = make({options, transaction:work=>db.transaction(async manager=>{
+      await manager.query("SET LOCAL rehearsal.fail = 'wrong_content'");
+      return work(manager);
+    })});
+    for (const [action,input] of corrections) await assert.rejects(use(action,input,wrongContent),deny,action);
+    await fresh(async other=>{
+      const get = (entity,id) => other.getRepository(entity).findOneByOrFail({id});
+      const prior = await get(Customer,customer.id);
+      assert.deepEqual([prior.name,prior.email,prior.phone],[customer.name,customer.email,customer.phone]);
+      assert.equal((await get(Job,job.id)).revision,job.revision);
+      assert.equal((await get(DispatchException,exception.id)).status,'OPEN');
+      assert.equal((await get(Route,route.id)).driverId,null);
+      assert.equal((await get(Driver,driver.id)).status,driver.status);
+      assert.equal((await get(Vehicle,vehicle.id)).status,'available');
+      assert.equal(await other.getRepository(Version).countBy({routeId:route.id}),0);
+      const logs = await other.getRepository(Log).findBy({organizationId:r.fleetId});
+      assert.equal(logs.filter(row=>row.newValue?.supportSessionId===access.sessionId &&
+        row.entityType!=='staff_support_session').length,0);
+    });
+    pass('missing or contradictory audit contents roll back all five corrections and route effects');
+    // Race the same reviewed revision on separate connections. A conflict is
+    // evidence of a stale submission; a timeout or arbitrary failure is not.
+    await fresh(async other=>{
+      for (const [action,input] of corrections) {
+        const attempts = await Promise.allSettled([use(action,input),use(action,input,make(other))]);
+        assert.equal(attempts.filter(item=>item.status==='fulfilled').length,1,action);
+        assert.equal(attempts.find(item=>item.status==='rejected').reason.getStatus?.(),409,action);
+      }
+    });
     await assert.rejects(use('renameCustomer',rename),/changed|current|stale|match/i);
-    await use('correctCustomerContact',{confirmed:true,recordId:customer.id,
-      body:{expectedEmail:customer.email,expectedPhone:customer.phone,email:'after@example.test',phone:'555-0132'}});
-    await use('renameJobCustomer',{confirmed:true,recordId:job.id,
-      body:{expectedCustomerName:job.customerName,expectedRevision:job.revision,customerName:'Updated job'}});
-    await use('acknowledgeException',{confirmed:true,recordId:exception.id,body:{expectedRevision:exception.revision}});
-    await use('assignInitialRouteDriver',{confirmed:true,recordId:route.id,
-      body:{driverId:driver.id,expectedUpdatedAt:route.updatedAt.toISOString()}});
     await fresh(async other=>{
       const get = (entity,id) => other.getRepository(entity).findOneByOrFail({id});
       const actual = await get(Customer,customer.id);
       assert.equal(actual.name,'Updated customer');
       assert.equal(actual.email,'after@example.test');
       assert.equal(actual.phone,'555-0132');
-      assert.equal((await get(Job,job.id)).customerName,'Updated job');
-      assert.equal((await get(DispatchException,exception.id)).status,'ACKNOWLEDGED');
+      const edited = await get(Job,job.id), acknowledged = await get(DispatchException,exception.id);
+      assert.equal(edited.customerName,'Updated job');
+      // One label edit and one independent dispatch assignment.
+      assert.equal(edited.revision,job.revision+2);
+      assert.equal(edited.status,'assigned');
+      assert.equal(edited.assignedRouteId,route.id);
+      assert.equal(acknowledged.status,'ACKNOWLEDGED');
+      assert.equal(acknowledged.revision,exception.revision+1);
       assert.equal((await get(Route,route.id)).driverId,driver.id);
       const logs = await other.getRepository(Log).findBy({organizationId:r.fleetId});
       assert.ok(!JSON.stringify(logs).includes(access.capabilityToken));
-      for (const action of ['support_customer.rename','support_customer.correct_contact','support_job.correct_customer_name',
-        'support_route.assign_initial_driver','support_exception.acknowledge']) {
+      for (const [action,id] of [['support_customer.rename',customer.id],['support_customer.correct_contact',customer.id],
+        ['support_job.correct_customer_name',job.id],['support_route.assign_initial_driver',route.id],
+        ['support_exception.acknowledge',exception.id]]) {
         const rows = logs.filter(row=>row.action===action);
         assert.equal(rows.length,1);
+        assert.equal(rows[0].entityId,id);
         assert.equal(rows[0].actorId,staff.userId);
         assert.equal(rows[0].newValue.supportSessionId,access.sessionId);
+        assert.equal(rows[0].newValue.targetOrganizationId,r.fleetId);
       }
+      const receipt = action=>logs.find(row=>row.action===action);
+      const contact = receipt('support_customer.correct_contact');
+      assert.deepEqual(contact.previousValue,{email:'***@example.test',phone:'***30'});
+      assert.equal(contact.newValue.email,'***@example.test');
+      assert.equal(contact.newValue.phone,'***32');
+      assert.deepEqual(contact.newValue.changedFields,['email','phone']);
+      const assignment = receipt('support_route.assign_initial_driver');
+      assert.equal(assignment.previousValue.driverId,null);
+      assert.equal(receipt('support_job.correct_customer_name').newValue.revision,job.revision+1);
+      assert.deepEqual(assignment.previousValue.effects.jobs,[{id:job.id,status:'pending',assignedRouteId:null}]);
+      assert.deepEqual(assignment.newValue.effects.jobs,[{id:job.id,status:edited.status,assignedRouteId:route.id}]);
+      assert.equal(assignment.newValue.driverId,driver.id);
+      assert.equal(assignment.newValue.effects.vehicle.status,(await get(Vehicle,vehicle.id)).status);
+      const versions = await other.getRepository(Version).find({where:{routeId:route.id},
+        select:{id:true,versionNumber:true,status:true},order:{versionNumber:'ASC'}});
+      assert.deepEqual(assignment.newValue.effects.createdRouteVersions,versions.map(({id,versionNumber,status})=>
+        ({id,versionNumber,status})));
     });
-    pass('all five actions and matching audits persisted on fresh connection; stale/unaudited corrections rolled back');
+    pass('five concurrent retries: one winner and one stale conflict each; fresh records and sanitized receipts');
+    // A prepared, otherwise valid correction must not survive a suspension,
+    // including after the same fleet is reactivated with a new service version.
+    const pending = {confirmed:true,recordId:customer.id,body:{expectedName:'Updated customer',name:'Stale edit'}};
     await repo(Access).save({organizationId:r.fleetId,status:'suspended',version:1});
     await assert.rejects(use('readOrganizationProfile'),/suspended|changed|expired|unavailable/i);
+    await assert.rejects(use('renameCustomer',pending),/suspended|changed|expired|unavailable/i);
     await repo(Access).update(r.fleetId,{status:'active',version:2});
     await assert.rejects(use('readOrganizationProfile'),/suspended|changed|expired|unavailable/i);
+    await fresh(async other=>{
+      await assert.rejects(use('renameCustomer',pending,make(other)),/suspended|changed|expired|unavailable/i);
+      assert.equal((await other.getRepository(Customer).findOneByOrFail({id:customer.id})).name,'Updated customer');
+      assert.equal(await other.getRepository(Log).countBy({entityId:customer.id,action:'support_customer.rename'}),1);
+    });
     await use('end');
     assert.equal(await repo(Log).countBy({entityId:access.sessionId,action:'support_session.end'}),1);
     await assert.rejects(use('readOrganizationProfile'),/expired/i);
@@ -368,9 +552,7 @@ async function run({ checkDb }) {
     pass('suspension, no revival following reactivation, audited exit and no extension');
     async function enrolled(changes={}) {
       const next = scenario(changes);
-      await next.call('prepare',preparer);
-      await next.call('approve',approver);
-      await next.call('execute',preparer);
+      await next.call('execute',preparer,await approvedDecision(next));
       return next;
     }
     const closed = await enrolled();
@@ -385,8 +567,7 @@ async function run({ checkDb }) {
     const shortAccess = {sessionId:shortGrant.id,capabilityToken:shortGrant.capabilityToken};
     await short.call('readOrganizationProfile',staff,shortAccess);
     const expiring = scenario({closes:short.r.closes});
-    await expiring.call('prepare',preparer);
-    await expiring.call('approve',approver);
+    const expiringDecision = await approvedDecision(expiring);
     const expiredCustomer = await repo(Customer).save({organizationId:short.r.fleetId,name:'Before expiry'});
     const lateAudit = short.make({options,transaction:work=>db.transaction(async manager=>{
       await manager.query("SET LOCAL rehearsal.fail = 'delay'");
@@ -401,7 +582,7 @@ async function run({ checkDb }) {
     pass('approval window closed during audit: correction and audit rolled back together');
     await assert.rejects(short.call('readOrganizationProfile',staff,shortAccess),deny);
     await assert.rejects(short.call('renameCustomer',staff,{...shortAccess,...rename}),deny);
-    await assert.rejects(expiring.call('execute',preparer),deny);
+    await assert.rejects(expiring.call('execute',preparer,expiringDecision),deny);
     assert.equal(await repo(Organization).countBy({id:expiring.r.fleetId}),0);
     pass('real clock expiry denies previously working Staff access, mutation and approved but unconsumed enrollment');
     // Independent postconditions: an error alone is insufficient if a change committed.
@@ -415,10 +596,12 @@ async function run({ checkDb }) {
       return work(manager);
     })});
     const lost = scenario();
-    await lost.call('prepare',preparer);
-    await lost.call('approve',approver);
-    await mustRefuse('missing execution audit',lost.call('execute',preparer,{},omit(lost,'enrollment.execute')));
+    const lostDecision = await approvedDecision(lost);
+    await mustRefuse('missing execution audit',lost.call('execute',preparer,lostDecision,omit(lost,'enrollment.execute')));
     if (await repo(Organization).countBy({id:lost.r.fleetId})) unexpected.push('fleet survived missing receipt');
+    const recovered = await fresh(other=>lost.call('inspect',approver,{},lost.make(other)));
+    assert.equal(recovered.status,'approved');
+    assert.equal(recovered.decisionReceipt,lostDecision.expectedReceipt);
     const drift = await enrolled();
     const driftOwner = await repo(User).findOneByOrFail({externalId:drift.r.owner.id});
     await repo(User).update(driftOwner.id,{isActive:false});
@@ -429,6 +612,11 @@ async function run({ checkDb }) {
     await mustRefuse('Staff after directory withdrawal',stale.call('start',staff,start));
     const unbound = await enrolled();
     await mustRefuse('missing grant audit',unbound.call('start',staff,start,omit(unbound,'rehearsal.staff_bound')));
+    const corruptBound = unbound.make({options,transaction:work=>db.transaction(async manager=>{
+      await manager.query("SET LOCAL rehearsal.fail = 'wrong_content'");
+      return work(manager);
+    })});
+    await mustRefuse('grant without effective expiry',unbound.call('start',staff,start,corruptBound));
     if (await repo(Support).countBy({targetOrganizationId:unbound.r.fleetId})) unexpected.push('orphan grant');
     const active = await enrolled();
     const twoStarts = await Promise.allSettled([active.call('start',staff,start),active.call('start',staff,start)]);
@@ -453,8 +641,9 @@ async function run({ checkDb }) {
     const original = await enrolled();
     const originalCustomer = await repo(Customer).save({organizationId:original.r.fleetId,name:'Original'});
     const expiringApproval = scenario();
-    await expiringApproval.call('prepare',preparer);
-    await expiringApproval.call('approve',approver,{token:token(approver,{},2)});
+    const approvalToken = token(approver,{},2);
+    const expiringApprovalStep = await approvedDecision(expiringApproval,{token:approvalToken});
+    assert.equal((await expiringApproval.call('inspect',preparer)).decisionExpires,signer.verify(approvalToken).exp*1000);
     const shortToken = token(staff,{},2);
     const opening = await original.call('start',staff,{...start,token:shortToken});
     assert.equal(opening.expiresAt.getTime(),signer.verify(shortToken).exp*1000);
@@ -470,7 +659,7 @@ async function run({ checkDb }) {
     if ((await repo(Customer).findOneByOrFail({id:originalCustomer.id})).name!=='Original') unexpected.push('late change committed');
     if (await repo(Log).countBy({entityId:originalCustomer.id})) unexpected.push('late audit committed');
     await mustRefuse('expired decision presented as approved',expiringApproval.call('inspect',preparer));
-    await assert.rejects(expiringApproval.call('execute',preparer),deny);
+    await assert.rejects(expiringApproval.call('execute',preparer,expiringApprovalStep),deny);
     for (const label of unexpected) console.error('FAILED postcondition:',label);
     assert.deepEqual(unexpected,[]);
     pass('missing receipts and grants roll back; changed owner or directory blocks recovery and Staff');
