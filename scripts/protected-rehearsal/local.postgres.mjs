@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { withFirstOwnerDatabase } from '../first-fleet-local-stack.mjs';
 import { createRehearsal } from './control.mjs';
+import { entities, guardedDispatch, models } from '../protected-operations/services.mjs';
 import { reviewDigest, sealReview } from './policy.mjs';
 
 const req = createRequire(new URL('../../backend/package.json',import.meta.url));
@@ -21,12 +22,13 @@ const git = (...args) => execFileSync('git',args,{ encoding:'utf8' }).trim();
 const sha = git('rev-parse','HEAD');
 const hash = createHash('sha256').update(sha);
 for (const path of git('ls-files','--cached','--others','--exclude-standard','-z').split('\0')
-  .filter(path => /^(scripts\/protected-rehearsal\/|backend\/src\/|scripts\/first-fleet-local-stack|scripts\/first-owner-fixture)/.test(path)).sort()) {
+  .filter(path => /^(scripts\/protected-(?:rehearsal|operations)\/|backend\/src\/|scripts\/first-fleet-local-stack|scripts\/first-owner-fixture)/.test(path)).sort()) {
   hash.update(path+'\0').update(createHash('sha256').update(readFileSync(path)).digest());
 }
 const candidateHash = hash.digest('hex');
 const pass = label => console.log('PASS '+label);
-const unavailable = () => {throw new Error('No outbound integrations in rehearsal');};
+const {Organization, User, Membership, Session, Support, Log, Access, Revocation, Job, Customer,
+  Route, Driver, Vehicle, DispatchException, Version} = models;
 
 async function run({ checkDb }) {
   const database = checkDb('SELECT current_database()');
@@ -36,48 +38,12 @@ async function run({ checkDb }) {
   const port = Number(mapping.split(':')[1]);
   const username = 'rehearsal_'+randomBytes(6).toString('hex'), password = randomBytes(24).toString('hex');
   checkDb("CREATE ROLE "+username+" LOGIN PASSWORD '"+password+"'; GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO "+username+"; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO "+username+";");
-  const Organization = compiled('modules/organizations/entities/organization.entity.js').Organization;
-  const User = compiled('modules/organizations/entities/app-user.entity.js').AppUser;
-  const Membership = compiled('modules/organizations/entities/organization-membership.entity.js').OrganizationMembership;
-  const Session = compiled('modules/auth/entities/auth-session.entity.js').AuthSession;
-  const Support = compiled('modules/staff-operations/entities/staff-support-session.entity.js').StaffSupportSession;
-  const Log = compiled('common/audit/audit-log.entity.js').AuditLog;
-  const Access = compiled('modules/organizations/entities/organization-service-access.entity.js').OrganizationServiceAccess;
-  const Job = compiled('modules/jobs/entities/job.entity.js').Job;
-  const Customer = compiled('modules/customers/entities/customer.entity.js').Customer;
-  const Link = compiled('modules/dispatch/entities/public-tracking-link.entity.js').PublicTrackingLink;
-  const Route = compiled('modules/dispatch/entities/route.entity.js').Route;
-  const RunStop = compiled('modules/dispatch/entities/route-run-stop.entity.js').RouteRunStop;
-  const DispatchException = compiled('modules/dispatch/entities/dispatch-exception.entity.js').DispatchException;
-  const Version = compiled('modules/dispatch/entities/route-version.entity.js').RouteVersion;
-  const Event = compiled('modules/dispatch/entities/dispatch-event.entity.js').DispatchEvent;
-  const Reroute = compiled('modules/dispatch/entities/reroute-request.entity.js').RerouteRequest;
-  const DispatchService = compiled('modules/dispatch/dispatch.service.js').DispatchService;
-  const Driver = compiled('modules/drivers/entities/driver.entity.js').Driver;
-  const Vehicle = compiled('modules/vehicles/entities/vehicle.entity.js').Vehicle;
-  const Revocation = compiled('modules/auth/entities/workos-revocation.entity.js').WorkosRevocation;
-  const Shift = compiled('modules/drivers/entities/shift.entity.js').Shift;
-  const entities = [Organization, User, Membership, Session, Support, Log, Access, Revocation, Job, Customer,
-    Link, Route, RunStop, Driver, Vehicle, Shift, DispatchException, Version, Event, Reroute];
-
   const options = { type:'postgres', host:'127.0.0.1',port,database,username,password,entities,
-    synchronize:false,connectTimeoutMS:4000 };
+    synchronize:false,installExtensions:false,connectTimeoutMS:4000 };
   const db = await new DataSource(options).initialize();
   try {
     const repo = entity => db.getRepository(entity);
-    const dispatchConfig = { get: (key, fallback) => key === 'ROUTING_SERVICE_URL'
-      ? 'http://127.0.0.1:1' : key === 'DISPATCH_EVENT_RETENTION_DAYS' ? '0' : fallback };
-    const Presentation = compiled('modules/dispatch/services/dispatch-presentation.service.js').DispatchPresentationService;
-    const Events = compiled('modules/dispatch/services/dispatch-events.service.js').DispatchEventsService;
-    const Versioning = compiled('modules/dispatch/services/route-versioning.service.js').RouteVersioningService;
-    const Optimizer = compiled('modules/dispatch/services/dispatch-optimizer-state.service.js').DispatchOptimizerStateService;
-    const presentation = new Presentation();
-    const events = new Events(repo(Event), dispatchConfig);
-    const versions = new Versioning(repo(Route), repo(Version), events, presentation);
-    const optimizer = new Optimizer(repo(Event), events);
-    const dispatch = new DispatchService(repo(Route), repo(Vehicle), repo(Driver), repo(Job),
-      repo(Reroute), repo(Event), repo(Version), { post: unavailable }, dispatchConfig,
-      { emitRouteUpdated: unavailable }, {}, events, presentation, versions, optimizer);
+    const dispatch = guardedDispatch(db);
 
     const signer = new JwtService({secret:randomBytes(32).toString('hex')});
     const operatorOrg = (await repo(Organization).save({name:'Synthetic operators',slug:randomUUID()})).id;
@@ -295,6 +261,7 @@ async function run({ checkDb }) {
           WHEN 'support_job.correct_customer_name' THEN NEW.new_value := NEW.new_value || '{"revision":0}'::jsonb;
           WHEN 'support_exception.acknowledge' THEN NEW.new_value := NEW.new_value || '{"status":"OPEN"}'::jsonb;
           WHEN 'support_route.assign_initial_driver' THEN NEW.new_value := NEW.new_value #- '{effects,vehicle}';
+          WHEN 'support_session.end' THEN NEW.previous_value := NULL;
           ELSE NULL;
         END CASE;
       END IF;
@@ -302,6 +269,25 @@ async function run({ checkDb }) {
         current_setting('rehearsal.fail', true) = 'yes' THEN RAISE EXCEPTION 'fixture audit unavailable'; END IF;
       RETURN NEW; END $$;
       CREATE TRIGGER audit_outage BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION force_audit_error();
+      CREATE FUNCTION rewrite_support_result() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        -- Leave the service response and audit intact, change only the stored result.
+        CASE NEW.action
+          WHEN 'support_customer.rename' THEN UPDATE customers SET name='Unreviewed' WHERE id=NEW.entity_id::uuid;
+          WHEN 'support_customer.correct_contact' THEN
+            UPDATE customers SET email='different@example.test' WHERE id=NEW.entity_id::uuid;
+          WHEN 'support_job.correct_customer_name' THEN UPDATE jobs SET customer_name='Unreviewed' WHERE id=NEW.entity_id::uuid;
+          WHEN 'support_exception.acknowledge' THEN UPDATE exceptions SET status='OPEN' WHERE id=NEW.entity_id::uuid;
+          WHEN 'support_route.assign_initial_driver' THEN
+            UPDATE drivers SET status='available' WHERE id=(NEW.new_value->>'driverId')::uuid;
+          WHEN 'support_session.end' THEN
+            UPDATE staff_support_sessions SET revoked_at=NULL,revoked_by_user_id=NULL WHERE id=NEW.entity_id::uuid;
+          ELSE NULL;
+        END CASE;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER support_result_drift AFTER INSERT ON audit_logs FOR EACH ROW
+        WHEN (current_setting('rehearsal.fail',true)='wrong_result') EXECUTE FUNCTION rewrite_support_result();
       CREATE FUNCTION extend_approval() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         IF current_setting('rehearsal.fail',true)='extend_approval' THEN
@@ -461,8 +447,16 @@ async function run({ checkDb }) {
       return work(manager);
     })});
     for (const [action,input] of corrections) await assert.rejects(use(action,input,wrongContent),deny,action);
+    const wrongResult = make({options,transaction:work=>db.transaction(async manager=>{
+      await manager.query("SET LOCAL rehearsal.fail = 'wrong_result'");
+      return work(manager);
+    })});
+    for (const [action,input] of corrections) await assert.rejects(use(action,input,wrongResult),deny,action);
+    for (const handler of [wrongContent,wrongResult]) await assert.rejects(use('end',{},handler),deny,'exit');
     await fresh(async other=>{
       const get = (entity,id) => other.getRepository(entity).findOneByOrFail({id});
+      assert.equal((await get(Support,access.sessionId)).revokedAt,null);
+      assert.equal(await other.getRepository(Log).countBy({entityId:access.sessionId,action:'support_session.end'}),0);
       const prior = await get(Customer,customer.id);
       assert.deepEqual([prior.name,prior.email,prior.phone],[customer.name,customer.email,customer.phone]);
       assert.equal((await get(Job,job.id)).revision,job.revision);
@@ -475,7 +469,7 @@ async function run({ checkDb }) {
       assert.equal(logs.filter(row=>row.newValue?.supportSessionId===access.sessionId &&
         row.entityType!=='staff_support_session').length,0);
     });
-    pass('missing or contradictory audit contents roll back all five corrections and route effects');
+    pass('missing or contradictory audits and divergent stored results roll back five corrections and exit');
     // Race the same reviewed revision on separate connections. A conflict is
     // evidence of a stale submission; a timeout or arbitrary failure is not.
     await fresh(async other=>{
@@ -671,6 +665,8 @@ async function run({ checkDb }) {
     await repo(Revocation).save({kind:'session',subjectId:staff.providerSessionId,eventId:randomUUID(),occurredAt:new Date()});
     await assert.rejects(last.call('readOrganizationProfile',staff,lastAccess),/Provider session/);
     pass('provider revocation blocks existing capability');
+    const {protectedFlow} = await import('./operations.postgres.mjs');
+    await protectedFlow({options,seedOperations,signer,pass,sha,candidateHash});
     console.log('Synthetic local revision',sha,'source fingerprint',candidateHash);
   } finally { await db.destroy(); }
 }

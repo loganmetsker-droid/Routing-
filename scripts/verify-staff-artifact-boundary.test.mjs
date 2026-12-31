@@ -34,13 +34,18 @@ for (const [side, file, marker] of [
   ['staffDir', 'desk.html', 'Trovan Staff · Local rehearsal'],
   ['customerDir', 'operator.js', 'rehearsal.staff_bound'],
   ['staffDir', 'desk.mjs', 'trovan_local_'],
+  ['customerDir', 'access.js', 'TROVAN_PROTECTED_OPERATIONS'],
+  ['staffDir', 'auth.js', 'TROVAN_PROTECTED_WORKOS_ENABLED'],
+  ['customerDir', 'review.bin', 'protected.staff_bound'],
+  ['staffDir', 'billing.js', 'TROVAN_FINANCE_BINDING_ENABLED'],
+  ['customerDir', 'subscription.js', 'assisted_subscription_binding'],
   ['customerDir', 'identity.js', 'https://workos.example.test'],
 ]) {
   test(`rejects out-of-scope ${file} in ${side} even when unreferenced`, async () => {
     const dirs = await fixture();
     await writeFile(path.join(dirs[side], 'assets', file), marker);
     for (const target of ['production', 'staging']) {
-      await assert.rejects(verifyStaffArtifactBoundary({ ...dirs, target }), /staff-only|fixture|source map/);
+      await assert.rejects(verifyStaffArtifactBoundary({ ...dirs, target }), /staff-only|fixture|source map|server-only/);
     }
   });
 }

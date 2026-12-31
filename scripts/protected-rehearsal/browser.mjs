@@ -247,6 +247,16 @@ export async function runBrowser({scenario,seedOperations,fresh,token,pass,entit
       });
       pass('separate Staff browser contexts, refused replay, origin, wrong role, approval sequence, order drift and fresh owner receipts');
       const {customer,job,route,driver,exception} = await seedOperations(r);
+      // The pre-enrollment start attempt consumed Staff's review. Even after
+      // enrollment succeeds, opening from that stale screen must not issue a grant.
+      await staff.getByLabel('Reason for access').fill('Test stale fleet review');
+      await confirm(staff,'Open workspace','Confirm time-limited access to this fleet');
+      await wait(staff,'Access not confirmed');
+      await fresh(async db=>assert.equal(await db.getRepository(Log).countBy({
+        organizationId:r.fleetId,action:'support_session.start',
+      }),0));
+      await click(staff,'Refresh');
+      await wait(staff,'Fleet support');
       await staff.getByLabel('Reason for access').fill('Test corrections on synthetic fleet');
       await confirm(staff,'Open workspace','Confirm time-limited access to this fleet');
       await wait(staff,'Review customer name');
